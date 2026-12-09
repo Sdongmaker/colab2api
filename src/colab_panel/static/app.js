@@ -886,7 +886,7 @@
 
   function recommendedConcurrencyFor(gpu, modelPreset) {
     const isLaya = (modelPreset || "").startsWith("laya");
-    if (isLaya) return 4;
+    if (isLaya) return 6;
     if (gpu === "H100") return 6;
     if (gpu === "A100") return 4;
     if (gpu === "G4") return 2;

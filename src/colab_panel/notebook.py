@@ -781,17 +781,26 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
     stop_ev = _tthreading.Event()
     ready_ev = _tthreading.Event()
     globals()["qwen_tunnel_stop"] = stop_ev
-    pool = _tcf.ThreadPoolExecutor(max_workers=max(2, int(parallel) + 2))
+    max_workers = max(6, int(parallel) + 4)
+    pool = _tcf.ThreadPoolExecutor(max_workers=max_workers)
+    local_sess = _trequests.Session()
+    _adapter = _trequests.adapters.HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
+    local_sess.mount("http://", _adapter)
+    local_sess.mount("https://", _adapter)
+    _cached_key = [None]
+
+    def _auth_headers():
+        if not _cached_key[0]:
+            _cached_key[0] = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+        return {"Authorization": "Bearer " + _cached_key[0]}
 
     def _handle_chat(ws, req_id, body):
         try:
             with qwen_idle.activity():
-                key = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-                headers = {"Authorization": "Bearer " + key}
-                with _trequests.post(
+                with local_sess.post(
                     local_base + "/v1/chat/completions",
                     json=body,
-                    headers=headers,
+                    headers=_auth_headers(),
                     stream=True,
                     timeout=(5, 300),
                 ) as resp:
@@ -820,12 +829,10 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
     def _handle_systemone(ws, req_id, body):
         try:
             with qwen_idle.activity():
-                key = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-                headers = {"Authorization": "Bearer " + key}
-                with _trequests.post(
+                with local_sess.post(
                     local_base + "/v1/systemone",
                     json=body,
-                    headers=headers,
+                    headers=_auth_headers(),
                     timeout=(5, 180),
                 ) as resp:
                     ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})

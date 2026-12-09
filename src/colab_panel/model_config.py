@@ -126,6 +126,20 @@ def default_preset_for_gpu(gpu: str) -> str | None:
     return None
 
 
+def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
+    """Return empirically tuned default per-GPU concurrency slots for each GPU & engine."""
+    if str(engine or "").lower() == "laya":
+        return 6
+    g = str(gpu or "").upper()
+    if g == "H100":
+        return 6
+    if g == "A100":
+        return 4
+    if g == "G4":
+        return 2
+    return 1
+
+
 def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
     preset_id = str(data.get("preset_id") or "custom").strip()[:48]
     engine = str(data.get("engine") or "llama_cpp").strip().lower()

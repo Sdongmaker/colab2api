@@ -1477,8 +1477,9 @@ def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path:
     assert "laya-serve" in laya_boot
     assert "/v1/systemone" in laya_boot
     assert "begin_cell" in laya_boot
+    assert "HTTPAdapter" in laya_boot
 
-    # 2. Verify launch_worker snapshots model profile onto worker at launch/hunt time
+    # 2. Verify launch_worker snapshots model profile & smart concurrency (Laya=6) onto worker at launch/hunt time
     svc = PanelServices(cfg, db=db, vault=vault)
     with patch.object(svc.runtime, "_begin_start_worker", side_effect=lambda rec, **_kw: {"id": rec.id, "engine": rec.engine, "model_alias": rec.model_alias}):
         snap_t4 = svc.runtime.hunt_worker(acc_id, gpu="T4", model_preset="auto")
@@ -1487,6 +1488,7 @@ def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path:
         rec_t4 = db.get_worker(snap_t4["id"])
         assert rec_t4 is not None and rec_t4.session_name.startswith("laya-t4-")
         assert rec_t4.engine == "laya" and rec_t4.model_alias == "laya"
+        assert rec_t4.max_concurrency == 6
         # Changing global LLM default later must NOT affect already-snapshotted Laya worker!
         mstore.save_profile({"preset_id": "qwen4-35b-a3b-official"})
         assert mstore.profile_from_json(rec_t4.model_profile_json).engine == "laya"

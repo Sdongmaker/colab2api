@@ -129,7 +129,7 @@ class LaunchWorkerRequest(BaseModel):
     idle_minutes: int | None = Field(default=None, ge=1, le=1440)
     keep_alive: bool | None = None
     high_mem: bool = False
-    max_concurrency: int = Field(default=1, ge=1, le=8)
+    max_concurrency: int | None = Field(default=None, ge=1, le=8)
     in_pool: bool = True
     model_preset: str | None = Field(default=None, max_length=64)
 

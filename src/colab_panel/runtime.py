@@ -16,7 +16,7 @@ from typing import Any
 from .bin_cache import BinaryCacheManager
 from .config import ALLOWED_GPUS, AppConfig
 from .db import PanelDatabase, WorkerRecord
-from .model_config import ModelConfigStore
+from .model_config import ModelConfigStore, recommended_concurrency_for
 from .notebook import (
     build_heartbeat_script,
     build_monitor_script,
@@ -810,7 +810,7 @@ class RuntimeManager:
         idle_minutes: int | None = None,
         keep_alive: bool | None = None,
         high_mem: bool = False,
-        max_concurrency: int = 1,
+        max_concurrency: int | None = None,
         in_pool: bool = True,
         model_preset: str | None = None,
     ) -> dict[str, Any]:
@@ -824,7 +824,11 @@ class RuntimeManager:
         profile = self.model_store.resolve_profile_for_launch(model_preset=model_preset, gpu=gpu)
         eff_idle = account.idle_minutes if idle_minutes is None else int(idle_minutes)
         eff_keep_alive = account.keep_alive if keep_alive is None else bool(keep_alive)
-        eff_conc = int(max_concurrency)
+        eff_conc = (
+            recommended_concurrency_for(gpu, profile.engine)
+            if max_concurrency is None
+            else int(max_concurrency)
+        )
         self.db.update_account_prefs(
             account_id,
             idle_minutes=eff_idle,
@@ -863,7 +867,7 @@ class RuntimeManager:
         idle_minutes: int | None = None,
         keep_alive: bool | None = None,
         high_mem: bool = False,
-        max_concurrency: int = 1,
+        max_concurrency: int | None = None,
         in_pool: bool = True,
         initial_delay_seconds: float = 0.0,
         model_preset: str | None = None,
@@ -885,6 +889,11 @@ class RuntimeManager:
             eff_idle = 10
         # Unless keep_alive is explicitly enabled, always enforce idle auto-release (default 10m) to prevent CU waste.
         eff_keep_alive = bool(keep_alive) if keep_alive is not None else bool(account.keep_alive)
+        eff_conc = (
+            recommended_concurrency_for(gpu, profile.engine)
+            if max_concurrency is None
+            else int(max_concurrency)
+        )
         self.db.update_account_prefs(
             account_id,
             idle_minutes=eff_idle,
@@ -904,7 +913,7 @@ class RuntimeManager:
             high_mem=high_mem,
             idle_minutes=eff_idle,
             keep_alive=eff_keep_alive,
-            max_concurrency=int(max_concurrency),
+            max_concurrency=eff_conc,
             in_pool=in_pool,
             engine=profile.engine,
             model_alias=profile.alias,
