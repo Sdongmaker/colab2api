@@ -884,13 +884,28 @@
       : "未配置";
   }
 
+  function recommendedConcurrencyFor(gpu, modelPreset) {
+    const isLaya = (modelPreset || "").startsWith("laya");
+    if (isLaya) return 4;
+    if (gpu === "H100") return 6;
+    if (gpu === "A100") return 4;
+    if (gpu === "G4") return 2;
+    return 1;
+  }
+
   function syncLaunchModelForGpu(gpu) {
     const lSel = $("launchModelSelect");
-    if (!lSel || lSel.options.length === 0) return;
     const isLight = gpu === "T4" || gpu === "L4";
-    const target = isLight && Array.from(lSel.options).some((o) => o.value === "laya-vega-top") ? "laya-vega-top" : "default";
-    lSel.value = target;
-    state.selectedLaunchModel = target;
+    let target = "default";
+    if (lSel && lSel.options.length > 0) {
+      target = isLight && Array.from(lSel.options).some((o) => o.value === "laya-vega-top") ? "laya-vega-top" : "default";
+      lSel.value = target;
+      state.selectedLaunchModel = target;
+    }
+    const concEl = $("maxConcInput");
+    if (concEl && document.activeElement !== concEl) {
+      concEl.value = String(recommendedConcurrencyFor(gpu, target));
+    }
   }
 
   function renderModelConfig() {
@@ -1356,6 +1371,10 @@
 
     $("launchModelSelect").addEventListener("change", (ev) => {
       state.selectedLaunchModel = ev.target.value;
+      const concEl = $("maxConcInput");
+      if (concEl && document.activeElement !== concEl) {
+        concEl.value = String(recommendedConcurrencyFor(state.selectedGpu, state.selectedLaunchModel));
+      }
     });
 
     $("huntWorkerBtn").addEventListener("click", async () => {
