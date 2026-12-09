@@ -534,6 +534,35 @@ class RuntimeManager:
         except Exception:
             pass
 
+        # 2b. If kernel exec timed out because a bootstrap cell is actively compiling/loading, check `colab status`
+        #     before falsely declaring the live Colab VM released/offline!
+        if not self._stop_event.is_set() and not self._reloading.is_set():
+            try:
+                st_proc = subprocess.run(
+                    [*cli, "status", "-s", rec.session_name],
+                    check=False,
+                    env=cli_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=NO_WINDOW,
+                    timeout=20,
+                )
+                st_out = (st_proc.stdout or "").lower()
+                if st_proc.returncode == 0 and "not found" not in st_out and "stopped" not in st_out:
+                    with self._lock:
+                        st = self._states.get(rec.id)
+                        if st is None or st.phase != "reconnecting":
+                            return
+                        st.append_log("检测到远端会话仍在编译或加载中，继续接管部署进度…")
+                    self._begin_start_worker(rec, is_brand_new=False)
+                    return
+            except Exception:
+                pass
+
         # 3. Session genuinely gone -> mark offline and notify cluster orchestrator.
         with self._lock:
             st = self._states.get(rec.id)
@@ -1088,20 +1117,27 @@ class RuntimeManager:
                         st.append_log(st.message)
                     self.db.update_worker_runtime_meta(rec.id, hunt_attempt=attempt)
 
-                    alloc_proc = subprocess.run(
-                        alloc_cmd,
-                        check=False,
-                        env=hunt_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=NO_WINDOW,
-                        timeout=65,
-                    )
-                    if alloc_proc.returncode == 0:
+                    try:
+                        alloc_proc = subprocess.run(
+                            alloc_cmd,
+                            check=False,
+                            env=hunt_env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            creationflags=NO_WINDOW,
+                            timeout=75,
+                        )
+                        alloc_rc = alloc_proc.returncode
+                        alloc_out = alloc_proc.stdout or ""
+                    except subprocess.TimeoutExpired:
+                        alloc_rc = -1
+                        alloc_out = "申请请求响应超时"
+
+                    if alloc_rc == 0:
                         created = True
                         with self._lock:
                             st.hunting = False
@@ -1113,13 +1149,20 @@ class RuntimeManager:
                         )
                         break
 
-                    reason = "HTTP 503 暂无可用卡" if "503" in alloc_proc.stdout else (
-                        alloc_proc.stdout.strip().splitlines()[-1] if alloc_proc.stdout.strip() else f"exit={alloc_proc.returncode}"
+                    reason = "HTTP 503 暂无可用卡" if "503" in alloc_out else (
+                        alloc_out.strip().splitlines()[-1] if alloc_out.strip() else f"exit={alloc_rc}"
                     )
                     st.append_log(f"第 {attempt}{cap_str} 次未抢到（{reason[:120]}）。")
 
                     if hunt_max_attempts > 0 and attempt >= hunt_max_attempts:
-                        raise RuntimeError(f"抢卡已达最大尝试次数（{hunt_max_attempts} 次），暂未分配到 {rec.requested_gpu}。")
+                        with self._lock:
+                            st.hunting = False
+                            st.phase = "stopped"
+                            st.error = None
+                            st.message = f"暂未抢到 {rec.requested_gpu}（已尝试 {attempt} 次，当前暂无可用库存）。"
+                            st.append_log(st.message)
+                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                        return
 
                     with self._lock:
                         st.message = f"抢卡中（第 {attempt}{cap_str} 次未抢到），{hunt_interval} 秒后重试…"
@@ -1179,7 +1222,13 @@ class RuntimeManager:
                         st.append_log(line)
                     if alloc_proc.returncode != 0:
                         if "503" in alloc_proc.stdout:
-                            raise RuntimeError(f"Google 当前无法分配 {rec.requested_gpu}（HTTP 503，可能暂无库存或受限）。")
+                            with self._lock:
+                                st.phase = "stopped"
+                                st.error = None
+                                st.message = f"暂未分配到 {rec.requested_gpu}（Google 当前暂无库存，可使用「自动抢卡」持续轮询）。"
+                                st.append_log(st.message)
+                            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                            return
                         raise RuntimeError(
                             alloc_proc.stdout.strip() or f"申请 {rec.requested_gpu} 失败（退出码 {alloc_proc.returncode}）。"
                         )
