@@ -929,6 +929,7 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
                     resp_hdrs = {
                         "Content-Type": resp.headers.get("Content-Type", "application/octet-stream"),
                         "X-Avatar-FPS": resp.headers.get("X-Avatar-FPS", "25"),
+                        "X-Render-FPS": resp.headers.get("X-Render-FPS", ""),
                         "X-Avatar-Format": resp.headers.get("X-Avatar-Format", "mp4"),
                     }
                     ws.send_json({"type": "status", "id": req_id, "code": resp.status_code, "headers": resp_hdrs})
@@ -1618,11 +1619,11 @@ AVATARS_DIR.mkdir(parents=True, exist_ok=True)
 import flash_head.src.pipeline.flash_head_pipeline as _fhp
 
 _cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
-# Avoid importing vllm._custom_ops unless vllm is installed on Ada/Hopper (sm_89+), and skip multi-minute max-autotune compile hangs.
+# Avoid importing vllm._custom_ops unless vllm is installed on Ada/Hopper (sm_89+), and skip multi-minute max-autotune / WanVAE Triton autotune hangs on non-H100.
 _fhp.USE_FP8_GEMM = bool(importlib.util.find_spec("vllm") is not None and _cap >= (8, 9))
 _fhp.COMPILE_MODEL = False
 _fhp.COMPILE_VAE = False
-_fhp.USE_FP16_VAE_ACCUM = bool(_cap[0] >= 8)
+_fhp.USE_FP16_VAE_ACCUM = bool(_cap >= (9, 0))
 
 if _cap[0] < 8:
     # Turing (e.g. Tesla T4 sm_75) has native FP16 Tensor Cores rather than BF16.
