@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +18,7 @@ from typing import Any
 
 from .config import AppConfig
 from .db import PanelDatabase, WorkerRecord
+from .model_config import ModelConfigStore
 from .runtime import RuntimeManager
 from .storage import CredentialVault
 from .worker_tunnel import WorkerTunnelHub
@@ -92,7 +95,9 @@ class _WorkerMetrics:
 
 
 class WorkerPoolDispatcher:
-    """Transport-aware, least-loaded round-robin slot scheduler with dynamic wait queue."""
+    """Transport-aware, prefix-affinity & least-loaded scheduler with dynamic wait queue."""
+
+    MAX_PREFIX_ENTRIES = 512
 
     def __init__(
         self,
@@ -108,6 +113,8 @@ class WorkerPoolDispatcher:
         self.max_queue_size = max_queue_size  # 0 = dynamic max(32, total_capacity * 4)
         self._cond = threading.Condition()
         self._metrics: dict[str, _WorkerMetrics] = {}
+        self._prefix_affinity: OrderedDict[str, str] = OrderedDict()
+        self._affinity_hits = 0
         self._seq = 0
         self._queued = 0
         self._total_requests = 0
@@ -130,7 +137,18 @@ class WorkerPoolDispatcher:
     def _is_direct(self, worker_id: str) -> bool:
         return self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id)
 
-    def acquire(self, *, exclude_ids: set[str] | None = None) -> WorkerRecord:
+    def _remember_affinity(self, prefix_key: str, worker_id: str) -> None:
+        self._prefix_affinity[prefix_key] = worker_id
+        self._prefix_affinity.move_to_end(prefix_key)
+        while len(self._prefix_affinity) > self.MAX_PREFIX_ENTRIES:
+            self._prefix_affinity.popitem(last=False)
+
+    def acquire(
+        self,
+        *,
+        exclude_ids: set[str] | None = None,
+        prefix_key: str | None = None,
+    ) -> WorkerRecord:
         excluded = exclude_ids or set()
         deadline = time.monotonic() + self.queue_timeout_seconds
         queued_counted = False
@@ -144,9 +162,11 @@ class WorkerPoolDispatcher:
                             "当前并发池中没有已就绪的 Colab GPU 实例。请在控制面板启动至少一台 GPU 实例。"
                         )
 
-                    # Pick direct-tunnel + least-loaded worker with a free slot, tie-broken by round-robin.
+                    preferred_wid = self._prefix_affinity.get(prefix_key) if prefix_key else None
+
+                    # Pick direct-tunnel + prefix-cache affinity + least-loaded worker, tie-broken by round-robin.
                     best: WorkerRecord | None = None
-                    best_key: tuple[int, float, int] | None = None
+                    best_key: tuple[int, int, float, int] | None = None
                     total_cap = 0
                     for w in candidates:
                         total_cap += w.max_concurrency
@@ -154,8 +174,9 @@ class WorkerPoolDispatcher:
                         if m.in_flight >= w.max_concurrency:
                             continue
                         transport_rank = 0 if self._is_direct(w.id) else 1
+                        affinity_rank = 0 if (preferred_wid is not None and w.id == preferred_wid) else 1
                         util_ratio = m.in_flight / max(1, w.max_concurrency)
-                        key = (transport_rank, util_ratio, m.last_seq)
+                        key = (transport_rank, affinity_rank, util_ratio, m.last_seq)
                         if best_key is None or key < best_key:
                             best_key = key
                             best = w
@@ -165,6 +186,10 @@ class WorkerPoolDispatcher:
                         m = self._get_metric(best.id)
                         m.in_flight += 1
                         m.last_seq = self._seq
+                        if prefix_key:
+                            if preferred_wid is not None and best.id == preferred_wid:
+                                self._affinity_hits += 1
+                            self._remember_affinity(prefix_key, best.id)
                         return best
 
                     remaining = deadline - time.monotonic()
@@ -257,6 +282,7 @@ class WorkerPoolDispatcher:
                 "queue_timeout_seconds": self.queue_timeout_seconds,
                 "total_requests": self._total_requests,
                 "total_failed": self._total_failed,
+                "affinity_hits": self._affinity_hits,
                 "last_request_at": self._last_request_at,
                 "last_status_code": self._last_status_code,
                 "per_worker": per_worker,
@@ -265,6 +291,34 @@ class WorkerPoolDispatcher:
 
 def _error_body(message: str, error_type: str = "upstream_error") -> dict[str, Any]:
     return {"error": {"message": message, "type": error_type}}
+
+
+def _compute_prefix_key(messages: Any) -> str | None:
+    """Compute a stable conversation-prefix hash for prompt-cache sticky routing across multiple GPUs."""
+    if not isinstance(messages, list) or not messages:
+        return None
+    parts: list[str] = []
+    total_chars = 0
+    for msg in messages[:2]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", ""))
+        content = msg.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+        else:
+            text = ""
+        parts.append(f"{role}:{text[:2048]}")
+        total_chars += len(text)
+    # Apply sticky routing for multi-turn chats (>= 2 messages) or substantial prompts (>= 512 chars).
+    if len(messages) < 2 and total_chars < 512:
+        return None
+    raw = "\n".join(parts).encode("utf-8", errors="ignore")
+    if not raw:
+        return None
+    return hashlib.sha256(raw).hexdigest()[:24]
 
 
 def _validate_messages(messages: Any) -> bool:
@@ -307,7 +361,11 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
         self.dispatcher = dispatcher
         self.channel_key = channel_key
         self.tunnel_hub = tunnel_hub
+        self.model_store = ModelConfigStore(db)
         self.popen_factory = popen_factory
+
+    def active_model_alias(self) -> str:
+        return self.model_store.get_profile().alias or self.app_config.model_alias
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -343,12 +401,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
-                    "model": self.server.app_config.model_alias,
+                    "model": self.server.active_model_alias(),
                     "ready_workers": stats["ready_workers_count"],
                     "direct_workers": stats["direct_workers_count"],
                     "total_capacity": stats["total_capacity"],
                     "active_in_flight": stats["active_in_flight"],
                     "queued_requests": stats["queued_requests"],
+                    "affinity_hits": stats["affinity_hits"],
                 },
             )
             return
@@ -363,7 +422,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 "object": "list",
                 "data": [
                     {
-                        "id": self.server.app_config.model_alias,
+                        "id": self.server.active_model_alias(),
                         "object": "model",
                         "created": 0,
                         "owned_by": "local-colab-pool",
@@ -386,11 +445,12 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self._send_json(413, _error_body("A JSON body of up to 16 MB is required.", "invalid_request_error"))
                 return
             body = json.loads(self.rfile.read(length))
-            if not isinstance(body, dict) or body.get("model") != self.server.app_config.model_alias:
+            active_alias = self.server.active_model_alias()
+            if not isinstance(body, dict) or body.get("model") != active_alias:
                 self._send_json(
                     400,
                     _error_body(
-                        f"Model must be '{self.server.app_config.model_alias}'.",
+                        f"Model must be '{active_alias}'.",
                         "invalid_request_error",
                     ),
                 )
@@ -435,10 +495,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         last_unavailable_msg: str | None = None
         ready_count = len(self.server.runtime.get_ready_pool_workers())
         max_attempts = max(3, min(ready_count, 6))
+        prefix_key = _compute_prefix_key(body.get("messages"))
 
         for _attempt in range(max_attempts):
             try:
-                worker = self.server.dispatcher.acquire(exclude_ids=excluded)
+                worker = self.server.dispatcher.acquire(exclude_ids=excluded, prefix_key=prefix_key)
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)
                 self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
@@ -697,7 +758,7 @@ class GatewayService:
             "running": running,
             "local_url": f"http://{self.config.gateway_host}:{port}",
             "port": port,
-            "model": self.config.model_alias,
+            "model": ModelConfigStore(self.db).get_profile().alias,
             "routing_mode": pool["routing_mode"],
             "active_account_id": self.db.get_channel_account(),
             "started_at": started_at,

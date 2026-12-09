@@ -192,6 +192,29 @@
               <button id="testBarkBtn" class="btn btn-xs btn-secondary" type="button">测试推送</button>
               <span id="barkStatusText" class="muted small"></span>
             </div>
+            <div class="adv-model-row">
+              <div class="adv-item">
+                <label for="modelPresetSelect">默认模型</label>
+                <select id="modelPresetSelect" class="select-sm"></select>
+              </div>
+              <div class="adv-item">
+                <label for="modelReasoningSelect">思考强度</label>
+                <select id="modelReasoningSelect" class="select-sm">
+                  <option value="low">标准 (low)</option>
+                  <option value="high">深度 (high)</option>
+                  <option value="xhigh">极深 (xhigh)</option>
+                  <option value="off">关闭 (off)</option>
+                </select>
+              </div>
+              <button id="saveModelBtn" class="btn btn-xs btn-secondary" type="button">保存默认模型</button>
+              <span id="modelStatusText" class="muted small"></span>
+            </div>
+            <div id="customModelFields" class="adv-model-custom hidden">
+              <input id="modelAliasInput" class="input-md" type="text" placeholder="模型别名，如 qwen4-custom" />
+              <input id="modelRepoInput" class="input-md" type="text" placeholder="HF 仓库，如 owner/repo" />
+              <input id="modelFileInput" class="input-md" type="text" placeholder="GGUF 文件名，如 model.gguf" />
+              <input id="modelOffloadInput" class="input-md" type="text" placeholder="层卸载规则（可选，留空不卸载）" />
+            </div>
           </div>
         </section>
 

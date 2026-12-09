@@ -25,6 +25,7 @@ from .colab_api import ColabAPIClient
 from .config import ALLOWED_GPUS, AppConfig
 from .db import PanelDatabase
 from .gateway import GatewayService
+from .model_config import ModelConfigStore
 from .notify import BarkNotifier
 from .oauth import OAuthFlowError, OAuthManager
 from .runtime import RuntimeManager
@@ -172,6 +173,19 @@ class HotReloadRequest(BaseModel):
     drain_timeout_seconds: float = Field(default=30.0, ge=0.0, le=180.0)
 
 
+class UpdateModelRequest(BaseModel):
+    preset_id: str | None = None
+    alias: str | None = None
+    repo: str | None = None
+    filename: str | None = None
+    revision: str | None = None
+    size_bytes: int | None = Field(default=None, ge=0)
+    sha256: str | None = None
+    offload_pattern: str | None = None
+    reasoning: str | None = None
+    reasoning_effort: str | None = None
+
+
 class UpdateWorkerPolicyRequest(BaseModel):
     idle_minutes: int | None = Field(default=None, ge=1, le=1440)
     keep_alive: bool | None = None
@@ -294,6 +308,7 @@ class PanelServices:
             signing_secret=self.config.master_key or self.config.access_key or "local-dev-cache",
         )
         self.notifier = BarkNotifier(self.config, self.db)
+        self.model_store = ModelConfigStore(self.db)
         self.tunnel_hub = WorkerTunnelHub(
             signing_secret=self.config.master_key or self.config.access_key or "local-dev-tunnel",
         )
@@ -303,6 +318,7 @@ class PanelServices:
             bin_cache=self.bin_cache,
             notifier=self.notifier,
             tunnel_hub=self.tunnel_hub,
+            model_store=self.model_store,
         )
         self.gateway = gateway or GatewayService(
             self.config,
@@ -694,7 +710,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "provider": provider,
             "public_url": public_url,
             "direct_mode": direct_mode,
-            "model_alias": svc.config.model_alias,
+            "model_alias": svc.model_store.get_profile().alias,
             "new_api_url": svc.config.new_api_url,
             "routing_mode": svc.db.get_routing_mode(),
             "active_account_id": active_id,
@@ -714,10 +730,28 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         except SyntaxError as exc:
             raise HTTPException(status_code=400, detail=f"代码语法校验失败，已中止热更新：{exc}") from exc
 
+    @app.get("/api/model")
+    def get_model_config() -> dict[str, Any]:
+        return svc.model_store.serialize()
+
+    @app.put("/api/model")
+    def update_model_config(payload: UpdateModelRequest) -> dict[str, Any]:
+        try:
+            svc.model_store.save_profile(payload.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "model": svc.model_store.serialize(),
+            "channel": _serialize_channel(),
+            "message": "已保存默认模型配置，下次开卡生效。",
+        }
+
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
         workers, pool = _serialize_workers()
         accounts = _serialize_accounts()
+        active_alias = svc.model_store.get_profile().alias
         return {
             "accounts": accounts,
             "summary": _accounts_summary(accounts),
@@ -725,9 +759,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "pool": pool,
             "cluster": svc.cluster.status(),
             "channel": _serialize_channel(),
+            "model": svc.model_store.serialize(),
             "notify": svc.notifier.status(),
             "allowed_gpus": list(ALLOWED_GPUS),
-            "model_alias": svc.config.model_alias,
+            "model_alias": active_alias,
             "new_api_url": svc.config.new_api_url,
             "auth_required": svc.auth.enabled,
         }

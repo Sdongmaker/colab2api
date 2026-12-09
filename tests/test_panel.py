@@ -217,7 +217,7 @@ def test_multi_gpu_workers_and_parallel_bootstrap_scripts(tmp_path: Path) -> Non
     assert "keep_alive_enabled = True" in boot
     assert "_parallel = 2" in boot
     assert "1048576" in boot and "131072" in boot
-    assert "--reasoning-effort" in boot and '"QWEN_REASONING_EFFORT": "low"' in boot
+    assert "--reasoning-effort" in boot and '"QWEN_REASONING_EFFORT": \'low\'' in boot
 
     patch = build_policy_update_script(idle_minutes=20, keep_alive=True)
     assert "qwen_idle.configure(1200, keep_alive=True)" in patch
@@ -1174,6 +1174,75 @@ def test_tunnel_disconnect_auto_marks_idle_released_worker_stopped(tmp_path: Pat
     assert st["phase"] == "stopped"
     assert "自动释放" in st["message"]
     assert svc.runtime.get_ready_pool_workers() == []
+
+
+def test_prefix_affinity_routing_kv_unified_and_default_model_config(tmp_path: Path) -> None:
+    from colab_panel.gateway import WorkerPoolDispatcher, _compute_prefix_key
+    from colab_panel.model_config import ModelConfigStore
+    from colab_panel.notebook import build_remote_bootstrap_script
+
+    _write_fake_oauth_files(tmp_path)
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="model-test-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    acc_id = "e" * 24
+    db.upsert_account(acc_id, "multi@example.com", acc_id)
+    db.create_worker(worker_id="w_p1", account_id=acc_id, session_name="qwen4-a100-p1", requested_gpu="A100", max_concurrency=1, in_pool=True)
+    db.create_worker(worker_id="w_p2", account_id=acc_id, session_name="qwen4-a100-p2", requested_gpu="A100", max_concurrency=1, in_pool=True)
+
+    svc = PanelServices(cfg, db=db, vault=CredentialVault(tmp_path, store=MemorySecretStore()))
+    svc.runtime.mark_worker_ready_for_test("w_p1")
+    svc.runtime.mark_worker_ready_for_test("w_p2")
+
+    # 1. Multi-turn conversation sticks to the same GPU for KV prompt cache hits, spills over when busy
+    disp = WorkerPoolDispatcher(svc.runtime)
+    pkey = _compute_prefix_key([
+        {"role": "system", "content": "You are a helpful assistant with a long persona."},
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": "Answer 1"},
+        {"role": "user", "content": "Turn 2"},
+    ])
+    assert pkey is not None
+
+    first = disp.acquire(prefix_key=pkey)
+    disp.release(first.id, ok=True, status_code=200, latency_ms=100.0)
+    second = disp.acquire(prefix_key=pkey)
+    assert second.id == first.id  # Sticky hit instead of round-robin bounce!
+    assert disp.snapshot_stats(db)["affinity_hits"] == 1
+
+    # While `first` is busy (in_flight=1/1), another request with same prefix spills cleanly to the other GPU
+    spill = disp.acquire(prefix_key=pkey)
+    assert spill.id != first.id
+    disp.release(second.id, ok=True, status_code=200, latency_ms=90.0)
+    disp.release(spill.id, ok=True, status_code=200, latency_ms=110.0)
+
+    # 2. Configurable default model API + validation + --kv-unified script generation
+    app = create_app(svc)
+    with TestClient(app) as client:
+        r_bad = client.put("/api/model", json={"preset_id": "custom", "alias": "bad", "repo": "not-a-repo", "filename": "x.bin"})
+        assert r_bad.status_code == 400
+
+        r_ok = client.put(
+            "/api/model",
+            json={"preset_id": "qwen4-35b-a3b-official", "reasoning": "on", "reasoning_effort": "high"},
+        )
+        assert r_ok.status_code == 200
+        active = r_ok.json()["model"]["active"]
+        assert active["alias"] == "qwen4-35b-a3b"
+        assert active["reasoning_effort"] == "high"
+        assert client.get("/api/state").json()["model_alias"] == "qwen4-35b-a3b"
+
+        boot = build_remote_bootstrap_script(
+            requested_gpu="H100",
+            idle_minutes=10,
+            keep_alive=False,
+            max_concurrency=2,
+            model_profile=ModelConfigStore(db).get_profile(),
+        )
+        compile(boot, "<custom-model-boot>", "exec")
+        assert '"QWEN_MODEL_ALIAS": \'qwen4-35b-a3b\'' in boot
+        assert '"QWEN_REASONING_EFFORT": \'high\'' in boot
+        assert "--kv-unified" in boot
+
 
 
 

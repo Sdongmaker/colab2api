@@ -16,6 +16,7 @@ from typing import Any
 from .bin_cache import BinaryCacheManager
 from .config import ALLOWED_GPUS, AppConfig
 from .db import PanelDatabase, WorkerRecord
+from .model_config import ModelConfigStore
 from .notebook import (
     build_heartbeat_script,
     build_monitor_script,
@@ -175,12 +176,14 @@ class RuntimeManager:
         bin_cache: BinaryCacheManager | None = None,
         notifier: BarkNotifier | None = None,
         tunnel_hub: WorkerTunnelHub | None = None,
+        model_store: ModelConfigStore | None = None,
     ) -> None:
         self.config = config
         self.db = db
         self.bin_cache = bin_cache
         self.notifier = notifier
         self.tunnel_hub = tunnel_hub
+        self.model_store = model_store or ModelConfigStore(db)
         self._lock = threading.RLock()
         self._states: dict[str, WorkerRuntimeState] = {}
         self._stop_event = threading.Event()
@@ -1115,6 +1118,7 @@ class RuntimeManager:
                 tunnel_url=tunnel_url,
                 tunnel_token=tunnel_token,
                 verify_mode="fast",
+                model_profile=self.model_store.get_profile(),
             )
 
             if created and self.FRESH_SESSION_WARMUP_SECONDS > 0:

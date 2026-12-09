@@ -15,6 +15,7 @@
     monitoringBusy: new Set(),
     snapshotCache: {}, // accountId -> latest snapshot (enables 0ms instant switching)
     channel: null,
+    modelConfig: null,
     notify: null,
     snapshot: null,
     oauthSession: null,
@@ -876,11 +877,49 @@
       : "未配置";
   }
 
+  function renderModelConfig() {
+    const m = state.modelConfig;
+    if (!m || !m.active) return;
+    const sel = $("modelPresetSelect");
+    const active = m.active;
+    const presets = m.presets || [];
+    if (sel.options.length === 0) {
+      for (const p of presets) {
+        const opt = document.createElement("option");
+        opt.value = p.preset_id;
+        opt.textContent = p.name || p.alias;
+        sel.appendChild(opt);
+      }
+      const customOpt = document.createElement("option");
+      customOpt.value = "custom";
+      customOpt.textContent = "自定义 HuggingFace GGUF…";
+      sel.appendChild(customOpt);
+    }
+    const isPreset = presets.some((p) => p.preset_id === active.preset_id);
+    if (document.activeElement !== sel) {
+      sel.value = isPreset ? active.preset_id : "custom";
+    }
+    const rSel = $("modelReasoningSelect");
+    if (document.activeElement !== rSel) {
+      rSel.value = active.reasoning === "off" ? "off" : active.reasoning_effort || "low";
+    }
+    const showCustom = sel.value === "custom";
+    $("customModelFields").classList.toggle("hidden", !showCustom);
+    if (showCustom) {
+      if (document.activeElement !== $("modelAliasInput")) $("modelAliasInput").value = active.alias || "";
+      if (document.activeElement !== $("modelRepoInput")) $("modelRepoInput").value = active.repo || "";
+      if (document.activeElement !== $("modelFileInput")) $("modelFileInput").value = active.filename || "";
+      if (document.activeElement !== $("modelOffloadInput")) $("modelOffloadInput").value = active.offload_pattern || "";
+    }
+    $("modelStatusText").textContent = `当前：${active.alias}`;
+  }
+
   function renderAll() {
     renderAccounts();
     renderPoolStrip();
     renderCluster();
     renderChannel();
+    renderModelConfig();
     renderNotify();
     renderWorkers();
   }
@@ -1009,6 +1048,7 @@
     state.pool = data.pool;
     state.cluster = data.cluster || null;
     state.channel = data.channel;
+    state.modelConfig = data.model || null;
     state.notify = data.notify || null;
     $("logoutBtn").classList.toggle("hidden", !data.auth_required);
     if (!state.accounts.some((a) => a.id === state.selectedAccountId)) {
@@ -1325,6 +1365,51 @@
       try {
         const res = await api("/api/notify/test", { method: "POST" });
         showToast(res.message);
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("modelPresetSelect").addEventListener("change", () => {
+      const selVal = $("modelPresetSelect").value;
+      const isCustom = selVal === "custom";
+      $("customModelFields").classList.toggle("hidden", !isCustom);
+      if (isCustom && state.modelConfig?.active) {
+        const a = state.modelConfig.active;
+        $("modelAliasInput").value = a.alias || "";
+        $("modelRepoInput").value = a.repo || "";
+        $("modelFileInput").value = a.filename || "";
+        $("modelOffloadInput").value = a.offload_pattern || "";
+      }
+    });
+
+    $("saveModelBtn").addEventListener("click", async () => {
+      const presetId = $("modelPresetSelect").value;
+      const effort = $("modelReasoningSelect").value;
+      const payload = {
+        preset_id: presetId,
+        reasoning: effort === "off" ? "off" : "on",
+        reasoning_effort: effort,
+      };
+      if (presetId === "custom") {
+        payload.alias = $("modelAliasInput").value.trim();
+        payload.repo = $("modelRepoInput").value.trim();
+        payload.filename = $("modelFileInput").value.trim();
+        payload.offload_pattern = $("modelOffloadInput").value.trim();
+        payload.revision = "main";
+        payload.size_bytes = 0;
+        payload.sha256 = "";
+      }
+      try {
+        const res = await api("/api/model", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        state.modelConfig = res.model;
+        if (res.channel) state.channel = res.channel;
+        renderChannel();
+        renderModelConfig();
+        showToast(res.message || "已保存默认模型配置");
       } catch (err) {
         showAlert("err", err.message);
       }

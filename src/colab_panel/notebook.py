@@ -5,6 +5,7 @@ import json
 from textwrap import dedent
 
 from .config import MODEL_ALIAS
+from .model_config import ModelProfile
 
 # Fast deployment script for soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed (MXFP4 GGUF):
 # - Pinned revision 2f5b36ccd9a25adb785059b2128309831f3fb795 & llama.cpp b13019
@@ -19,11 +20,14 @@ set -euo pipefail
 umask 077
 
 root=${QWEN_DIR:-"${HOME}/qwen4-ja"}
-file=Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf
-repo=soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF
-revision=2f5b36ccd9a25adb785059b2128309831f3fb795
-size=33025704448
-digest=9eecff9fb72e34b2a8980a7ca1ed6bc319de6d4a6b035b55ac392b9c64e3de58
+alias_name=${QWEN_MODEL_ALIAS:-"qwen4-ja-fixed"}
+file=${QWEN_MODEL_FILE:-"Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf"}
+local_file=$(basename "$file")
+repo=${QWEN_MODEL_REPO:-"soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF"}
+revision=${QWEN_MODEL_REV:-"2f5b36ccd9a25adb785059b2128309831f3fb795"}
+size=${QWEN_MODEL_SIZE:-33025704448}
+digest=${QWEN_MODEL_DIGEST:-"9eecff9fb72e34b2a8980a7ca1ed6bc319de6d4a6b035b55ac392b9c64e3de58"}
+offload_pattern=${QWEN_OFFLOAD_PATTERN:-'per_layer_token_embd\.weight=CPU'}
 tag=b13019
 commit=7f6ead10de4fdc3ddd5028db4de6d1dd3d8694b2
 src="$root/llama.cpp-$tag"
@@ -34,6 +38,25 @@ verify_mode=${QWEN_VERIFY_MODE:-"fast"}
 cache_url=${QWEN_CACHE_URL:-""}
 cache_token=${QWEN_CACHE_TOKEN:-""}
 model_url="https://huggingface.co/$repo/resolve/$revision/$file?download=true"
+
+resolve_remote_size() {
+    if [[ "$size" =~ ^[1-9][0-9]*$ ]]; then
+        return 0
+    fi
+    size=$(python3 - "$model_url" <<'PY'
+import sys, requests
+r = requests.get(sys.argv[1], headers={"Range": "bytes=0-0"}, allow_redirects=True, stream=True, timeout=25)
+cr = r.headers.get("Content-Range", "")
+cl = r.headers.get("Content-Length", "0")
+r.close()
+if "/" in cr:
+    print(cr.rsplit("/", 1)[-1].strip())
+else:
+    print(cl.strip() or "0")
+PY
+)
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || fail "无法从 HuggingFace 获取模型体积，请检查仓库与文件名：$repo / $file"
+}
 
 usage() {
     cat <<'HELP'
@@ -59,7 +82,7 @@ with open(sys.argv[1], "rb") as f:
 if magic != b"GGUF":
     raise SystemExit("文件头不是有效 GGUF 格式。")
 PY
-    if [[ "$verify_mode" == "strict" ]]; then
+    if [[ "$verify_mode" == "strict" && -n "$digest" ]]; then
         local actual
         actual=$(sha256sum "$target")
         if [[ "${actual%% *}" != "$digest" ]]; then
@@ -71,23 +94,23 @@ PY
 }
 
 download_model() {
-    local part="$root/$file.part"
-    if [[ -f "$root/$file" ]]; then
-        if verify_model_file "$root/$file"; then
-            echo "模型权重已就绪（复用本地文件）。"
+    local part="$root/$local_file.part"
+    if [[ -f "$root/$local_file" ]]; then
+        if verify_model_file "$root/$local_file"; then
+            echo "模型权重已就绪（复用本地文件：$local_file）。"
             return 0
         fi
-        fail "已有模型校验失败，请移走 $root/$file 后重试。"
+        fail "已有模型校验失败，请移走 $root/$local_file 后重试。"
     fi
 
     if [[ ! -f "$part" || "$(stat -c %s "$part")" != "$size" ]]; then
         if command -v aria2c >/dev/null 2>&1; then
-            echo "使用 aria2c 16 线程高速拉取 33.03 GB 权重…"
+            echo "使用 aria2c 16 线程高速拉取权重（$local_file）…"
             aria2c -x 16 -s 16 -k 16M --file-allocation=none --continue=true \
                 --summary-interval=15 --console-log-level=warn \
-                -d "$root" -o "$file.part" "$model_url"
+                -d "$root" -o "$local_file.part" "$model_url"
         else
-            echo "使用 16 线程 HTTP Range 高速拉取 33.03 GB 权重…"
+            echo "使用 16 线程 HTTP Range 高速拉取权重（$local_file）…"
             python3 - "$model_url" "$part" "$size" <<'PY' || \
                 curl --fail --silent --show-error --location --retry 4 --connect-timeout 25 --continue-at - \
                     --output "$part" "$model_url"
@@ -158,7 +181,7 @@ PY
         rm -f -- "$part"
         fail '模型下载校验失败，已清理临时文件，请重试。'
     fi
-    mv -- "$part" "$root/$file"
+    mv -- "$part" "$root/$local_file"
     echo "模型权重校验通过（模式：$verify_mode）。"
 }
 
@@ -247,10 +270,11 @@ prepare() {
         echo "检测到已有准备任务正在后台运行，等待其完成…"
         flock 9
     fi
-    part="$root/$file.part"
+    resolve_remote_size
+    part="$root/$local_file.part"
     already=0
-    if [[ -f "$root/$file" ]]; then
-        already=$(stat -c %s "$root/$file")
+    if [[ -f "$root/$local_file" ]]; then
+        already=$(stat -c %s "$root/$local_file")
     elif [[ -f "$part" ]]; then
         already=$(stat -c %s "$part")
     fi
@@ -283,16 +307,31 @@ PY
 }
 
 serve() {
-    [[ -x "$server" && -f "$root/$file" && -s "$keyfile" ]] || fail '请先运行 prepare。'
+    [[ -x "$server" && -f "$root/$local_file" && -s "$keyfile" ]] || fail '请先运行 prepare。'
     export LD_LIBRARY_PATH="$bindir:${LD_LIBRARY_PATH:-}"
     local kv_type="${QWEN_KV_TYPE:-q8_0}"
-    exec "$server" -m "$root/$file" -a qwen4-ja-fixed \
-        -ngl auto -ot 'per_layer_token_embd\.weight=CPU' \
-        -fa on -ctk "$kv_type" -ctv "$kv_type" \
-        -c "${QWEN_CTX:-1048576}" -np "${QWEN_PARALLEL:-1}" --jinja \
-        --reasoning "${QWEN_REASONING:-on}" \
-        --reasoning-effort "${QWEN_REASONING_EFFORT:-low}" \
-        --reasoning-format "${QWEN_REASONING_FORMAT:-deepseek}" \
+    local parallel="${QWEN_PARALLEL:-1}"
+    local kv_unified="${QWEN_KV_UNIFIED:-auto}"
+    local extra_args=()
+    if [[ -n "$offload_pattern" ]]; then
+        extra_args+=(-ot "$offload_pattern")
+    fi
+    if [[ "$kv_unified" == "1" || ( "$kv_unified" == "auto" && "$parallel" -gt 1 ) ]]; then
+        extra_args+=(--kv-unified)
+    fi
+    if [[ "${QWEN_REASONING:-on}" == "on" ]]; then
+        extra_args+=(
+            --reasoning on
+            --reasoning-effort "${QWEN_REASONING_EFFORT:-low}"
+            --reasoning-format "${QWEN_REASONING_FORMAT:-deepseek}"
+        )
+    else
+        extra_args+=(--reasoning off)
+    fi
+    exec "$server" -m "$root/$local_file" -a "$alias_name" \
+        -ngl auto -fa on -ctk "$kv_type" -ctv "$kv_type" \
+        -c "${QWEN_CTX:-1048576}" -np "$parallel" --jinja \
+        "${extra_args[@]}" \
         --host "${QWEN_BIND:-127.0.0.1}" --port "${QWEN_PORT:-18080}" \
         --api-key-file "$keyfile"
 }
@@ -416,7 +455,7 @@ import socket
 import requests
 
 local_base = "http://127.0.0.1:18080"
-alias = {MODEL_ALIAS!r}
+alias = env.get("QWEN_MODEL_ALIAS", {MODEL_ALIAS!r})
 log_path = root / "server.log"
 
 
@@ -432,7 +471,7 @@ def model_is_ready(headers):
 
 def ensure_model():
     global qwen_process
-    marker = root / "prepared-7f6ead10-2f5b36cc-v2"
+    marker = root / env.get("QWEN_PREPARE_MARKER", "prepared-7f6ead10-2f5b36cc-v2")
     if not marker.exists():
         print("COLABPANEL_STAGE preparing", flush=True)
         _prep = subprocess.Popen(
@@ -458,7 +497,7 @@ def ensure_model():
         except Exception:
             _cur_ctx = 0
         _want_ctx = int(env.get("QWEN_CTX", "1048576"))
-        _cfg_sig = f"{{_want_ctx}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}"
+        _cfg_sig = f"{{env.get('QWEN_MODEL_ALIAS', '')}}:{{env.get('QWEN_MODEL_FILE', '')}}:{{_want_ctx}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_PARALLEL', '1')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}"
         _sig_file = root / "serve-config.sig"
         _cur_sig = _sig_file.read_text().strip() if _sig_file.exists() else ""
         if _cur_ctx >= _want_ctx and _cur_sig == _cfg_sig:
@@ -475,7 +514,7 @@ def ensure_model():
         time.sleep(1.0)
     print("COLABPANEL_STAGE loading", flush=True)
     (root / "serve-config.sig").write_text(
-        f"{{env.get('QWEN_CTX', '1048576')}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}",
+        f"{{env.get('QWEN_MODEL_ALIAS', '')}}:{{env.get('QWEN_MODEL_FILE', '')}}:{{env.get('QWEN_CTX', '1048576')}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_PARALLEL', '1')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}",
         encoding="utf-8",
     )
     previous = globals().get("qwen_process")
@@ -890,8 +929,10 @@ def build_remote_bootstrap_script(
     tunnel_url: str = "",
     tunnel_token: str = "",
     verify_mode: str = "fast",
+    model_profile: ModelProfile | None = None,
 ) -> str:
     """Build the self-contained Python program executed inside the Colab kernel on startup."""
+    profile = model_profile or ModelProfile()
     script_literal = json.dumps(DEPLOY_QWEN4_SH)
     parallel = max(1, int(max_concurrency))
     fallback_ctx = 1048576 if requested_gpu in ("A100", "H100") else 131072
@@ -955,7 +996,8 @@ else:
     _kv_type = "q4_0"
 
 _parallel = {parallel!r}
-print(f"上下文窗口已配置：{{_auto_ctx}} tokens（KV={{_kv_type}}，并发槽位 {{_parallel}}，默认思考强度 low）", flush=True)
+_kv_mode = "kv-unified" if _parallel > 1 else "single-slot"
+print(f"默认模型：{profile.alias}（{profile.repo}），上下文 {{_auto_ctx}} tokens（KV={{_kv_type}} · {{_kv_mode}}，并发槽位 {{_parallel}}，思考={profile.reasoning}/{profile.reasoning_effort}）", flush=True)
 
 free_gib = shutil.disk_usage(root).free / 2**30
 print(f"本地磁盘可用 {{free_gib:.1f}} GiB", flush=True)
@@ -964,10 +1006,19 @@ env = {{
     "QWEN_DIR": str(root),
     "QWEN_BIND": "127.0.0.1",
     "QWEN_PORT": "18080",
+    "QWEN_MODEL_ALIAS": {profile.alias!r},
+    "QWEN_MODEL_REPO": {profile.repo!r},
+    "QWEN_MODEL_FILE": {profile.filename!r},
+    "QWEN_MODEL_REV": {profile.revision!r},
+    "QWEN_MODEL_SIZE": {str(profile.size_bytes)!r},
+    "QWEN_MODEL_DIGEST": {profile.sha256!r},
+    "QWEN_OFFLOAD_PATTERN": {profile.offload_pattern!r},
+    "QWEN_PREPARE_MARKER": {profile.cache_marker!r},
     "QWEN_CTX": str(_auto_ctx),
     "QWEN_KV_TYPE": _kv_type,
-    "QWEN_REASONING": "on",
-    "QWEN_REASONING_EFFORT": "low",
+    "QWEN_KV_UNIFIED": "auto",
+    "QWEN_REASONING": {profile.reasoning!r},
+    "QWEN_REASONING_EFFORT": {profile.reasoning_effort!r},
     "QWEN_REASONING_FORMAT": "deepseek",
     "QWEN_PARALLEL": str(_parallel),
     "QWEN_VERIFY_MODE": {verify_mode!r},
