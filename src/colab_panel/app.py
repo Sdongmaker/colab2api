@@ -567,9 +567,15 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             return
         await svc.tunnel_hub.handle_websocket(worker_id, websocket)
 
-    @app.get("/", response_class=FileResponse)
-    def index_page() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    @app.get("/", response_class=HTMLResponse)
+    def index_page() -> HTMLResponse:
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        for asset in ("app.js", "styles.css"):
+            asset_path = STATIC_DIR / asset
+            if asset_path.is_file():
+                digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:10]
+                html = html.replace(f"/static/{asset}", f"/static/{asset}?v={digest}")
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     @app.get("/oauth/callback", response_class=HTMLResponse)
     def oauth_callback_helper() -> HTMLResponse:

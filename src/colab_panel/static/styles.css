@@ -594,6 +594,7 @@ body {
   color: var(--text);
   font-size: 12px;
 }
+#launchModelSelect { min-width: 195px; max-width: 280px; }
 .adv-model-row {
   flex-basis: 100%;
   display: flex;

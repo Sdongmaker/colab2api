@@ -913,24 +913,28 @@
       customOpt.textContent = "自定义 HuggingFace GGUF…";
       sel.appendChild(customOpt);
     }
-    if (lSel) {
-      const prevVal = state.selectedLaunchModel || lSel.value;
-      lSel.innerHTML = "";
-      const defOpt = document.createElement("option");
-      defOpt.value = "default";
-      defOpt.textContent = `默认 · ${active.alias}`;
-      lSel.appendChild(defOpt);
-      for (const p of presets) {
-        if (p.preset_id === active.preset_id && p.alias === active.alias) continue;
-        const opt = document.createElement("option");
-        opt.value = p.preset_id;
-        opt.textContent = p.name || p.alias;
-        lSel.appendChild(opt);
-      }
-      if (prevVal && Array.from(lSel.options).some((o) => o.value === prevVal)) {
-        lSel.value = prevVal;
-      } else {
-        syncLaunchModelForGpu(state.selectedGpu);
+    if (lSel && document.activeElement !== lSel) {
+      const sig = `${active.preset_id}:${active.alias}:${presets.map((p) => p.preset_id).join(",")}`;
+      if (lSel.dataset.sig !== sig) {
+        const prevVal = state.selectedLaunchModel || lSel.value;
+        lSel.innerHTML = "";
+        const defOpt = document.createElement("option");
+        defOpt.value = "default";
+        defOpt.textContent = `默认 · ${active.alias}`;
+        lSel.appendChild(defOpt);
+        for (const p of presets) {
+          if (p.preset_id === active.preset_id && p.alias === active.alias) continue;
+          const opt = document.createElement("option");
+          opt.value = p.preset_id;
+          opt.textContent = p.name || p.alias;
+          lSel.appendChild(opt);
+        }
+        lSel.dataset.sig = sig;
+        if (prevVal && Array.from(lSel.options).some((o) => o.value === prevVal)) {
+          lSel.value = prevVal;
+        } else {
+          syncLaunchModelForGpu(state.selectedGpu);
+        }
       }
     }
     const isPreset = presets.some((p) => p.preset_id === active.preset_id);
