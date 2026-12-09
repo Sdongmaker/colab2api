@@ -27,7 +27,7 @@ from .notify import BarkNotifier
 from .worker_tunnel import WorkerTunnelHub
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-HEARTBEAT_INTERVAL_SECONDS = 720  # 12 minutes
+HEARTBEAT_INTERVAL_SECONDS = 480  # 8 minutes (prevents Google Colab's ~20m headless kernel idle kill)
 DIRECT_TELEMETRY_INTERVAL_SECONDS = 20  # auto-refresh VRAM/load/temp over direct WS tunnel
 
 FATAL_BOOTSTRAP_MARKERS = (
@@ -1572,16 +1572,14 @@ class RuntimeManager:
         return {"worker": self.get_worker_status(worker_id), "telemetry": parsed, "sampled_at": now}
 
     def _heartbeat_loop(self) -> None:
-        """Keep active keep_alive workers alive against Colab platform idle disconnect."""
+        """Send silent Jupyter kernel heartbeats for ALL ready workers so Colab doesn't kill active direct-WS GPUs at ~20m."""
         while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
             for rec in self.db.list_workers():
-                if not rec.keep_alive:
-                    continue
                 with self._lock:
                     st = self._states.get(rec.id)
                     if st is None or st.busy or st.phase != "ready":
                         continue
-                cli, cli_env = self._cli_command_and_env(rec.account_id)
+                cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=1, request_timeout=25)
                 try:
                     res = subprocess.run(
                         [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
@@ -1597,6 +1595,6 @@ class RuntimeManager:
                         timeout=30,
                     )
                     if res.returncode == 0:
-                        st.append_log("持续在线心跳已确认。")
+                        st.append_log("内核防断连静默心跳已确认。")
                 except Exception:
                     pass

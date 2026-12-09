@@ -1060,11 +1060,14 @@ else:
 
 
 def build_heartbeat_script() -> str:
-    """Lightweight keep-alive heartbeat cell to prevent Colab platform idle disconnect."""
+    """Silent Jupyter kernel heartbeat to prevent Google Colab's ~20m headless idle kill without resetting IdleRelease."""
     return dedent("""
 import json as _json
+from pathlib import Path as _Path
+if "qwen_idle" in globals() and hasattr(qwen_idle, "mark_silent_cell"):
+    qwen_idle.mark_silent_cell()
 if "model_is_ready" in globals() and "env" in globals():
-    _key = Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+    _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
     _ok = model_is_ready({"Authorization": "Bearer " + _key})
     print("COLABPANEL_HEARTBEAT " + _json.dumps({"ready": bool(_ok)}), flush=True)
 else:
