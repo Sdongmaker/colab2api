@@ -1644,6 +1644,34 @@ from flash_head.inference import (
 
 _pipe_lock = threading.Lock()
 pipeline = get_pipeline(world_size=1, ckpt_dir=CKPT_DIR, model_type=MODEL_TYPE, wav2vec_dir=WAV2VEC_DIR)
+
+# Transformers 4.50+/5.x moved Wav2Vec2 hidden_states collection to @check_model_inputs hooks on PreTrainedModel.forward,
+# which SoulX-FlashHead's custom Wav2Vec2Model.forward override lacks (leaving embeddings.hidden_states as None).
+_orig_ae_fwd = pipeline.audio_encoder.forward
+
+
+def _compat_ae_fwd(*args, **kwargs):
+    want_hs = bool(kwargs.get("output_hidden_states", False))
+    captured = []
+    handles = []
+    if want_hs:
+        for _lyr in pipeline.audio_encoder.encoder.layers:
+            handles.append(
+                _lyr.register_forward_hook(
+                    lambda _m, _inp, out: captured.append(out[0] if isinstance(out, tuple) else out)
+                )
+            )
+    try:
+        res = _orig_ae_fwd(*args, **kwargs)
+    finally:
+        for _h in handles:
+            _h.remove()
+    if want_hs and getattr(res, "hidden_states", None) is None and captured:
+        res.hidden_states = (captured[0], *captured)
+    return res
+
+
+pipeline.audio_encoder.forward = _compat_ae_fwd
 _avatar_cache: dict[str, dict] = {{}}
 
 app = FastAPI(title="Colab2API SoulX-FlashHead Worker")
