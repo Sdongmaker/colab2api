@@ -1452,6 +1452,7 @@ env = {{
     "QWEN_DIR": str(root),
     "QWEN_KEY_FILE": str(key_file),
     "QWEN_API_KEY": local_key,
+    "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
 }}
 
 
@@ -1589,6 +1590,8 @@ os.chdir(str(REPO_DIR))
 # 1) mediapipe lacks Python 3.13 wheels on Colab; facecrop imports it at top-level even when use_face_crop=False.
 if importlib.util.find_spec("mediapipe") is None and "mediapipe" not in sys.modules:
     sys.modules["mediapipe"] = types.ModuleType("mediapipe")
+if importlib.util.find_spec("pyloudnorm") is None and "pyloudnorm" not in sys.modules:
+    sys.modules["pyloudnorm"] = types.ModuleType("pyloudnorm")
 
 # 2) xfuser is only used when world_size > 1 (USP multi-GPU); stub top-level imports for single-GPU workers.
 if importlib.util.find_spec("xfuser") is None and "xfuser" not in sys.modules:
@@ -1890,12 +1893,14 @@ local_base = "http://127.0.0.1:18080"
 log_path = root / "server.log"
 (root / "avatar_server.py").write_text({server_literal}, encoding="utf-8")
 
+os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 env = {{
     **os.environ,
     "QWEN_DIR": str(root),
     "QWEN_KEY_FILE": str(key_file),
     "QWEN_API_KEY": local_key,
     "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor_cache"),
+    "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
 }}
 if {model_type!r} == "pro":
     env["FLASHHEAD_LOSSY_ACCEL"] = "1"
@@ -1922,13 +1927,15 @@ def ensure_flashhead_server():
     try:
         import loguru as _lg  # noqa: F401
         import diffusers as _df  # noqa: F401
+        import pyloudnorm as _pln  # noqa: F401
     except ImportError:
         print("正在安装实时口型渲染 Python 运行时依赖…", flush=True)
         subprocess.run([
             sys.executable, "-m", "pip", "install", "-q", "-U",
             "huggingface_hub", "fastapi", "uvicorn", "soundfile", "librosa",
             "einops", "easydict", "ftfy", "opencv-python-headless", "loguru",
-            "pyyaml", "imageio", "imageio-ffmpeg", "scikit-image", "diffusers", "accelerate",
+            "pyloudnorm", "pyyaml", "imageio", "imageio-ffmpeg", "scikit-image",
+            "diffusers", "accelerate",
         ], check=True)
 
     ckpt_dir = root / "models" / "SoulX-FlashHead-1_3B"
