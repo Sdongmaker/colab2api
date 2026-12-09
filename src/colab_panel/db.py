@@ -47,6 +47,9 @@ class WorkerRecord:
     allocated_at: int | None = None
     ready_at: int | None = None
     last_kernel_exec_at: int | None = None
+    engine: str = "llama_cpp"  # llama_cpp | laya
+    model_alias: str = ""
+    model_profile_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,9 @@ class PanelDatabase:
                 ("allocated_at", "INTEGER"),
                 ("ready_at", "INTEGER"),
                 ("last_kernel_exec_at", "INTEGER"),
+                ("engine", "TEXT NOT NULL DEFAULT 'llama_cpp'"),
+                ("model_alias", "TEXT NOT NULL DEFAULT ''"),
+                ("model_profile_json", "TEXT NOT NULL DEFAULT ''"),
             )
             for col_name, col_def in worker_migrations:
                 if col_name not in wcols:
@@ -172,6 +178,9 @@ class PanelDatabase:
                 if ("last_kernel_exec_at" in keys and row["last_kernel_exec_at"] is not None)
                 else None
             ),
+            engine=str(row["engine"] or "llama_cpp") if "engine" in keys else "llama_cpp",
+            model_alias=str(row["model_alias"] or "") if "model_alias" in keys else "",
+            model_profile_json=str(row["model_profile_json"] or "") if "model_profile_json" in keys else "",
         )
 
     # --- Accounts ---
@@ -350,6 +359,9 @@ class PanelDatabase:
         max_concurrency: int = 1,
         in_pool: bool = True,
         created_at: int | None = None,
+        engine: str = "llama_cpp",
+        model_alias: str = "",
+        model_profile_json: str = "",
     ) -> WorkerRecord:
         if self.get_account(account_id) is None:
             raise KeyError(f"账号 {account_id} 不存在。")
@@ -363,9 +375,10 @@ class PanelDatabase:
                 """
                 INSERT INTO workers(
                     id, account_id, session_name, requested_gpu, actual_gpu,
-                    high_mem, idle_minutes, keep_alive, max_concurrency, in_pool, created_at
+                    high_mem, idle_minutes, keep_alive, max_concurrency, in_pool, created_at,
+                    engine, model_alias, model_profile_json
                 )
-                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     worker_id,
@@ -378,6 +391,9 @@ class PanelDatabase:
                     int(max_concurrency),
                     int(in_pool),
                     ts,
+                    str(engine or "llama_cpp"),
+                    str(model_alias or ""),
+                    str(model_profile_json or ""),
                 ),
             )
         worker = self.get_worker(worker_id)

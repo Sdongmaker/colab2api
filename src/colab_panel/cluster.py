@@ -183,7 +183,13 @@ class ClusterOrchestrator:
                 return []
 
             workers = self.runtime.list_workers()
-            active_in_pool = [w for w in workers if w.get("in_pool", True) and w.get("phase") in ACTIVE_PHASES]
+            active_in_pool = [
+                w
+                for w in workers
+                if w.get("in_pool", True)
+                and (w.get("engine") or "llama_cpp") == "llama_cpp"
+                and w.get("phase") in ACTIVE_PHASES
+            ]
             deficit = cfg.target_replicas - len(active_in_pool)
             self._last_reconcile_at = int(time.time())
             if deficit <= 0:

@@ -448,7 +448,8 @@
     $("singleAccountWrap").classList.toggle("hidden", mode !== "single_account");
     $("channelAccountSelect").value = ch.active_account_id;
     $("channelKeyText").textContent = ch.key_masked || "—";
-    $("channelModelText").textContent = ch.model_alias || "qwen4-ja-fixed";
+    $("channelModelText").textContent = ch.models_csv || ch.model_alias || "qwen4-ja-fixed";
+    $("channelModelText").title = ch.models_csv || ch.model_alias || "";
     const newApiLink = $("newApiLink");
     if (ch.new_api_url) {
       newApiLink.href = ch.new_api_url;
@@ -497,6 +498,7 @@
       b.innerHTML = `<span>${g.name}</span><span class="vram-sub">${g.vram}</span>`;
       b.addEventListener("click", () => {
         state.selectedGpu = g.name;
+        syncLaunchModelForGpu(g.name);
         renderGpuPills(gpuOptions, preferredGpu);
       });
       wrap.appendChild(b);
@@ -608,10 +610,15 @@
             : `<span class="pill pill-muted" title="标准 CLI 转发">标准链路</span>`
           : "";
 
+      const modelBadge = w.model_alias
+        ? `<span class="pill ${w.engine === "laya" ? "pill-hunt" : "pill-muted"}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
+        : "";
+
       card.innerHTML = `
         <div class="worker-head">
           <div class="worker-id-group">
             <span class="worker-gpu-tag">${w.requested_gpu}${w.high_mem ? " HM" : ""}</span>
+            ${modelBadge}
             <span class="pill ${phaseCls}">${phaseLabel}</span>
             ${transportBadge}
             <span class="worker-code">${w.id}</span>
@@ -877,14 +884,25 @@
       : "未配置";
   }
 
+  function syncLaunchModelForGpu(gpu) {
+    const lSel = $("launchModelSelect");
+    if (!lSel || lSel.options.length === 0) return;
+    const isLight = gpu === "T4" || gpu === "L4";
+    const target = isLight && Array.from(lSel.options).some((o) => o.value === "laya-vega-top") ? "laya-vega-top" : "default";
+    lSel.value = target;
+    state.selectedLaunchModel = target;
+  }
+
   function renderModelConfig() {
     const m = state.modelConfig;
     if (!m || !m.active) return;
     const sel = $("modelPresetSelect");
+    const lSel = $("launchModelSelect");
     const active = m.active;
     const presets = m.presets || [];
     if (sel.options.length === 0) {
       for (const p of presets) {
+        if ((p.engine || "llama_cpp") !== "llama_cpp") continue;
         const opt = document.createElement("option");
         opt.value = p.preset_id;
         opt.textContent = p.name || p.alias;
@@ -894,6 +912,26 @@
       customOpt.value = "custom";
       customOpt.textContent = "自定义 HuggingFace GGUF…";
       sel.appendChild(customOpt);
+    }
+    if (lSel) {
+      const prevVal = state.selectedLaunchModel || lSel.value;
+      lSel.innerHTML = "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "default";
+      defOpt.textContent = `默认 · ${active.alias}`;
+      lSel.appendChild(defOpt);
+      for (const p of presets) {
+        if (p.preset_id === active.preset_id && p.alias === active.alias) continue;
+        const opt = document.createElement("option");
+        opt.value = p.preset_id;
+        opt.textContent = p.name || p.alias;
+        lSel.appendChild(opt);
+      }
+      if (prevVal && Array.from(lSel.options).some((o) => o.value === prevVal)) {
+        lSel.value = prevVal;
+      } else {
+        syncLaunchModelForGpu(state.selectedGpu);
+      }
     }
     const isPreset = presets.some((p) => p.preset_id === active.preset_id);
     if (document.activeElement !== sel) {
@@ -931,11 +969,13 @@
       state.workers = res.workers;
       state.pool = res.pool;
       if (res.cluster) state.cluster = res.cluster;
+      if (res.channel) state.channel = res.channel;
       state.accounts = res.accounts;
       if (res.summary) state.summary = res.summary;
       renderAccounts();
       renderPoolStrip();
       renderCluster();
+      renderChannel();
       renderWorkers();
       if (hadBusy && !state.workers.some((w) => w.busy)) {
         await refreshSnapshot(true);
@@ -1310,9 +1350,14 @@
       saveAccountPolicy({ keep_alive: !current });
     });
 
+    $("launchModelSelect").addEventListener("change", (ev) => {
+      state.selectedLaunchModel = ev.target.value;
+    });
+
     $("huntWorkerBtn").addEventListener("click", async () => {
       const gpu = state.selectedGpu;
       if (!gpu) return;
+      const modelPreset = $("launchModelSelect")?.value || "default";
       const idleMinutes = Number($("idleMinutesInput").value) || 10;
       const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);
       const highMem = $("highMemCheck").checked;
@@ -1326,6 +1371,7 @@
           method: "POST",
           body: JSON.stringify({
             gpu,
+            model_preset: modelPreset,
             interval_seconds: intervalSeconds,
             max_attempts: Number.isFinite(maxAttempts) && maxAttempts >= 0 ? maxAttempts : 0,
             idle_minutes: idleMinutes,
@@ -1337,10 +1383,11 @@
         });
         state.workers = res.workers;
         state.pool = res.pool;
+        if (res.channel) state.channel = res.channel;
         state.accounts = res.accounts;
         state.expandedLogs.add(res.worker.id);
         renderAll();
-        showToast(`已开始抢卡 ${res.worker.id}（${gpu}）`);
+        showToast(`已开始抢卡 ${res.worker.id}（${gpu} · ${res.worker.model_alias || modelPreset}）`);
       } catch (err) {
         showAlert("err", err.message);
       }
@@ -1418,6 +1465,7 @@
     $("launchWorkerBtn").addEventListener("click", async () => {
       const gpu = state.selectedGpu;
       if (!gpu) return;
+      const modelPreset = $("launchModelSelect")?.value || "default";
       const idleMinutes = Number($("idleMinutesInput").value) || 10;
       const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);
       const highMem = $("highMemCheck").checked;
@@ -1428,6 +1476,7 @@
           method: "POST",
           body: JSON.stringify({
             gpu,
+            model_preset: modelPreset,
             idle_minutes: idleMinutes,
             keep_alive: keepAlive,
             high_mem: highMem,
@@ -1437,10 +1486,11 @@
         });
         state.workers = res.workers;
         state.pool = res.pool;
+        if (res.channel) state.channel = res.channel;
         state.accounts = res.accounts;
         state.expandedLogs.add(res.worker.id);
         renderAll();
-        showToast(`已启动 ${res.worker.id}（${gpu}）`);
+        showToast(`已启动 ${res.worker.id}（${gpu} · ${res.worker.model_alias || modelPreset}）`);
       } catch (err) {
         showAlert("err", err.message);
       }

@@ -18,7 +18,7 @@ from typing import Any
 
 from .config import AppConfig
 from .db import PanelDatabase, WorkerRecord
-from .model_config import ModelConfigStore
+from .model_config import MODEL_PRESETS, ModelConfigStore
 from .runtime import RuntimeManager
 from .storage import CredentialVault
 from .worker_tunnel import WorkerTunnelHub
@@ -53,6 +53,29 @@ def _channel_request():
             else:
                 emit("body", response.content)
 _channel_request()
+"""
+
+KERNEL_SYSTEMONE_CELL = """
+import base64 as _b64, json as _json, requests as _requests
+from pathlib import Path as _Path
+def _channel_systemone():
+    def emit(kind, data):
+        print("COLABCHANNEL " + kind + " " + _b64.b64encode(data).decode("ascii"), flush=True)
+    if "qwen_idle" not in globals() or "model_is_ready" not in globals():
+        emit("unavailable", b"Laya runtime is not started. Start a Laya GPU worker from the Web Control Panel.")
+        return
+    body = _json.loads(_b64.b64decode("PAYLOAD"))
+    with qwen_idle.activity():
+        headers = {"Authorization": "Bearer " + _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]}
+        with _requests.post(
+            local_base + "/v1/systemone",
+            json=body,
+            headers=headers,
+            timeout=(5, 180),
+        ) as response:
+            emit("status", str(response.status_code).encode())
+            emit("body", response.content)
+_channel_systemone()
 """
 
 ALLOWED_OPENAI_FIELDS = (
@@ -148,6 +171,8 @@ class WorkerPoolDispatcher:
         *,
         exclude_ids: set[str] | None = None,
         prefix_key: str | None = None,
+        model: str | None = None,
+        engine: str | None = None,
     ) -> WorkerRecord:
         excluded = exclude_ids or set()
         deadline = time.monotonic() + self.queue_timeout_seconds
@@ -156,10 +181,15 @@ class WorkerPoolDispatcher:
         with self._cond:
             try:
                 while True:
-                    candidates = [w for w in self.runtime.get_ready_pool_workers() if w.id not in excluded]
+                    ready_pool = self.runtime.get_ready_pool_workers(model=model, engine=engine)
+                    if not ready_pool and engine == "laya" and model == "laya":
+                        # Allow generic "laya" model name to route to any ready Laya worker (e.g. laya-multilingual).
+                        ready_pool = self.runtime.get_ready_pool_workers(engine="laya")
+                    candidates = [w for w in ready_pool if w.id not in excluded]
                     if not candidates:
+                        target_desc = f" {model}" if model else (f" {engine}" if engine else "")
                         raise NoReadyWorkerError(
-                            "当前并发池中没有已就绪的 Colab GPU 实例。请在控制面板启动至少一台 GPU 实例。"
+                            f"当前并发池中没有已就绪的{target_desc} Colab GPU 实例。请在控制面板启动对应模型实例。"
                         )
 
                     preferred_wid = self._prefix_affinity.get(prefix_key) if prefix_key else None
@@ -252,6 +282,9 @@ class WorkerPoolDispatcher:
             total_capacity = 0
             active_in_flight = 0
             direct_ready = 0
+            by_model: dict[str, int] = {}
+            default_alias = ModelConfigStore(db).get_profile().alias
+            worker_map = {w.id: w for w in db.list_workers()}
             known_ids = {w.id for w in ready_workers} | set(self._metrics.keys()) | direct_ids
             for w in ready_workers:
                 m = self._get_metric(w.id)
@@ -259,10 +292,13 @@ class WorkerPoolDispatcher:
                 active_in_flight += m.in_flight
                 if w.id in direct_ids:
                     direct_ready += 1
+                eff_alias = w.model_alias or default_alias
+                by_model[eff_alias] = by_model.get(eff_alias, 0) + 1
             for wid in known_ids:
                 m = self._metrics.get(wid) or _WorkerMetrics()
                 avg_ms = round(m.total_latency_ms / m.served, 1) if m.served > 0 else None
                 tinfo = self.tunnel_hub.connection_info(wid) if self.tunnel_hub is not None else None
+                wrec = worker_map.get(wid)
                 per_worker[wid] = {
                     "in_flight": m.in_flight,
                     "served": m.served,
@@ -270,11 +306,14 @@ class WorkerPoolDispatcher:
                     "avg_latency_ms": avg_ms,
                     "transport": "direct_ws" if tinfo is not None else "colab_exec",
                     "tunnel_rtt_ms": tinfo["rtt_ms"] if tinfo is not None else None,
+                    "engine": wrec.engine if wrec is not None else "llama_cpp",
+                    "model_alias": (wrec.model_alias or default_alias) if wrec is not None else default_alias,
                 }
             return {
                 "routing_mode": db.get_routing_mode(),
                 "ready_workers_count": len(ready_workers),
                 "direct_workers_count": direct_ready,
+                "by_model": by_model,
                 "total_capacity": total_capacity,
                 "active_in_flight": active_in_flight,
                 "queued_requests": self._queued,
@@ -339,6 +378,120 @@ def _validate_messages(messages: Any) -> bool:
     return True
 
 
+def _extract_last_user_text(messages: Any) -> str:
+    if not isinstance(messages, list):
+        return ""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") not in ("user", "system", None):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            joined = "".join(parts).strip()
+            if joined:
+                return joined
+    return ""
+
+
+def _openai_messages_to_systemone(body: dict[str, Any]) -> dict[str, Any]:
+    """Translate an OpenAI chat.completions payload into a native Laya /v1/systemone request."""
+    raw_text = _extract_last_user_text(body.get("messages"))
+    if raw_text.startswith("{"):
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "state" in parsed and "questions" in parsed:
+                return parsed
+        except ValueError:
+            pass
+    # Fallback for plain-text probes (e.g. new-api channel health-check "hi") or simple classification.
+    return {
+        "state": {"text": raw_text or "health check"},
+        "questions": {
+            "intent": {
+                "type": "choice",
+                "instructions": "Classify the user message intent and confirm service readiness.",
+                "criteria": {
+                    "greeting": "greeting, ping, or health check",
+                    "question": "question or information request",
+                    "task": "actionable task or instruction",
+                    "other": "other text",
+                },
+            }
+        },
+    }
+
+
+def _wrap_systemone_as_openai_chat(
+    model_name: str,
+    laya_bytes: bytes,
+    *,
+    prompt_chars: int = 0,
+) -> dict[str, Any]:
+    """Wrap a Laya /v1/systemone JSON response in a standard OpenAI chat.completion envelope for new-api."""
+    text = laya_bytes.decode("utf-8", errors="replace").strip()
+    prompt_tokens = max(1, prompt_chars // 4)
+    completion_tokens = max(1, len(text) // 4)
+    return {
+        "id": f"chatcmpl-laya-{int(time.time() * 1000)}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _wrap_systemone_as_openai_sse(
+    model_name: str,
+    laya_bytes: bytes,
+    *,
+    prompt_chars: int = 0,
+) -> list[bytes]:
+    text = laya_bytes.decode("utf-8", errors="replace").strip()
+    cid = f"chatcmpl-laya-{int(time.time() * 1000)}"
+    created = int(time.time())
+    prompt_tokens = max(1, prompt_chars // 4)
+    completion_tokens = max(1, len(text) // 4)
+    chunk1 = {
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+    }
+    chunk2 = {
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+    return [
+        b"data: " + json.dumps(chunk1, ensure_ascii=False).encode("utf-8"),
+        b"data: " + json.dumps(chunk2, ensure_ascii=False).encode("utf-8"),
+        b"data: [DONE]",
+    ]
+
+
 class _GatewayHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -366,6 +519,29 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
 
     def active_model_alias(self) -> str:
         return self.model_store.get_profile().alias or self.app_config.model_alias
+
+    def available_model_aliases(self) -> list[str]:
+        aliases = self.runtime.get_available_model_aliases()
+        default_alias = self.active_model_alias()
+        if default_alias and default_alias not in aliases:
+            aliases.insert(0, default_alias)
+        return aliases
+
+    def is_laya_model_name(self, model_name: str) -> bool:
+        if any(p["engine"] == "laya" and p["alias"] == model_name for p in MODEL_PRESETS):
+            return True
+        for rec in self.db.list_workers():
+            if rec.engine == "laya" and (rec.model_alias or "laya") == model_name:
+                return True
+        return False
+
+    def allowed_model_names(self) -> list[str]:
+        allowed = list(self.available_model_aliases())
+        for p in MODEL_PRESETS:
+            alias = str(p.get("alias") or "")
+            if alias and alias not in allowed:
+                allowed.append(alias)
+        return allowed
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -402,6 +578,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "model": self.server.active_model_alias(),
+                    "models": self.server.available_model_aliases(),
+                    "ready_by_model": stats.get("by_model", {}),
                     "ready_workers": stats["ready_workers_count"],
                     "direct_workers": stats["direct_workers_count"],
                     "total_capacity": stats["total_capacity"],
@@ -422,11 +600,12 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 "object": "list",
                 "data": [
                     {
-                        "id": self.server.active_model_alias(),
+                        "id": alias,
                         "object": "model",
                         "created": 0,
                         "owned_by": "local-colab-pool",
                     }
+                    for alias in self.server.available_model_aliases()
                 ],
             },
         )
@@ -435,7 +614,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if not self._check_auth():
             return
-        if path != "/v1/chat/completions":
+        if path not in ("/v1/chat/completions", "/v1/systemone"):
             self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
             return
 
@@ -445,27 +624,51 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self._send_json(413, _error_body("A JSON body of up to 16 MB is required.", "invalid_request_error"))
                 return
             body = json.loads(self.rfile.read(length))
-            active_alias = self.server.active_model_alias()
-            if not isinstance(body, dict) or body.get("model") != active_alias:
-                self._send_json(
-                    400,
-                    _error_body(
-                        f"Model must be '{active_alias}'.",
-                        "invalid_request_error",
-                    ),
-                )
-                return
-            if not _validate_messages(body.get("messages")):
-                self._send_json(
-                    400,
-                    _error_body("This channel accepts non-empty text messages and tool calls.", "invalid_request_error"),
-                )
+            if not isinstance(body, dict):
+                self._send_json(400, _error_body("JSON object body is required.", "invalid_request_error"))
                 return
         except (ValueError, UnicodeError):
             self._send_json(400, _error_body("Invalid JSON body.", "invalid_request_error"))
             return
 
-        self._dispatch_with_failover(body)
+        if path == "/v1/systemone":
+            target_model = str(body.get("model") or "").strip() or None
+            if target_model and not self.server.is_laya_model_name(target_model):
+                target_model = None
+            self._dispatch_systemone_with_failover(body, target_model=target_model, wrap_openai_model=None)
+            return
+
+        model_name = str(body.get("model") or "").strip()
+        allowed = self.server.allowed_model_names()
+        if not model_name or model_name not in allowed:
+            self._send_json(
+                400,
+                _error_body(
+                    f"Model must be one of {allowed}.",
+                    "invalid_request_error",
+                ),
+            )
+            return
+        if not _validate_messages(body.get("messages")):
+            self._send_json(
+                400,
+                _error_body("This channel accepts non-empty text messages and tool calls.", "invalid_request_error"),
+            )
+            return
+
+        if self.server.is_laya_model_name(model_name):
+            sys1_body = _openai_messages_to_systemone(body)
+            prompt_chars = len(_extract_last_user_text(body.get("messages")))
+            self._dispatch_systemone_with_failover(
+                sys1_body,
+                target_model=model_name,
+                wrap_openai_model=model_name,
+                stream_openai=bool(body.get("stream")),
+                prompt_chars=prompt_chars,
+            )
+            return
+
+        self._dispatch_with_failover(body, target_model=model_name)
 
     def _build_exec_cmd_and_env(self, worker: WorkerRecord) -> tuple[list[str], dict[str, str] | None]:
         cfg = self.server.app_config
@@ -490,16 +693,21 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         cmd = [sys.executable, "-m", "colab_panel.cli_wrapper", "exec", "-s", worker.session_name, "--timeout", "300"]
         return cmd, env
 
-    def _dispatch_with_failover(self, body: dict[str, Any]) -> None:
+    def _dispatch_with_failover(self, body: dict[str, Any], *, target_model: str | None = None) -> None:
         excluded: set[str] = set()
         last_unavailable_msg: str | None = None
-        ready_count = len(self.server.runtime.get_ready_pool_workers())
+        ready_count = len(self.server.runtime.get_ready_pool_workers(model=target_model, engine="llama_cpp"))
         max_attempts = max(3, min(ready_count, 6))
         prefix_key = _compute_prefix_key(body.get("messages"))
 
         for _attempt in range(max_attempts):
             try:
-                worker = self.server.dispatcher.acquire(exclude_ids=excluded, prefix_key=prefix_key)
+                worker = self.server.dispatcher.acquire(
+                    exclude_ids=excluded,
+                    prefix_key=prefix_key,
+                    model=target_model,
+                    engine="llama_cpp",
+                )
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)
                 self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
@@ -535,6 +743,152 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 "service_unavailable",
             ),
         )
+
+    def _dispatch_systemone_with_failover(
+        self,
+        body: dict[str, Any],
+        *,
+        target_model: str | None = None,
+        wrap_openai_model: str | None = None,
+        stream_openai: bool = False,
+        prompt_chars: int = 0,
+    ) -> None:
+        excluded: set[str] = set()
+        last_unavailable_msg: str | None = None
+        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="laya"))
+        max_attempts = max(2, min(ready_count, 6))
+
+        for _attempt in range(max_attempts):
+            try:
+                worker = self.server.dispatcher.acquire(
+                    exclude_ids=excluded,
+                    model=target_model,
+                    engine="laya",
+                )
+            except NoReadyWorkerError as exc:
+                self.server.dispatcher.record_rejected(503)
+                self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
+                return
+            except PoolBusyError as exc:
+                self.server.dispatcher.record_rejected(429)
+                self._send_json(429, _error_body(str(exc), "rate_limit_error"))
+                return
+
+            started = time.monotonic()
+            ok, status_code, resp_bytes, unavailable_msg, should_mark_offline = self._run_systemone_on_worker(worker, body)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.server.dispatcher.release(
+                worker.id,
+                ok=ok and 200 <= status_code < 500,
+                status_code=status_code if ok else 503,
+                latency_ms=elapsed_ms,
+            )
+            if ok and resp_bytes is not None:
+                if wrap_openai_model and 200 <= status_code < 300:
+                    if stream_openai:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache, no-transform")
+                        self.end_headers()
+                        for ev in _wrap_systemone_as_openai_sse(wrap_openai_model, resp_bytes, prompt_chars=prompt_chars):
+                            self.wfile.write(ev + b"\n\n")
+                            self.wfile.flush()
+                    else:
+                        self._send_json(
+                            200,
+                            _wrap_systemone_as_openai_chat(wrap_openai_model, resp_bytes, prompt_chars=prompt_chars),
+                        )
+                else:
+                    self._send_bytes(status_code, resp_bytes)
+                return
+
+            reason = unavailable_msg or f"Laya 会话 {worker.session_name} 无响应"
+            last_unavailable_msg = reason
+            if should_mark_offline:
+                self.server.runtime.mark_worker_offline(worker.id, reason)
+            excluded.add(worker.id)
+
+        self._send_json(
+            503,
+            _error_body(
+                last_unavailable_msg or "所有尝试的 Laya 实例均不可用，请在 Web 控制面板检查状态。",
+                "service_unavailable",
+            ),
+        )
+
+    def _run_systemone_on_worker(
+        self,
+        worker: WorkerRecord,
+        body: dict[str, Any],
+    ) -> tuple[bool, int, bytes | None, str | None, bool]:
+        hub = self.server.tunnel_hub
+        if hub is not None and hub.is_connected(worker.id):
+            upstream_status = 502
+            resp_bytes: bytes | None = None
+            unavailable_msg: str | None = None
+            disconnected = False
+            try:
+                for kind, value in hub.stream_systemone(worker.id, body, timeout_seconds=180.0):
+                    if kind == "status":
+                        upstream_status = int(value)
+                    elif kind == "unavailable":
+                        unavailable_msg = value.decode("utf-8", errors="replace")
+                    elif kind == "body":
+                        resp_bytes = value
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                disconnected = True
+                unavailable_msg = str(exc)
+            if resp_bytes is not None:
+                return True, upstream_status, resp_bytes, None, False
+            return False, upstream_status, None, unavailable_msg, not disconnected
+
+        # CLI fallback
+        payload_b64 = base64.b64encode(json.dumps(body, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        program = KERNEL_SYSTEMONE_CELL.replace("PAYLOAD", payload_b64)
+        upstream_status = 502
+        resp_bytes = None
+        unavailable_msg = None
+        exec_cmd, exec_env = self._build_exec_cmd_and_env(worker)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "creationflags": NO_WINDOW,
+        }
+        if exec_env is not None:
+            popen_kwargs["env"] = exec_env
+        proc = self.server.popen_factory(exec_cmd, **popen_kwargs)
+        timer = threading.Timer(190, proc.kill)
+        timer.start()
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(program.encode("utf-8"))
+            proc.stdin.close()
+            for line in proc.stdout:
+                if not line.startswith(b"COLABCHANNEL "):
+                    continue
+                parts = line.rstrip(b"\r\n").split(b" ", 2)
+                if len(parts) != 3:
+                    continue
+                _, kind, encoded = parts
+                value = base64.b64decode(encoded)
+                if kind == b"status":
+                    upstream_status = int(value)
+                elif kind == b"unavailable":
+                    unavailable_msg = value.decode("utf-8", errors="replace")
+                elif kind == b"body":
+                    resp_bytes = value
+            proc.wait()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+        return resp_bytes is not None, upstream_status, resp_bytes, unavailable_msg, resp_bytes is None
 
     def _run_on_worker(self, worker: WorkerRecord, body: dict[str, Any]) -> tuple[bool, int, str | None, bool]:
         outgoing = {k: body[k] for k in ALLOWED_OPENAI_FIELDS if k in body}

@@ -14,13 +14,16 @@ SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$")
 SAFE_REPO_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
 SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._/-]+\.gguf$")
 SAFE_REV_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,80}$")
+ALLOWED_ENGINES = ("llama_cpp", "laya")
 ALLOWED_REASONING = ("on", "off")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off")
+SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/-]{0,120}$")
 
 
 @dataclass(frozen=True)
 class ModelProfile:
     preset_id: str = "qwen4-ja-fixed"
+    engine: str = "llama_cpp"  # llama_cpp | laya
     alias: str = "qwen4-ja-fixed"
     repo: str = "soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF"
     filename: str = "Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf"
@@ -30,9 +33,13 @@ class ModelProfile:
     offload_pattern: str = r"per_layer_token_embd\.weight=CPU"
     reasoning: str = "on"
     reasoning_effort: str = "low"
+    laya_models: str = ""
 
     @property
     def cache_marker(self) -> str:
+        if self.engine == "laya":
+            raw = f"laya:{self.alias}:{self.laya_models}".encode()
+            return f"prepared-laya-{hashlib.sha256(raw).hexdigest()[:12]}"
         raw = f"{self.repo}:{self.revision}:{self.filename}".encode()
         return f"prepared-7f6ead10-{hashlib.sha256(raw).hexdigest()[:12]}"
 
@@ -43,7 +50,8 @@ class ModelProfile:
 MODEL_PRESETS: tuple[dict[str, Any], ...] = (
     {
         "preset_id": "qwen4-ja-fixed",
-        "name": "Qwen4-35B-A3B Uncensored (MXFP4 · 默认)",
+        "engine": "llama_cpp",
+        "name": "Qwen4-35B-A3B Uncensored (MXFP4 · A100/H100)",
         "alias": "qwen4-ja-fixed",
         "repo": "soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF",
         "filename": "Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf",
@@ -53,10 +61,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "offload_pattern": r"per_layer_token_embd\.weight=CPU",
         "reasoning": "on",
         "reasoning_effort": "low",
+        "laya_models": "",
+        "recommended_gpus": ["A100", "H100"],
         "note": "35B-A3B MoE（MXFP4 ~33 GB，A100 40GB 可开 1M 上下文）",
     },
     {
         "preset_id": "qwen4-35b-a3b-official",
+        "engine": "llama_cpp",
         "name": "Qwen4-35B-A3B 官方 GGUF (Unsloth MXFP4)",
         "alias": "qwen4-35b-a3b",
         "repo": "unsloth/Qwen4-35B-A3B-GGUF",
@@ -67,13 +78,57 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "offload_pattern": r"per_layer_token_embd\.weight=CPU",
         "reasoning": "on",
         "reasoning_effort": "low",
+        "laya_models": "",
+        "recommended_gpus": ["A100", "H100"],
         "note": "官方原版通用/代码能力，支持 1M 上下文与自动识别文件大小",
+    },
+    {
+        "preset_id": "laya-vega-top",
+        "engine": "laya",
+        "name": "Laya v0.5 Vega-U 顶配决策引擎 (T4/L4 推荐)",
+        "alias": "laya",
+        "repo": "convaiinnovations/laya",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "auto",
+        "recommended_gpus": ["T4", "L4"],
+        "note": "T4 16GB 满血 GPU 运行 Laya v0.5 Vega-U（中文/多模态/73K 上下文，同时支持 new-api 与 /v1/systemone）",
+    },
+    {
+        "preset_id": "laya-multilingual",
+        "engine": "laya",
+        "name": "Laya 多语言极速版 (mmBERT 322M · T4)",
+        "alias": "laya-multilingual",
+        "repo": "convaiinnovations/laya-multilingual",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "multilingual,typed-decisions",
+        "recommended_gpus": ["T4", "L4"],
+        "note": "mmBERT-base 322M 多语言 + 结构化决策，显存 <2 GB，极速冷启动",
     },
 )
 
 
+def default_preset_for_gpu(gpu: str) -> str | None:
+    """Return GPU-matched preset ID for lightweight cards (T4/L4 -> Laya top), or None to use global default LLM."""
+    if str(gpu or "").upper() in ("T4", "L4"):
+        return "laya-vega-top"
+    return None
+
+
 def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
     preset_id = str(data.get("preset_id") or "custom").strip()[:48]
+    engine = str(data.get("engine") or "llama_cpp").strip().lower()
     alias = str(data.get("alias") or "").strip()
     repo = str(data.get("repo") or "").strip()
     filename = str(data.get("filename") or "").strip().lstrip("/")
@@ -81,23 +136,36 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
     size_bytes = int(data.get("size_bytes") or 0)
     sha256 = str(data.get("sha256") or "").strip().lower()
     offload_pattern = str(data.get("offload_pattern") or "").strip()
-    reasoning = str(data.get("reasoning") or "on").strip().lower()
-    reasoning_effort = str(data.get("reasoning_effort") or "low").strip().lower()
+    reasoning = str(data.get("reasoning") or ("off" if engine == "laya" else "on")).strip().lower()
+    reasoning_effort = str(data.get("reasoning_effort") or ("off" if engine == "laya" else "low")).strip().lower()
+    laya_models = str(data.get("laya_models") or "").strip()
 
+    if engine not in ALLOWED_ENGINES:
+        raise ValueError("引擎仅支持 llama_cpp 或 laya。")
     if not SAFE_ALIAS_RE.fullmatch(alias):
         raise ValueError("模型别名格式无效（仅支持字母、数字及 . _ : / -，最长 80 字符）。")
-    if not SAFE_REPO_RE.fullmatch(repo):
-        raise ValueError("HuggingFace 仓库格式须为 owner/repo。")
-    if not SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
-        raise ValueError("模型文件名须为有效的 .gguf 文件路径。")
-    if not SAFE_REV_RE.fullmatch(revision) or ".." in revision:
-        raise ValueError("版本/分支名格式无效。")
-    if size_bytes < 0:
-        raise ValueError("模型体积不能为负数。")
-    if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
-        raise ValueError("SHA-256 校验值须为 64 位十六进制字符串或留空。")
-    if len(offload_pattern) > 120 or any(ch in offload_pattern for ch in ("\n", "\r", "'", '"', ";", "`", "$")):
-        raise ValueError("层卸载规则包含不允许的字符。")
+    if engine == "llama_cpp":
+        if not SAFE_REPO_RE.fullmatch(repo):
+            raise ValueError("HuggingFace 仓库格式须为 owner/repo。")
+        if not SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
+            raise ValueError("模型文件名须为有效的 .gguf 文件路径。")
+        if not SAFE_REV_RE.fullmatch(revision) or ".." in revision:
+            raise ValueError("版本/分支名格式无效。")
+        if size_bytes < 0:
+            raise ValueError("模型体积不能为负数。")
+        if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("SHA-256 校验值须为 64 位十六进制字符串或留空。")
+        if len(offload_pattern) > 120 or any(ch in offload_pattern for ch in ("\n", "\r", "'", '"', ";", "`", "$")):
+            raise ValueError("层卸载规则包含不允许的字符。")
+    else:
+        if repo and not SAFE_REPO_RE.fullmatch(repo):
+            raise ValueError("HuggingFace 仓库格式须为 owner/repo。")
+        if not SAFE_LAYA_MODELS_RE.fullmatch(laya_models):
+            raise ValueError("Laya 模型列表格式无效。")
+        size_bytes = 0
+        sha256 = ""
+        offload_pattern = ""
+
     if reasoning not in ALLOWED_REASONING:
         raise ValueError("思考模式仅支持 on 或 off。")
     if reasoning_effort == "medium":
@@ -109,6 +177,7 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
 
     return ModelProfile(
         preset_id=preset_id,
+        engine=engine,
         alias=alias,
         repo=repo,
         filename=filename,
@@ -118,6 +187,7 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
         offload_pattern=offload_pattern,
         reasoning=reasoning,
         reasoning_effort=reasoning_effort,
+        laya_models=laya_models,
     )
 
 
@@ -142,7 +212,7 @@ class ModelConfigStore:
         if preset_id and preset_id != "custom":
             matched = next((p for p in MODEL_PRESETS if p["preset_id"] == preset_id), None)
             if matched is not None:
-                merged = {k: v for k, v in matched.items() if k not in ("name", "note")}
+                merged = {k: v for k, v in matched.items() if k not in ("name", "note", "recommended_gpus")}
                 for key, val in patch.items():
                     if val is not None:
                         merged[key] = val
@@ -157,6 +227,36 @@ class ModelConfigStore:
         profile = validate_model_profile(current)
         self.db.set_setting(MODEL_SETTING_KEY, json.dumps(profile.to_dict(), ensure_ascii=False))
         return profile
+
+    def resolve_profile_for_launch(
+        self,
+        *,
+        model_preset: str | None = None,
+        gpu: str | None = None,
+    ) -> ModelProfile:
+        """Resolve the immutable model profile snapshotted onto a worker at launch/hunt time."""
+        token = (model_preset or "").strip()
+        if token == "auto":
+            smart = default_preset_for_gpu(gpu or "")
+            token = smart or ""
+        if not token or token == "default":
+            return self.get_profile()
+        matched = next(
+            (p for p in MODEL_PRESETS if p["preset_id"] == token or p["alias"] == token),
+            None,
+        )
+        if matched is None:
+            raise ValueError(f"未找到模型预设：{token}")
+        clean = {k: v for k, v in matched.items() if k not in ("name", "note", "recommended_gpus")}
+        return validate_model_profile(clean)
+
+    def profile_from_json(self, raw: str | None) -> ModelProfile:
+        if not raw:
+            return self.get_profile()
+        try:
+            return validate_model_profile(json.loads(raw))
+        except Exception:
+            return self.get_profile()
 
     def serialize(self) -> dict[str, Any]:
         return {

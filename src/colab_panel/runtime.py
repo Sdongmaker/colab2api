@@ -86,6 +86,8 @@ class WorkerRuntimeState:
     phase: str = "idle"  # idle | allocating | preparing | loading | ready | stopping | stopped | offline | failed
     requested_gpu: str = "A100"
     actual_gpu: str | None = None
+    engine: str = "llama_cpp"
+    model_alias: str = ""
     high_mem: bool = False
     max_concurrency: int = 1
     message: str = "未启动"
@@ -145,6 +147,8 @@ class WorkerRuntimeState:
             "hunt_interval_seconds": self.hunt_interval_seconds,
             "requested_gpu": record.requested_gpu if record else self.requested_gpu,
             "actual_gpu": self.actual_gpu or (record.actual_gpu if record else None),
+            "engine": record.engine if record else self.engine,
+            "model_alias": (record.model_alias if (record and record.model_alias) else self.model_alias),
             "high_mem": record.high_mem if record else self.high_mem,
             "idle_minutes": record.idle_minutes if record else 10,
             "keep_alive": record.keep_alive if record else False,
@@ -219,6 +223,7 @@ class RuntimeManager:
                 else:
                     phase = "stopped"
                     msg = "已停止（可点击「重连/启动」或移除）"
+                default_alias = self.model_store.get_profile().alias
                 self._states[rec.id] = WorkerRuntimeState(
                     worker_id=rec.id,
                     account_id=rec.account_id,
@@ -226,6 +231,8 @@ class RuntimeManager:
                     phase=phase,
                     requested_gpu=rec.requested_gpu,
                     actual_gpu=rec.actual_gpu,
+                    engine=rec.engine,
+                    model_alias=rec.model_alias or default_alias,
                     high_mem=rec.high_mem,
                     max_concurrency=rec.max_concurrency,
                     allocated_at=rec.allocated_at,
@@ -691,10 +698,16 @@ class RuntimeManager:
                 self._states[worker_id] = st
             return st.to_dict(record=rec, account_label=labels.get(rec.account_id, rec.account_id))
 
-    def get_ready_pool_workers(self) -> list[WorkerRecord]:
-        """Return all ready, in-pool workers matching the active routing mode."""
+    def get_ready_pool_workers(
+        self,
+        *,
+        model: str | None = None,
+        engine: str | None = None,
+    ) -> list[WorkerRecord]:
+        """Return all ready, in-pool workers matching the active routing mode and optional model/engine filter."""
         routing_mode = self.db.get_routing_mode()
         channel_account = self.db.get_channel_account()
+        default_alias = self.model_store.get_profile().alias
         ready: list[WorkerRecord] = []
         with self._lock:
             for rec in self.db.list_workers():
@@ -703,9 +716,29 @@ class RuntimeManager:
                 if routing_mode == "single_account" and rec.account_id != channel_account:
                     continue
                 st = self._states.get(rec.id)
-                if st is not None and st.phase == "ready":
-                    ready.append(rec)
+                if st is None or st.phase != "ready":
+                    continue
+                eff_engine = rec.engine or "llama_cpp"
+                eff_alias = rec.model_alias or default_alias
+                if engine is not None and eff_engine != engine:
+                    continue
+                if model is not None and eff_alias != model:
+                    continue
+                ready.append(rec)
         return ready
+
+    def get_available_model_aliases(self) -> list[str]:
+        """Return deduplicated model aliases exposed by the gateway (default LLM + ready/active workers)."""
+        default_alias = self.model_store.get_profile().alias
+        aliases: list[str] = [default_alias] if default_alias else []
+        for rec in self.get_ready_pool_workers():
+            alias = rec.model_alias or default_alias
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        for rec in self.db.list_workers():
+            if rec.engine == "laya" and rec.model_alias and rec.model_alias not in aliases:
+                aliases.append(rec.model_alias)
+        return aliases
 
     def mark_worker_ready_for_test(self, worker_id: str) -> None:
         """Internal helper for unit tests to mark a worker ready without invoking WSL."""
@@ -779,14 +812,16 @@ class RuntimeManager:
         high_mem: bool = False,
         max_concurrency: int = 1,
         in_pool: bool = True,
+        model_preset: str | None = None,
     ) -> dict[str, Any]:
-        """Create and asynchronously start a new GPU worker on the given account."""
+        """Create and asynchronously start a new GPU worker on the given account with a snapshotted model profile."""
         if gpu not in ALLOWED_GPUS:
             raise ValueError(f"不支持的 GPU 类型：{gpu}")
         account = self.db.get_account(account_id)
         if account is None:
             raise KeyError(f"账号 {account_id} 不存在。")
 
+        profile = self.model_store.resolve_profile_for_launch(model_preset=model_preset, gpu=gpu)
         eff_idle = account.idle_minutes if idle_minutes is None else int(idle_minutes)
         eff_keep_alive = account.keep_alive if keep_alive is None else bool(keep_alive)
         eff_conc = int(max_concurrency)
@@ -799,7 +834,8 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        session_name = f"qwen4-{gpu.lower()}-{short}"
+        prefix = "laya" if profile.engine == "laya" else "qwen4"
+        session_name = f"{prefix}-{gpu.lower()}-{short}"
 
         rec = self.db.create_worker(
             worker_id=worker_id,
@@ -811,6 +847,9 @@ class RuntimeManager:
             keep_alive=eff_keep_alive,
             max_concurrency=eff_conc,
             in_pool=in_pool,
+            engine=profile.engine,
+            model_alias=profile.alias,
+            model_profile_json=json.dumps(profile.to_dict(), ensure_ascii=False),
         )
         return self._begin_start_worker(rec, is_brand_new=True)
 
@@ -827,8 +866,9 @@ class RuntimeManager:
         max_concurrency: int = 1,
         in_pool: bool = True,
         initial_delay_seconds: float = 0.0,
+        model_preset: str | None = None,
     ) -> dict[str, Any]:
-        """Start an unlimited (default max_attempts=0) GPU sniping job with Bark push and 10m idle-release guard."""
+        """Start an unlimited (default max_attempts=0) GPU sniping job with snapshotted model profile & Bark push."""
         if gpu not in ALLOWED_GPUS:
             raise ValueError(f"不支持的 GPU 类型：{gpu}")
         if not 10 <= int(interval_seconds) <= 600:
@@ -839,6 +879,7 @@ class RuntimeManager:
         if account is None:
             raise KeyError(f"账号 {account_id} 不存在。")
 
+        profile = self.model_store.resolve_profile_for_launch(model_preset=model_preset, gpu=gpu)
         eff_idle = account.idle_minutes if idle_minutes is None else int(idle_minutes)
         if eff_idle <= 0:
             eff_idle = 10
@@ -853,7 +894,8 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        session_name = f"qwen4-{gpu.lower()}-{short}"
+        prefix = "laya" if profile.engine == "laya" else "qwen4"
+        session_name = f"{prefix}-{gpu.lower()}-{short}"
         rec = self.db.create_worker(
             worker_id=worker_id,
             account_id=account_id,
@@ -864,6 +906,9 @@ class RuntimeManager:
             keep_alive=eff_keep_alive,
             max_concurrency=int(max_concurrency),
             in_pool=in_pool,
+            engine=profile.engine,
+            model_alias=profile.alias,
+            model_profile_json=json.dumps(profile.to_dict(), ensure_ascii=False),
         )
         return self._begin_start_worker(
             rec,
@@ -919,6 +964,8 @@ class RuntimeManager:
                 phase="hunting" if hunt else "allocating",
                 requested_gpu=rec.requested_gpu,
                 actual_gpu=rec.actual_gpu if not is_brand_new else None,
+                engine=rec.engine,
+                model_alias=rec.model_alias or self.model_store.get_profile().alias,
                 high_mem=rec.high_mem,
                 max_concurrency=rec.max_concurrency,
                 started_at=int(time.time()),
@@ -1160,6 +1207,7 @@ class RuntimeManager:
                 tunnel_url = f"{ws_base}/api/internal/worker-tunnel/{rec.id}"
                 tunnel_token = self.tunnel_hub.issue_token(rec.id)
 
+            worker_profile = self.model_store.profile_from_json(latest.model_profile_json)
             bootstrap_code = build_remote_bootstrap_script(
                 requested_gpu=latest.requested_gpu,
                 idle_minutes=latest.idle_minutes,
@@ -1170,7 +1218,7 @@ class RuntimeManager:
                 tunnel_url=tunnel_url,
                 tunnel_token=tunnel_token,
                 verify_mode="fast",
-                model_profile=self.model_store.get_profile(),
+                model_profile=worker_profile,
             )
 
             if created and self.FRESH_SESSION_WARMUP_SECONDS > 0:
@@ -1218,7 +1266,11 @@ class RuntimeManager:
                         with self._lock:
                             if stage == "preparing":
                                 st.phase = "preparing"
-                                st.message = "正在编译 llama.cpp 并下载/校验 33.03 GB 权重…"
+                                st.message = (
+                                    "正在安装并初始化 Laya 决策引擎…"
+                                    if worker_profile.engine == "laya"
+                                    else "正在编译 llama.cpp 并下载/校验模型权重…"
+                                )
                                 st.append_log(st.message)
                             elif stage == "loading":
                                 st.phase = "loading"

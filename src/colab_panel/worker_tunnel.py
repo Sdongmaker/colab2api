@@ -254,6 +254,26 @@ class WorkerTunnelHub:
         timeout_seconds: float = 200.0,
     ) -> Iterator[tuple[str, bytes]]:
         """Send an OpenAI chat completion request over direct WebSocket & yield (kind, payload_bytes)."""
+        yield from self._stream_request(worker_id, "chat", body, timeout_seconds=timeout_seconds)
+
+    def stream_systemone(
+        self,
+        worker_id: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 120.0,
+    ) -> Iterator[tuple[str, bytes]]:
+        """Send a Laya /v1/systemone decision request over direct WebSocket & yield (kind, payload_bytes)."""
+        yield from self._stream_request(worker_id, "systemone", body, timeout_seconds=timeout_seconds)
+
+    def _stream_request(
+        self,
+        worker_id: str,
+        msg_type: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 200.0,
+    ) -> Iterator[tuple[str, bytes]]:
         conn = self._get_conn(worker_id)
         if conn is None:
             raise ConnectionError(f"Worker {worker_id} direct tunnel is not connected.")
@@ -262,7 +282,7 @@ class WorkerTunnelHub:
         q = conn.register_pending(req_id)
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                conn.send_json_locked({"type": "chat", "id": req_id, "body": body}),
+                conn.send_json_locked({"type": msg_type, "id": req_id, "body": body}),
                 conn.loop,
             )
             fut.result(timeout=10.0)
@@ -271,7 +291,7 @@ class WorkerTunnelHub:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Direct tunnel chat request timed out.")
+                    raise TimeoutError(f"Direct tunnel {msg_type} request timed out.")
                 try:
                     msg = q.get(timeout=min(remaining, 2.0))
                 except queue.Empty:

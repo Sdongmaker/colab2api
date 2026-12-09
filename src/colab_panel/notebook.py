@@ -817,6 +817,30 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
             except Exception:
                 pass
 
+    def _handle_systemone(ws, req_id, body):
+        try:
+            with qwen_idle.activity():
+                key = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+                headers = {"Authorization": "Bearer " + key}
+                with _trequests.post(
+                    local_base + "/v1/systemone",
+                    json=body,
+                    headers=headers,
+                    timeout=(5, 180),
+                ) as resp:
+                    ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
+                    ws.send_json({
+                        "type": "body",
+                        "id": req_id,
+                        "b64": _tb64.b64encode(resp.content).decode("ascii"),
+                    })
+                    ws.send_json({"type": "done", "id": req_id})
+        except Exception as exc:
+            try:
+                ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+
     def _handle_rpc(ws, msg):
         req_id = msg.get("id", "")
         mtype = msg.get("type")
@@ -857,6 +881,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
                         ws.send_json({"type": "pong", "ts": msg.get("ts")})
                     elif mtype == "chat":
                         pool.submit(_handle_chat, ws, msg.get("id", ""), msg.get("body") or {})
+                    elif mtype == "systemone":
+                        pool.submit(_handle_systemone, ws, msg.get("id", ""), msg.get("body") or {})
                     elif mtype in ("monitor", "policy"):
                         pool.submit(_handle_rpc, ws, msg)
             except Exception:
@@ -931,6 +957,203 @@ print("COLABPANEL_MONITOR " + _json.dumps(_info, ensure_ascii=False), flush=True
 """).lstrip()
 
 
+def build_laya_bootstrap_script(
+    *,
+    requested_gpu: str,
+    idle_minutes: int,
+    keep_alive: bool,
+    max_concurrency: int = 1,
+    tunnel_url: str = "",
+    tunnel_token: str = "",
+    model_profile: ModelProfile | None = None,
+) -> str:
+    """Build the self-contained Python program executed inside a Colab GPU kernel for Laya (laya-serve)."""
+    profile = model_profile or ModelProfile(preset_id="laya-vega-top", engine="laya", alias="laya", laya_models="auto")
+    parallel = max(1, int(max_concurrency))
+    laya_models_cfg = "" if (not profile.laya_models or profile.laya_models == "auto") else profile.laya_models
+    monitor_inline = build_monitor_script()
+    return dedent(f"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import requests
+
+requested_gpu = {requested_gpu!r}
+idle_minutes = {int(idle_minutes)!r}
+keep_alive_enabled = {bool(keep_alive)!r}
+
+{IDLE_GUARD_PY}
+
+if globals().get("qwen_idle") is None:
+    qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
+    _events = get_ipython().events
+    _events.register("pre_run_cell", qwen_idle.begin_cell)
+    _events.register("post_run_cell", qwen_idle.end_cell)
+else:
+    qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
+
+root = Path("/content/laya-serve")
+root.mkdir(exist_ok=True, parents=True)
+if not shutil.which("nvidia-smi"):
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 GPU 后启动。")
+hardware = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+    text=True,
+).strip()
+print("COLABPANEL_HARDWARE " + hardware, flush=True)
+if requested_gpu in ("A100", "H100", "L4", "T4") and requested_gpu not in hardware:
+    raise RuntimeError(f"当前运行时为 {{hardware}}，与所选 {{requested_gpu}} 不同。请检查现有会话。")
+
+free_gib = shutil.disk_usage(root).free / 2**30
+print(f"部署引擎：Laya（别名 {profile.alias}，模型配置 {profile.laya_models or 'auto'}）· 本地磁盘可用 {{free_gib:.1f}} GiB", flush=True)
+
+key_file = root / "upstream.key"
+if not key_file.exists() or not key_file.read_text(encoding="utf-8").strip():
+    key_file.write_text(secrets.token_urlsafe(24) + "\\n", encoding="utf-8")
+local_key = key_file.read_text(encoding="utf-8").strip().splitlines()[0]
+local_base = "http://127.0.0.1:18080"
+log_path = root / "server.log"
+
+env = {{
+    **os.environ,
+    "QWEN_DIR": str(root),
+    "QWEN_KEY_FILE": str(key_file),
+    "LAYA_HOST": "127.0.0.1",
+    "LAYA_PORT": "18080",
+    "LAYA_DEVICE": "cuda",
+    "LAYA_PRELOAD": "1",
+    "LAYA_IDLE_UNLOAD_SECONDS": "0",
+    "LAYA_API_KEY": local_key,
+}}
+if {laya_models_cfg!r}:
+    env["LAYA_MODELS"] = {laya_models_cfg!r}
+else:
+    env.pop("LAYA_MODELS", None)
+
+
+def model_is_ready(headers=None):
+    try:
+        r = requests.get(local_base + "/health", headers=headers or {{}}, timeout=3)
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def ensure_laya_server():
+    global qwen_process
+    headers = {{"Authorization": "Bearer " + local_key}}
+    sig_file = root / "serve-config.sig"
+    want_sig = f"laya:{profile.alias}:{laya_models_cfg}"
+    if model_is_ready(headers) and sig_file.exists() and sig_file.read_text(encoding="utf-8").strip() == want_sig:
+        return headers
+
+    print("COLABPANEL_STAGE preparing", flush=True)
+    need_install = importlib.util.find_spec("laya") is None
+    if need_install:
+        print("正在安装 laya[serve] 运行时（复用 Colab CUDA PyTorch）…", flush=True)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "-U", "laya[serve]"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print((proc.stdout or "")[-2500:], flush=True)
+            raise RuntimeError("laya[serve] 安装失败，请查看上方日志。")
+    try:
+        import importlib.metadata as _im
+        _ver = _im.version("laya")
+        print(f"Laya 运行时已就绪：v{{_ver}}（CUDA 加速）", flush=True)
+    except Exception:
+        pass
+
+    _prev = globals().get("qwen_process")
+    if _prev is not None and _prev.poll() is None:
+        _prev.terminate()
+        try:
+            _prev.wait(timeout=8)
+        except Exception:
+            _prev.kill()
+    subprocess.run(["pkill", "-f", "laya-serve"], check=False)
+    time.sleep(0.5)
+
+    print("COLABPANEL_STAGE loading", flush=True)
+    sig_file.write_text(want_sig, encoding="utf-8")
+    with socket.socket() as sock:
+        if sock.connect_ex(("127.0.0.1", 18080)) == 0:
+            raise RuntimeError("18080 端口已被占用，请检查 server.log。")
+
+    serve_bin = shutil.which("laya-serve")
+    if serve_bin:
+        cmd = [serve_bin]
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "laya.serve:create_app",
+            "--factory",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18080",
+        ]
+    with log_path.open("wb") as log:
+        qwen_process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        if qwen_process.poll() is not None:
+            print(log_path.read_text(errors="replace")[-3500:].replace(local_key, "[已隐藏]"), flush=True)
+            raise RuntimeError("服务启动失败，请查看上方日志。")
+        if model_is_ready(headers):
+            return headers
+        time.sleep(0.8)
+    raise TimeoutError(f"Laya 加载超过 10 分钟，日志在 {{log_path}}。")
+
+
+{DIRECT_TUNNEL_AGENT_PY}
+
+print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+_hdrs = ensure_laya_server()
+with qwen_idle.activity():
+    _probe_resp = requests.post(
+        local_base + "/v1/systemone",
+        headers=_hdrs,
+        json={{
+            "state": {{"text": "Service startup health check: everything is operational."}},
+            "questions": {{
+                "status": {{
+                    "type": "choice",
+                    "instructions": "Is the service operational?",
+                    "criteria": {{"ready": "operational and healthy", "error": "broken or failing"}},
+                }}
+            }},
+        }},
+        timeout=(5, 120),
+    )
+    _probe_resp.raise_for_status()
+    _probe_json = _probe_resp.json()
+    _ans = ((_probe_json.get("answers") or {{}}).get("status") or {{}})
+    _preview = f"Laya 自检通过：choice={{_ans.get('choice')}} noul={{_ans.get('noul')}}"
+    print("COLABPANEL_REPLY " + json.dumps({{"reply": _preview}}, ensure_ascii=False), flush=True)
+
+if {tunnel_url!r} and {tunnel_token!r}:
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
+print("COLABPANEL_STAGE ready", flush=True)
+{monitor_inline}
+""").lstrip()
+
+
 def build_remote_bootstrap_script(
     *,
     requested_gpu: str,
@@ -947,6 +1170,16 @@ def build_remote_bootstrap_script(
 ) -> str:
     """Build the self-contained Python program executed inside the Colab kernel on startup."""
     profile = model_profile or ModelProfile()
+    if profile.engine == "laya":
+        return build_laya_bootstrap_script(
+            requested_gpu=requested_gpu,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            max_concurrency=max_concurrency,
+            tunnel_url=tunnel_url,
+            tunnel_token=tunnel_token,
+            model_profile=profile,
+        )
     script_literal = json.dumps(DEPLOY_QWEN4_SH)
     parallel = max(1, int(max_concurrency))
     fallback_ctx = 1048576 if requested_gpu in ("A100", "H100") else 131072

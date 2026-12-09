@@ -131,6 +131,7 @@ class LaunchWorkerRequest(BaseModel):
     high_mem: bool = False
     max_concurrency: int = Field(default=1, ge=1, le=8)
     in_pool: bool = True
+    model_preset: str | None = Field(default=None, max_length=64)
 
 
 class HuntWorkerRequest(LaunchWorkerRequest):
@@ -704,13 +705,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             public_url = svc.config.gateway_advertised_url
             direct_mode = True
 
+        aliases = svc.runtime.get_available_model_aliases()
+        default_alias = svc.model_store.get_profile().alias
+        if default_alias and default_alias not in aliases:
+            aliases.insert(0, default_alias)
         return {
             **tunnel_status,
             "state": state,
             "provider": provider,
             "public_url": public_url,
             "direct_mode": direct_mode,
-            "model_alias": svc.model_store.get_profile().alias,
+            "model_alias": default_alias,
+            "models": aliases,
+            "models_csv": ",".join(aliases),
             "new_api_url": svc.config.new_api_url,
             "routing_mode": svc.db.get_routing_mode(),
             "active_account_id": active_id,
@@ -775,6 +782,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "workers": workers,
             "pool": pool,
             "cluster": svc.cluster.status(),
+            "channel": _serialize_channel(),
             "accounts": accounts,
             "summary": _accounts_summary(accounts),
         }
@@ -999,13 +1007,20 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
                 high_mem=payload.high_mem,
                 max_concurrency=payload.max_concurrency,
                 in_pool=payload.in_pool,
+                model_preset=payload.model_preset,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         workers, pool = _serialize_workers()
-        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        return {
+            "worker": worker,
+            "workers": workers,
+            "pool": pool,
+            "channel": _serialize_channel(),
+            "accounts": _serialize_accounts(),
+        }
 
     @app.post("/api/accounts/{account_id}/hunt")
     def hunt_worker(account_id: str, payload: HuntWorkerRequest) -> dict[str, Any]:
@@ -1020,13 +1035,20 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
                 high_mem=payload.high_mem,
                 max_concurrency=payload.max_concurrency,
                 in_pool=payload.in_pool,
+                model_preset=payload.model_preset,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         workers, pool = _serialize_workers()
-        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        return {
+            "worker": worker,
+            "workers": workers,
+            "pool": pool,
+            "channel": _serialize_channel(),
+            "accounts": _serialize_accounts(),
+        }
 
     @app.post("/api/workers/{worker_id}/cancel-hunt")
     def cancel_hunt(worker_id: str) -> dict[str, Any]:

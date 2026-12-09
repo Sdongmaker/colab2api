@@ -1442,6 +1442,200 @@ def test_tunnel_disconnect_logs_diagnostic_status_rem_sec_and_hb_age(tmp_path: P
     assert "hb_age=" in diag_logs[0]
 
 
+def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path: Path) -> None:
+    import base64
+    from unittest.mock import patch
+
+    import httpx
+
+    from colab_panel.model_config import ModelConfigStore
+    from colab_panel.notebook import build_remote_bootstrap_script
+
+    _write_fake_oauth_files(tmp_path)
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="laya-pool-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    vault = CredentialVault(tmp_path, store=MemorySecretStore())
+    acc_id = "7" * 24
+    db.upsert_account(acc_id, "multi-model@example.com", acc_id)
+    vault.save_grant(acc_id, b'{"token":"fake"}')
+
+    # 1. Verify Laya bootstrap script compiles cleanly & targets T4 CUDA laya-serve
+    mstore = ModelConfigStore(db)
+    laya_profile = mstore.resolve_profile_for_launch(model_preset="auto", gpu="T4")
+    assert laya_profile.engine == "laya"
+    assert laya_profile.alias == "laya"
+    laya_boot = build_remote_bootstrap_script(
+        requested_gpu="T4",
+        idle_minutes=10,
+        keep_alive=False,
+        max_concurrency=2,
+        tunnel_url="ws://203.0.113.10:38542/api/internal/worker-tunnel/w_laya1",
+        tunnel_token="9999999999.deadbeef",
+        model_profile=laya_profile,
+    )
+    compile(laya_boot, "<laya-bootstrap>", "exec")
+    assert "laya-serve" in laya_boot
+    assert "/v1/systemone" in laya_boot
+    assert "begin_cell" in laya_boot
+
+    # 2. Verify launch_worker snapshots model profile onto worker at launch/hunt time
+    svc = PanelServices(cfg, db=db, vault=vault)
+    with patch.object(svc.runtime, "_begin_start_worker", side_effect=lambda rec, **_kw: {"id": rec.id, "engine": rec.engine, "model_alias": rec.model_alias}):
+        snap_t4 = svc.runtime.hunt_worker(acc_id, gpu="T4", model_preset="auto")
+        assert snap_t4["engine"] == "laya"
+        assert snap_t4["model_alias"] == "laya"
+        rec_t4 = db.get_worker(snap_t4["id"])
+        assert rec_t4 is not None and rec_t4.session_name.startswith("laya-t4-")
+        assert rec_t4.engine == "laya" and rec_t4.model_alias == "laya"
+        # Changing global LLM default later must NOT affect already-snapshotted Laya worker!
+        mstore.save_profile({"preset_id": "qwen4-35b-a3b-official"})
+        assert mstore.profile_from_json(rec_t4.model_profile_json).engine == "laya"
+        # Restore default alias for gateway test below
+        mstore.save_profile({"preset_id": "qwen4-ja-fixed"})
+        db.delete_worker(rec_t4.id)
+
+    # 3. Create 1 A100 (qwen4-ja-fixed) + 1 T4 (laya) in the same pool with direct WS tunnels
+    db.create_worker(
+        worker_id="w_qwen1",
+        account_id=acc_id,
+        session_name="qwen4-a100-qwen1",
+        requested_gpu="A100",
+        max_concurrency=1,
+        in_pool=True,
+        engine="llama_cpp",
+        model_alias="qwen4-ja-fixed",
+    )
+    db.create_worker(
+        worker_id="w_laya1",
+        account_id=acc_id,
+        session_name="laya-t4-laya1",
+        requested_gpu="T4",
+        max_concurrency=2,
+        in_pool=True,
+        engine="laya",
+        model_alias="laya",
+    )
+    svc = PanelServices(cfg, db=db, vault=vault)
+    svc.runtime.mark_worker_ready_for_test("w_qwen1")
+    svc.runtime.mark_worker_ready_for_test("w_laya1")
+    app = create_app(svc)
+
+    qwen_seen: list[dict[str, Any]] = []
+    laya_seen: list[dict[str, Any]] = []
+
+    with TestClient(app) as client:
+        tok_q = svc.tunnel_hub.issue_token("w_qwen1")
+        tok_l = svc.tunnel_hub.issue_token("w_laya1")
+        stop_ev = threading.Event()
+
+        with (
+            client.websocket_connect(f"/api/internal/worker-tunnel/w_qwen1?token={tok_q}") as ws_q,
+            client.websocket_connect(f"/api/internal/worker-tunnel/w_laya1?token={tok_l}") as ws_l,
+        ):
+            ws_q.send_json({"type": "hello", "gpu": "NVIDIA A100-SXM4-40GB", "parallel": 1})
+            ws_l.send_json({"type": "hello", "gpu": "Tesla T4", "parallel": 2})
+            for _ in range(40):
+                if svc.tunnel_hub.is_connected("w_qwen1") and svc.tunnel_hub.is_connected("w_laya1"):
+                    break
+                time.sleep(0.02)
+            assert svc.tunnel_hub.is_connected("w_qwen1") and svc.tunnel_hub.is_connected("w_laya1")
+
+            def loop_qwen() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        msg = ws_q.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") == "chat":
+                        qwen_seen.append(msg.get("body") or {})
+                        rid = msg["id"]
+                        ws_q.send_json({"type": "status", "id": rid, "code": 200})
+                        raw = json.dumps({"choices": [{"message": {"content": "from-qwen4"}}]}).encode()
+                        ws_q.send_json({"type": "body", "id": rid, "b64": base64.b64encode(raw).decode()})
+                        ws_q.send_json({"type": "done", "id": rid})
+
+            def loop_laya() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        msg = ws_l.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") == "systemone":
+                        laya_seen.append(msg.get("body") or {})
+                        rid = msg["id"]
+                        ws_l.send_json({"type": "status", "id": rid, "code": 200})
+                        raw = json.dumps({
+                            "answers": {"department": {"choice": "billing", "noul": 0.98}},
+                            "routing": {"model": "vega-u", "latency_ms": 28.5},
+                        }).encode()
+                        ws_l.send_json({"type": "body", "id": rid, "b64": base64.b64encode(raw).decode()})
+                        ws_l.send_json({"type": "done", "id": rid})
+
+            threading.Thread(target=loop_qwen, daemon=True).start()
+            threading.Thread(target=loop_laya, daemon=True).start()
+
+            svc.gateway.start()
+            try:
+                gw = f"http://127.0.0.1:{svc.gateway.bound_port}"
+                hdr = {"Authorization": f"Bearer {vault.get_or_create_channel_key()}"}
+
+                # /v1/models advertises BOTH qwen4-ja-fixed and laya
+                models_resp = httpx.get(f"{gw}/v1/models", headers=hdr, timeout=5).json()
+                model_ids = [m["id"] for m in models_resp["data"]]
+                assert "qwen4-ja-fixed" in model_ids and "laya" in model_ids
+
+                # /health reports per-model ready counts
+                health = httpx.get(f"{gw}/health", timeout=5).json()
+                assert health["ready_by_model"] == {"qwen4-ja-fixed": 1, "laya": 1}
+
+                # A) Chat request for qwen4-ja-fixed hits ONLY A100 Qwen4
+                r_q = httpx.post(
+                    f"{gw}/v1/chat/completions",
+                    headers=hdr,
+                    json={"model": "qwen4-ja-fixed", "messages": [{"role": "user", "content": "hello"}]},
+                    timeout=10,
+                )
+                assert r_q.status_code == 200
+                assert r_q.json()["choices"][0]["message"]["content"] == "from-qwen4"
+                assert len(qwen_seen) == 1 and len(laya_seen) == 0
+
+                # B) new-api style structured JSON chat request for model="laya" routes ONLY to T4 Laya!
+                sys1_payload = {
+                    "state": {"ticket": "Charged twice, please refund"},
+                    "questions": {"department": {"type": "choice", "criteria": {"billing": "refunds", "tech": "bugs"}}},
+                }
+                r_l_json = httpx.post(
+                    f"{gw}/v1/chat/completions",
+                    headers=hdr,
+                    json={"model": "laya", "messages": [{"role": "user", "content": json.dumps(sys1_payload)}]},
+                    timeout=10,
+                )
+                assert r_l_json.status_code == 200
+                content_obj = json.loads(r_l_json.json()["choices"][0]["message"]["content"])
+                assert content_obj["answers"]["department"]["choice"] == "billing"
+                assert laya_seen[-1]["state"]["ticket"] == "Charged twice, please refund"
+
+                # C) new-api plain-text channel test ("hi") with stream=True also succeeds cleanly!
+                r_l_sse = httpx.post(
+                    f"{gw}/v1/chat/completions",
+                    headers=hdr,
+                    json={"model": "laya", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    timeout=10,
+                )
+                assert r_l_sse.status_code == 200
+                assert "billing" in r_l_sse.text and "data: [DONE]" in r_l_sse.text
+
+                # D) Native POST /v1/systemone returns raw Laya JSON directly
+                r_nat = httpx.post(f"{gw}/v1/systemone", headers=hdr, json=sys1_payload, timeout=10)
+                assert r_nat.status_code == 200
+                assert r_nat.json()["routing"]["model"] == "vega-u"
+                assert len(qwen_seen) == 1 and len(laya_seen) == 3
+            finally:
+                stop_ev.set()
+                svc.gateway.stop()
+
+
+
 
 
 
