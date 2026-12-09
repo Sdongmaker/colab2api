@@ -404,11 +404,25 @@ class IdleRelease:
             self.active += 1
             self.lock.notify_all()
 
+    def begin_cell(self, *args, **kwargs):
+        with self.lock:
+            if self.releasing or self.closed:
+                raise RuntimeError("该会话正在释放。请重新连接后再提问。")
+            self._silent_cell = False
+            self.active += 1
+            self.lock.notify_all()
+
     def mark_silent_cell(self):
         with self.lock:
             self._silent_cell = True
 
     def end(self, *args, **kwargs):
+        with self.lock:
+            self.active = max(0, self.active - 1)
+            self.deadline = time.monotonic() + self.seconds
+            self.lock.notify_all()
+
+    def end_cell(self, *args, **kwargs):
         with self.lock:
             self.active = max(0, self.active - 1)
             if self._silent_cell:
@@ -954,8 +968,8 @@ keep_alive_enabled = {bool(keep_alive)!r}
 if globals().get("qwen_idle") is None:
     qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
     _events = get_ipython().events
-    _events.register("pre_run_cell", qwen_idle.begin)
-    _events.register("post_run_cell", qwen_idle.end)
+    _events.register("pre_run_cell", qwen_idle.begin_cell)
+    _events.register("post_run_cell", qwen_idle.end_cell)
 else:
     qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
 
@@ -1063,13 +1077,24 @@ def build_heartbeat_script() -> str:
     """Silent Jupyter kernel heartbeat to prevent Google Colab's ~20m headless idle kill without resetting IdleRelease."""
     return dedent("""
 import json as _json
+import time as _time
 from pathlib import Path as _Path
-if "qwen_idle" in globals() and hasattr(qwen_idle, "mark_silent_cell"):
-    qwen_idle.mark_silent_cell()
+_hb_meta = {"ready": False, "keep_alive": None, "deadline_in": None}
+if "qwen_idle" in globals():
+    if hasattr(qwen_idle, "mark_silent_cell"):
+        qwen_idle.mark_silent_cell()
+    try:
+        with qwen_idle.lock:
+            _hb_meta["keep_alive"] = bool(qwen_idle.keep_alive)
+            if not qwen_idle.keep_alive:
+                _hb_meta["deadline_in"] = round(max(0.0, qwen_idle.deadline - _time.monotonic()), 1)
+    except Exception:
+        pass
 if "model_is_ready" in globals() and "env" in globals():
-    _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-    _ok = model_is_ready({"Authorization": "Bearer " + _key})
-    print("COLABPANEL_HEARTBEAT " + _json.dumps({"ready": bool(_ok)}), flush=True)
-else:
-    print("COLABPANEL_HEARTBEAT " + _json.dumps({"ready": False}), flush=True)
+    try:
+        _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+        _hb_meta["ready"] = bool(model_is_ready({"Authorization": "Bearer " + _key}))
+    except Exception:
+        _hb_meta["ready"] = False
+print("COLABPANEL_HEARTBEAT " + _json.dumps(_hb_meta, ensure_ascii=False), flush=True)
 """).lstrip()

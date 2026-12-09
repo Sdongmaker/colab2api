@@ -46,6 +46,7 @@ class WorkerRecord:
     hunt_attempt: int = 0
     allocated_at: int | None = None
     ready_at: int | None = None
+    last_kernel_exec_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,7 @@ class PanelDatabase:
                 ("hunt_attempt", "INTEGER NOT NULL DEFAULT 0"),
                 ("allocated_at", "INTEGER"),
                 ("ready_at", "INTEGER"),
+                ("last_kernel_exec_at", "INTEGER"),
             )
             for col_name, col_def in worker_migrations:
                 if col_name not in wcols:
@@ -165,6 +167,11 @@ class PanelDatabase:
             hunt_attempt=int(row["hunt_attempt"] or 0) if "hunt_attempt" in keys else 0,
             allocated_at=int(row["allocated_at"]) if ("allocated_at" in keys and row["allocated_at"] is not None) else None,
             ready_at=int(row["ready_at"]) if ("ready_at" in keys and row["ready_at"] is not None) else None,
+            last_kernel_exec_at=(
+                int(row["last_kernel_exec_at"])
+                if ("last_kernel_exec_at" in keys and row["last_kernel_exec_at"] is not None)
+                else None
+            ),
         )
 
     # --- Accounts ---
@@ -439,6 +446,7 @@ class PanelDatabase:
         hunt_attempt: int | None = None,
         allocated_at: int | None = None,
         ready_at: int | None = None,
+        last_kernel_exec_at: int | None = None,
     ) -> None:
         """Persist durable worker lifecycle & hunt checkpoint fields without overwriting unspecified fields."""
         fields: list[str] = []
@@ -464,6 +472,9 @@ class PanelDatabase:
         if ready_at is not None:
             fields.append("ready_at = ?")
             values.append(int(ready_at))
+        if last_kernel_exec_at is not None:
+            fields.append("last_kernel_exec_at = ?")
+            values.append(int(last_kernel_exec_at))
         if not fields:
             return
         values.append(worker_id)

@@ -1244,6 +1244,205 @@ def test_prefix_affinity_routing_kv_unified_and_default_model_config(tmp_path: P
         assert "--kv-unified" in boot
 
 
+def test_per_worker_heartbeat_catchup_on_reload_and_imminent_idle_skip(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="hb-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    acc_id = "f" * 24
+    db.upsert_account(acc_id, "hb@example.com", acc_id)
+
+    now = int(time.time())
+    # Worker 1: stale kernel exec (400s ago), should immediately catch-up heartbeat on reconnect after reload!
+    db.create_worker(
+        worker_id="w_hb_stale",
+        account_id=acc_id,
+        session_name="qwen4-a100-hbstale",
+        requested_gpu="A100",
+        idle_minutes=10,
+        keep_alive=False,
+        max_concurrency=1,
+        in_pool=True,
+    )
+    db.update_worker_runtime_meta(
+        "w_hb_stale",
+        desired_state="running",
+        last_phase="ready",
+        allocated_at=now - 500,
+        ready_at=now - 420,
+        last_kernel_exec_at=now - 400,
+    )
+
+    # Worker 2: stale kernel exec (400s ago), BUT remaining_seconds=40s -> must SKIP heartbeat to avoid racing idle release!
+    db.create_worker(
+        worker_id="w_hb_soon",
+        account_id=acc_id,
+        session_name="qwen4-a100-hbsoon",
+        requested_gpu="A100",
+        idle_minutes=10,
+        keep_alive=False,
+        max_concurrency=1,
+        in_pool=True,
+    )
+    db.update_worker_runtime_meta(
+        "w_hb_soon",
+        desired_state="running",
+        last_phase="ready",
+        allocated_at=now - 500,
+        ready_at=now - 420,
+        last_kernel_exec_at=now - 400,
+    )
+
+    # Simulate fresh RuntimeManager hydrated after hot-reload
+    rt = RuntimeManager(cfg, db)
+    hb_calls: list[str] = []
+
+    def fake_hb_run(cmd, **_kwargs):
+        hb_calls.append(" ".join(cmd))
+        return MagicMock(
+            returncode=0,
+            stdout='COLABPANEL_HEARTBEAT {"ready": true, "keep_alive": false, "deadline_in": 310.5}\n',
+        )
+
+    with patch("colab_panel.runtime.subprocess.run", side_effect=fake_hb_run):
+        # 1. Reconnect on w_hb_stale triggers immediate catch-up heartbeat without waiting 6-8m!
+        rt.on_tunnel_connected("w_hb_stale", gpu_name="NVIDIA A100-SXM4-40GB")
+        for _ in range(50):
+            st1 = rt.get_worker_status("w_hb_stale")
+            if st1["last_heartbeat_at"] is not None:
+                break
+            time.sleep(0.02)
+
+        st1 = rt.get_worker_status("w_hb_stale")
+        assert st1["phase"] == "ready"
+        assert st1["last_heartbeat_at"] is not None
+        assert st1["last_kernel_exec_at"] >= now
+        assert db.get_worker("w_hb_stale").last_kernel_exec_at >= now
+        assert any("热更续接补发" in line and "310.5s" in line for line in st1["logs"])
+        assert len(hb_calls) == 1
+
+        # 2. w_hb_soon becomes ready with remaining_seconds=40s -> _run_heartbeat_tick MUST skip it
+        rt.mark_worker_ready_for_test("w_hb_soon")
+        with rt._lock:
+            rt._states["w_hb_soon"].last_kernel_exec_at = now - 400
+        rt.record_tunnel_telemetry(
+            "w_hb_soon",
+            {"model_ready": True, "idle_status": {"keep_alive": False, "idle_minutes": 10.0, "remaining_seconds": 40.0}},
+        )
+        dispatched = rt._run_heartbeat_tick(now=now)
+        assert "w_hb_soon" not in dispatched
+        assert len(hb_calls) == 1
+
+
+def test_idle_release_silent_cell_does_not_reset_deadline_even_with_concurrent_activity() -> None:
+    import types
+
+    from colab_panel.notebook import IDLE_GUARD_PY
+
+    # Compile & load IdleRelease in an isolated namespace with a stub google.colab.runtime
+    stub_google = types.ModuleType("google")
+    stub_colab = types.ModuleType("google.colab")
+    stub_runtime = types.ModuleType("google.colab.runtime")
+    stub_runtime.unassign = lambda: None
+    stub_colab.runtime = stub_runtime
+    stub_google.colab = stub_colab
+
+    ns: dict[str, Any] = {}
+    import sys
+
+    prev = {k: sys.modules.get(k) for k in ("google", "google.colab", "google.colab.runtime")}
+    sys.modules["google"] = stub_google
+    sys.modules["google.colab"] = stub_colab
+    sys.modules["google.colab.runtime"] = stub_runtime
+    try:
+        exec(compile(IDLE_GUARD_PY, "<idle-guard>", "exec"), ns)
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    IdleRelease = ns["IdleRelease"]
+    guard = IdleRelease(600, lambda: None, keep_alive=False)
+    try:
+        # 1. Pure silent heartbeat cell must NOT extend deadline
+        orig_deadline = time.monotonic() + 200.0
+        with guard.lock:
+            guard.deadline = orig_deadline
+        guard.begin_cell()
+        guard.mark_silent_cell()
+        guard.end_cell()
+        assert abs(guard.deadline - orig_deadline) < 0.05
+
+        # 2. Overlapping direct-WS activity() finishing BEFORE silent cell ends must keep inference's reset & not leak flag
+        with guard.lock:
+            guard.deadline = time.monotonic() + 100.0
+        guard.begin()  # direct-WS inference starts
+        guard.begin_cell()  # heartbeat cell starts
+        guard.mark_silent_cell()
+        t_inf_end = time.monotonic()
+        guard.end()  # direct-WS inference finishes -> resets deadline to ~t_inf_end + 600
+        dl_after_inf = guard.deadline
+        assert dl_after_inf >= t_inf_end + 599.0
+        time.sleep(0.05)
+        guard.end_cell()  # silent cell finishes -> must NOT move deadline further forward
+        assert abs(guard.deadline - dl_after_inf) < 0.01
+    finally:
+        with guard.lock:
+            guard.keep_alive = True
+            guard.lock.notify_all()
+
+
+def test_tunnel_disconnect_logs_diagnostic_status_rem_sec_and_hb_age(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="diag-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    acc_id = "9" * 24
+    db.upsert_account(acc_id, "diag@example.com", acc_id)
+    db.create_worker(
+        worker_id="w_diag1",
+        account_id=acc_id,
+        session_name="qwen4-a100-diag1",
+        requested_gpu="A100",
+        idle_minutes=10,
+        keep_alive=False,
+        max_concurrency=1,
+        in_pool=True,
+    )
+    rt = RuntimeManager(cfg, db)
+    rt.TUNNEL_DISCONNECT_GRACE_SECONDS = 0.02
+    rt.mark_worker_ready_for_test("w_diag1")
+    with rt._lock:
+        rt._states["w_diag1"].last_kernel_exec_at = int(time.time()) - 120
+    rt.record_tunnel_telemetry(
+        "w_diag1",
+        {"model_ready": True, "idle_status": {"keep_alive": False, "idle_minutes": 10.0, "remaining_seconds": 480.0}},
+    )
+
+    with patch(
+        "colab_panel.runtime.subprocess.run",
+        return_value=MagicMock(returncode=1, stdout="[colab] Session 'qwen4-a100-diag1' not found.\n"),
+    ):
+        rt.on_tunnel_disconnected("w_diag1")
+        for _ in range(50):
+            st = rt.get_worker_status("w_diag1")
+            if st["phase"] == "offline":
+                break
+            time.sleep(0.02)
+
+    st = rt.get_worker_status("w_diag1")
+    assert st["phase"] == "offline"
+    diag_logs = [line for line in st["logs"] if "隧道断连核验" in line]
+    assert len(diag_logs) == 1
+    assert "rc=1" in diag_logs[0]
+    assert "not found" in diag_logs[0]
+    assert "rem_sec=480.0" in diag_logs[0]
+    assert "hb_age=" in diag_logs[0]
+
+
+
 
 
 

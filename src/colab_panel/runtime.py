@@ -27,7 +27,11 @@ from .notify import BarkNotifier
 from .worker_tunnel import WorkerTunnelHub
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-HEARTBEAT_INTERVAL_SECONDS = 480  # 8 minutes (prevents Google Colab's ~20m headless kernel idle kill)
+HEARTBEAT_INTERVAL_SECONDS = 360  # 6 minutes (3 full heartbeats before Google Colab's ~20m headless idle kill)
+HEARTBEAT_TICK_SECONDS = 30  # check per-worker heartbeat freshness every 30s so reloads never reset timers
+HEARTBEAT_RETRY_COOLDOWN_SECONDS = 60  # short retry cooldown after a transient heartbeat failure
+HEARTBEAT_RECONNECT_CATCHUP_SECONDS = 300  # immediately send catch-up heartbeat on reconnect if >=5m elapsed
+HEARTBEAT_IDLE_SKIP_SECONDS = 75.0  # skip heartbeat right before natural 10m idle release to avoid racing unassign
 DIRECT_TELEMETRY_INTERVAL_SECONDS = 20  # auto-refresh VRAM/load/temp over direct WS tunnel
 
 FATAL_BOOTSTRAP_MARKERS = (
@@ -100,6 +104,9 @@ class WorkerRuntimeState:
     hunt_cancel_event: threading.Event | None = None
     telemetry: dict[str, Any] | None = None
     telemetry_at: int | None = None
+    last_kernel_exec_at: int | None = None
+    last_heartbeat_at: int | None = None
+    last_heartbeat_attempt_at: int | None = None
 
     def append_log(self, line: str) -> None:
         text = line.strip()
@@ -157,6 +164,8 @@ class WorkerRuntimeState:
             "logs": list(self.logs),
             "telemetry": self.telemetry,
             "telemetry_at": self.telemetry_at,
+            "last_kernel_exec_at": self.last_kernel_exec_at,
+            "last_heartbeat_at": self.last_heartbeat_at,
         }
 
 
@@ -190,6 +199,7 @@ class RuntimeManager:
         self._reloading = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
         self._telemetry_thread: threading.Thread | None = None
+        self._heartbeat_inflight: set[str] = set()
         self._on_worker_offline: Callable[[str], None] | None = None
         self._hydrate_existing_workers()
 
@@ -220,6 +230,7 @@ class RuntimeManager:
                     max_concurrency=rec.max_concurrency,
                     allocated_at=rec.allocated_at,
                     ready_at=rec.ready_at,
+                    last_kernel_exec_at=rec.last_kernel_exec_at or rec.ready_at or rec.allocated_at,
                     hunt_attempt=rec.hunt_attempt,
                     hunt_max_attempts=rec.hunt_max_attempts,
                     hunt_interval_seconds=rec.hunt_interval_seconds,
@@ -276,6 +287,7 @@ class RuntimeManager:
             return
         now = int(time.time())
         need_probe = False
+        need_catchup_hb = False
         with self._lock:
             st = self._states.get(worker_id)
             if st is None or st.busy or st.phase == "stopping":
@@ -289,6 +301,8 @@ class RuntimeManager:
                     st.ready_at = rec.ready_at or now
                 if st.allocated_at is None:
                     st.allocated_at = rec.allocated_at or st.ready_at
+                if st.last_kernel_exec_at is None:
+                    st.last_kernel_exec_at = rec.last_kernel_exec_at or st.ready_at or st.allocated_at
                 st.message = "直连隧道已无感续接，模型就绪。"
                 st.append_log(st.message)
                 self.db.update_worker_runtime_meta(
@@ -297,8 +311,13 @@ class RuntimeManager:
                     last_phase="ready",
                     allocated_at=st.allocated_at,
                     ready_at=st.ready_at,
+                    last_kernel_exec_at=st.last_kernel_exec_at,
                 )
             need_probe = st.phase == "ready" and st.telemetry is None
+            if st.phase == "ready" and not self._should_skip_heartbeat_for_imminent_idle(rec, st):
+                ref_ts = st.last_kernel_exec_at or st.ready_at or st.allocated_at or 0
+                if (now - ref_ts) >= HEARTBEAT_RECONNECT_CATCHUP_SECONDS:
+                    need_catchup_hb = True
 
         if need_probe and self.tunnel_hub is not None:
             threading.Thread(
@@ -307,6 +326,8 @@ class RuntimeManager:
                 name=f"colab-init-telemetry-{worker_id}",
                 daemon=True,
             ).start()
+        if need_catchup_hb:
+            self._dispatch_worker_heartbeat(worker_id, reason="reconnect")
 
     def on_tunnel_disconnected(self, worker_id: str) -> None:
         """When a ready worker's direct tunnel drops, verify after a short grace window and evict if released."""
@@ -340,6 +361,7 @@ class RuntimeManager:
         rec = self.db.get_worker(worker_id)
         if rec is None:
             return
+        now = int(time.time())
         with self._lock:
             st = self._states.get(worker_id)
             if st is None or st.busy or st.phase != "ready":
@@ -347,6 +369,9 @@ class RuntimeManager:
             last_tel = st.telemetry or {}
             idle_st = last_tel.get("idle_status") if isinstance(last_tel, dict) else None
             rem_sec = idle_st.get("remaining_seconds") if isinstance(idle_st, dict) else None
+            tel_age = (now - st.telemetry_at) if st.telemetry_at is not None else None
+            hb_ref = st.last_kernel_exec_at or st.ready_at or st.allocated_at
+            hb_age = (now - hb_ref) if hb_ref is not None else None
 
         cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=0, request_timeout=20)
         try:
@@ -363,7 +388,13 @@ class RuntimeManager:
                 creationflags=NO_WINDOW,
                 timeout=25,
             )
-        except Exception:
+        except Exception as exc:
+            with self._lock:
+                st = self._states.get(worker_id)
+                if st is not None:
+                    st.append_log(
+                        f"隧道断连核验异常：{type(exc).__name__}（keep_alive={rec.keep_alive} · rem_sec={rem_sec} · hb_age={hb_age}s）"
+                    )
             return
 
         if self._stop_event.is_set() or self._reloading.is_set():
@@ -371,8 +402,20 @@ class RuntimeManager:
         if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
             return
 
-        out_lower = (proc.stdout or "").lower()
+        out_text = proc.stdout or ""
+        out_lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+        status_summary = out_lines[-1][:140] if out_lines else "(empty)"
+        out_lower = out_text.lower()
         session_gone = proc.returncode != 0 or "not found" in out_lower or "stopped" in out_lower
+        diag_line = (
+            f"隧道断连核验：colab status rc={proc.returncode}（{status_summary}）"
+            f" · keep_alive={rec.keep_alive} · rem_sec={rem_sec}"
+            f" · tel_age={tel_age}s · hb_age={hb_age}s"
+        )
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is not None and st.phase == "ready":
+                st.append_log(diag_line)
         if not session_gone:
             return
 
@@ -464,9 +507,15 @@ class RuntimeManager:
                                     st.telemetry_at = now
                                     st.ready_at = st.ready_at or rec.ready_at or now
                                     st.allocated_at = st.allocated_at or rec.allocated_at or st.ready_at
+                                    st.last_kernel_exec_at = now
                                     st.message = "已无感续接运行中的 Colab 实例。"
                                     st.append_log(st.message)
-                            self.db.update_worker_runtime_meta(rec.id, desired_state="running", last_phase="ready")
+                            self.db.update_worker_runtime_meta(
+                                rec.id,
+                                desired_state="running",
+                                last_phase="ready",
+                                last_kernel_exec_at=now,
+                            )
                             return
                         # Session exists on Colab, but model wasn't ready yet (mid-preparing/loading) -> resume!
                         with self._lock:
@@ -521,6 +570,7 @@ class RuntimeManager:
                         last_phase=st.phase,
                         allocated_at=st.allocated_at,
                         ready_at=st.ready_at,
+                        last_kernel_exec_at=st.last_kernel_exec_at,
                     )
         return {"hunting_saved": hunting_saved, "running_saved": running_saved}
 
@@ -675,6 +725,7 @@ class RuntimeManager:
             st.busy = False
             st.allocated_at = st.allocated_at or now
             st.ready_at = now
+            st.last_kernel_exec_at = st.last_kernel_exec_at or now
             st.message = "模型已就绪"
             self._states[worker_id] = st
         self.db.update_worker_runtime_meta(
@@ -683,6 +734,7 @@ class RuntimeManager:
             last_phase="ready",
             allocated_at=st.allocated_at,
             ready_at=st.ready_at,
+            last_kernel_exec_at=st.last_kernel_exec_at,
         )
 
     def mark_worker_offline(self, worker_id: str, reason: str) -> None:
@@ -1236,10 +1288,12 @@ class RuntimeManager:
             if last_ret != 0:
                 raise RuntimeError(f"远端准备或模型加载失败（退出码 {last_ret}），请查看下方日志。")
 
+            now_ready = int(time.time())
             with self._lock:
                 st.phase = "ready"
                 if st.ready_at is None:
-                    st.ready_at = int(time.time())
+                    st.ready_at = now_ready
+                st.last_kernel_exec_at = now_ready
                 st.message = "模型已就绪并完成首次回答验证。"
                 st.error = None
                 st.busy = False
@@ -1252,6 +1306,7 @@ class RuntimeManager:
                 last_phase="ready",
                 allocated_at=st.allocated_at,
                 ready_at=st.ready_at,
+                last_kernel_exec_at=now_ready,
             )
 
             if hunt:
@@ -1483,6 +1538,7 @@ class RuntimeManager:
                     if res.returncode == 0 and "COLABPANEL_POLICY" in res.stdout:
                         synced_live = True
                         sync_note = f"已实时同步到运行中的 Colab 内核：{mode}。"
+                        self._record_kernel_exec(worker_id)
                         if st is not None:
                             st.append_log(sync_note)
                 except Exception:
@@ -1531,6 +1587,7 @@ class RuntimeManager:
                 raise RuntimeError("该实例当前正忙，请稍后刷新监控。")
 
         parsed: dict[str, Any] | None = None
+        used_cli_exec = False
         if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
             try:
                 parsed = self.tunnel_hub.rpc(worker_id, "monitor", timeout_seconds=10.0)
@@ -1538,6 +1595,7 @@ class RuntimeManager:
                 parsed = None
 
         if parsed is None:
+            used_cli_exec = True
             cli, cli_env = self._cli_command_and_env(rec.account_id)
             proc = subprocess.run(
                 [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
@@ -1569,32 +1627,162 @@ class RuntimeManager:
             st.telemetry = parsed
             st.telemetry_at = now
             st.updated_at = now
+        if used_cli_exec:
+            self._record_kernel_exec(worker_id, now)
         return {"worker": self.get_worker_status(worker_id), "telemetry": parsed, "sampled_at": now}
 
-    def _heartbeat_loop(self) -> None:
-        """Send silent Jupyter kernel heartbeats for ALL ready workers so Colab doesn't kill active direct-WS GPUs at ~20m."""
-        while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
-            for rec in self.db.list_workers():
+    def _record_kernel_exec(self, worker_id: str, ts: int | None = None, *, is_heartbeat: bool = False) -> int:
+        now = int(time.time()) if ts is None else int(ts)
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is not None:
+                st.last_kernel_exec_at = now
+                if is_heartbeat:
+                    st.last_heartbeat_at = now
+                st.updated_at = now
+        self.db.update_worker_runtime_meta(worker_id, last_kernel_exec_at=now)
+        return now
+
+    @staticmethod
+    def _should_skip_heartbeat_for_imminent_idle(rec: WorkerRecord, st: WorkerRuntimeState) -> bool:
+        if rec.keep_alive:
+            return False
+        tel = st.telemetry
+        if not isinstance(tel, dict):
+            return False
+        idle_st = tel.get("idle_status")
+        if not isinstance(idle_st, dict):
+            return False
+        rem_sec = idle_st.get("remaining_seconds")
+        if rem_sec is None:
+            return False
+        try:
+            return float(rem_sec) <= HEARTBEAT_IDLE_SKIP_SECONDS
+        except (TypeError, ValueError):
+            return False
+
+    def _dispatch_worker_heartbeat(self, worker_id: str, *, reason: str = "scheduled") -> bool:
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None or st.busy or st.phase != "ready":
+                return False
+            if worker_id in self._heartbeat_inflight:
+                return False
+            self._heartbeat_inflight.add(worker_id)
+            st.last_heartbeat_attempt_at = int(time.time())
+        t = threading.Thread(
+            target=self._send_worker_heartbeat,
+            args=(worker_id, reason),
+            name=f"colab-hb-{worker_id}",
+            daemon=True,
+        )
+        t.start()
+        return True
+
+    def _send_worker_heartbeat(self, worker_id: str, reason: str = "scheduled") -> bool:
+        try:
+            if self._stop_event.is_set() or self._reloading.is_set():
+                return False
+            rec = self.db.get_worker(worker_id)
+            if rec is None:
+                return False
+            now_start = int(time.time())
+            with self._lock:
+                st = self._states.get(worker_id)
+                if st is None or st.busy or st.phase != "ready":
+                    return False
+                if self._should_skip_heartbeat_for_imminent_idle(rec, st):
+                    return False
+                prev_exec = st.last_kernel_exec_at or st.ready_at or st.allocated_at
+                elapsed_sec = max(0, now_start - prev_exec) if prev_exec else None
+
+            cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=1, request_timeout=25)
+            res = subprocess.run(
+                [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
+                check=False,
+                env=cli_env,
+                input=build_heartbeat_script(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+                timeout=30,
+            )
+            out_text = res.stdout or ""
+            if res.returncode == 0:
+                hb_payload: dict[str, Any] = {}
+                for line in out_text.splitlines():
+                    if line.startswith("COLABPANEL_HEARTBEAT "):
+                        try:
+                            hb_payload = json.loads(line[len("COLABPANEL_HEARTBEAT ") :].strip())
+                        except ValueError:
+                            hb_payload = {}
+                        break
+                self._record_kernel_exec(worker_id, is_heartbeat=True)
+                details: list[str] = []
+                if reason == "reconnect":
+                    details.append("热更续接补发")
+                if elapsed_sec is not None:
+                    details.append(f"距上次内核交互 {elapsed_sec}s")
+                if hb_payload.get("keep_alive") is True:
+                    details.append("持续在线")
+                elif hb_payload.get("deadline_in") is not None:
+                    details.append(f"空闲剩余约 {hb_payload['deadline_in']}s")
+                suffix = f"（{' · '.join(details)}）" if details else ""
                 with self._lock:
-                    st = self._states.get(rec.id)
-                    if st is None or st.busy or st.phase != "ready":
-                        continue
-                cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=1, request_timeout=25)
-                try:
-                    res = subprocess.run(
-                        [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
-                        check=False,
-                        env=cli_env,
-                        input=build_heartbeat_script(),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=NO_WINDOW,
-                        timeout=30,
+                    st = self._states.get(worker_id)
+                    if st is not None:
+                        st.append_log(f"内核防断连静默心跳已确认{suffix}。")
+                return True
+
+            out_lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+            summary = out_lines[-1][:140] if out_lines else "(empty)"
+            with self._lock:
+                st = self._states.get(worker_id)
+                if st is not None and st.phase == "ready":
+                    st.append_log(
+                        f"内核静默心跳失败（rc={res.returncode}：{summary}），{HEARTBEAT_RETRY_COOLDOWN_SECONDS}s 后重试。"
                     )
-                    if res.returncode == 0:
-                        st.append_log("内核防断连静默心跳已确认。")
-                except Exception:
-                    pass
+            return False
+        except Exception as exc:
+            with self._lock:
+                st = self._states.get(worker_id)
+                if st is not None and st.phase == "ready":
+                    st.append_log(
+                        f"内核静默心跳异常（{type(exc).__name__}），{HEARTBEAT_RETRY_COOLDOWN_SECONDS}s 后重试。"
+                    )
+            return False
+        finally:
+            with self._lock:
+                self._heartbeat_inflight.discard(worker_id)
+
+    def _run_heartbeat_tick(self, now: int | None = None) -> list[str]:
+        """Inspect all ready workers and dispatch concurrent silent heartbeats for any due worker."""
+        if self._stop_event.is_set() or self._reloading.is_set():
+            return []
+        ts = int(time.time()) if now is None else int(now)
+        dispatched: list[str] = []
+        for rec in self.db.list_workers():
+            with self._lock:
+                st = self._states.get(rec.id)
+                if st is None or st.busy or st.phase != "ready":
+                    continue
+                if rec.id in self._heartbeat_inflight:
+                    continue
+                if self._should_skip_heartbeat_for_imminent_idle(rec, st):
+                    continue
+                last_exec = st.last_kernel_exec_at or rec.last_kernel_exec_at or st.ready_at or st.allocated_at or 0
+                if (ts - last_exec) < HEARTBEAT_INTERVAL_SECONDS:
+                    continue
+                if st.last_heartbeat_attempt_at is not None and (ts - st.last_heartbeat_attempt_at) < HEARTBEAT_RETRY_COOLDOWN_SECONDS:
+                    continue
+            if self._dispatch_worker_heartbeat(rec.id, reason="scheduled"):
+                dispatched.append(rec.id)
+        return dispatched
+
+    def _heartbeat_loop(self) -> None:
+        """Per-worker silent Jupyter kernel heartbeat scheduler (survives hot-reloads without resetting timers)."""
+        while not self._stop_event.wait(HEARTBEAT_TICK_SECONDS):
+            self._run_heartbeat_tick()
