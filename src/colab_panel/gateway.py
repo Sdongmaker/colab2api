@@ -1,0 +1,705 @@
+"""Multi-account, multi-GPU concurrent OpenAI-compatible HTTP gateway with load balancing & queue."""
+from __future__ import annotations
+
+import base64
+import hmac
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from .config import AppConfig
+from .db import PanelDatabase, WorkerRecord
+from .runtime import RuntimeManager
+from .storage import CredentialVault
+from .worker_tunnel import WorkerTunnelHub
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Executed inside the selected Colab kernel; prompts are strictly passed as base64 data.
+KERNEL_PROXY_CELL = """
+import base64 as _b64, json as _json, requests as _requests
+from pathlib import Path as _Path
+def _channel_request():
+    def emit(kind, data):
+        print("COLABCHANNEL " + kind + " " + _b64.b64encode(data).decode("ascii"), flush=True)
+    if "qwen_idle" not in globals() or "ensure_model" not in globals():
+        emit("unavailable", b"Colab model is not started. Start a GPU worker from the Web Control Panel.")
+        return
+    body = _json.loads(_b64.b64decode("PAYLOAD"))
+    with qwen_idle.activity():
+        headers = {"Authorization": "Bearer " + _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]}
+        with _requests.post(
+            local_base + "/v1/chat/completions",
+            json=body,
+            headers=headers,
+            stream=True,
+            timeout=(5, 300),
+        ) as response:
+            emit("status", str(response.status_code).encode())
+            if response.ok and body.get("stream"):
+                for line in response.iter_lines(chunk_size=1):
+                    if line.startswith(b"data:"):
+                        emit("event", line)
+            else:
+                emit("body", response.content)
+_channel_request()
+"""
+
+ALLOWED_OPENAI_FIELDS = (
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "temperature",
+    "top_p",
+    "stop",
+    "max_tokens",
+    "max_completion_tokens",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning_effort",
+)
+
+
+class NoReadyWorkerError(RuntimeError):
+    """Raised when no ready in-pool GPU worker is available."""
+
+
+class PoolBusyError(RuntimeError):
+    """Raised when all GPU slots are busy and the wait queue is full or timed out."""
+
+
+@dataclass
+class _WorkerMetrics:
+    in_flight: int = 0
+    served: int = 0
+    failed: int = 0
+    total_latency_ms: float = 0.0
+    ewma_latency_ms: float = 0.0
+    last_seq: int = 0
+
+
+class WorkerPoolDispatcher:
+    """Transport-aware, least-loaded round-robin slot scheduler with dynamic wait queue."""
+
+    def __init__(
+        self,
+        runtime: RuntimeManager,
+        *,
+        tunnel_hub: WorkerTunnelHub | None = None,
+        queue_timeout_seconds: float = 60.0,
+        max_queue_size: int = 0,
+    ) -> None:
+        self.runtime = runtime
+        self.tunnel_hub = tunnel_hub
+        self.queue_timeout_seconds = queue_timeout_seconds
+        self.max_queue_size = max_queue_size  # 0 = dynamic max(32, total_capacity * 4)
+        self._cond = threading.Condition()
+        self._metrics: dict[str, _WorkerMetrics] = {}
+        self._seq = 0
+        self._queued = 0
+        self._total_requests = 0
+        self._total_failed = 0
+        self._last_request_at: int | None = None
+        self._last_status_code: int | None = None
+
+    def _effective_max_queue(self, total_capacity: int) -> int:
+        if self.max_queue_size > 0:
+            return self.max_queue_size
+        return max(32, total_capacity * 4)
+
+    def _get_metric(self, worker_id: str) -> _WorkerMetrics:
+        m = self._metrics.get(worker_id)
+        if m is None:
+            m = _WorkerMetrics()
+            self._metrics[worker_id] = m
+        return m
+
+    def _is_direct(self, worker_id: str) -> bool:
+        return self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id)
+
+    def acquire(self, *, exclude_ids: set[str] | None = None) -> WorkerRecord:
+        excluded = exclude_ids or set()
+        deadline = time.monotonic() + self.queue_timeout_seconds
+        queued_counted = False
+
+        with self._cond:
+            try:
+                while True:
+                    candidates = [w for w in self.runtime.get_ready_pool_workers() if w.id not in excluded]
+                    if not candidates:
+                        raise NoReadyWorkerError(
+                            "当前并发池中没有已就绪的 Colab GPU 实例。请在控制面板启动至少一台 GPU 实例。"
+                        )
+
+                    # Pick direct-tunnel + least-loaded worker with a free slot, tie-broken by round-robin.
+                    best: WorkerRecord | None = None
+                    best_key: tuple[int, float, int] | None = None
+                    total_cap = 0
+                    for w in candidates:
+                        total_cap += w.max_concurrency
+                        m = self._get_metric(w.id)
+                        if m.in_flight >= w.max_concurrency:
+                            continue
+                        transport_rank = 0 if self._is_direct(w.id) else 1
+                        util_ratio = m.in_flight / max(1, w.max_concurrency)
+                        key = (transport_rank, util_ratio, m.last_seq)
+                        if best_key is None or key < best_key:
+                            best_key = key
+                            best = w
+
+                    if best is not None:
+                        self._seq += 1
+                        m = self._get_metric(best.id)
+                        m.in_flight += 1
+                        m.last_seq = self._seq
+                        return best
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise PoolBusyError("所有 GPU 并发槽位均已满载，排队等待超时，请稍后重试。")
+
+                    if not queued_counted:
+                        queue_limit = self._effective_max_queue(total_cap)
+                        if self._queued >= queue_limit:
+                            raise PoolBusyError("并发请求排队队列已满，请稍后重试或增加 GPU 实例。")
+                        self._queued += 1
+                        queued_counted = True
+
+                    self._cond.wait(timeout=min(remaining, 0.5))
+            finally:
+                if queued_counted:
+                    self._queued = max(0, self._queued - 1)
+
+    def release(self, worker_id: str, *, ok: bool, status_code: int, latency_ms: float) -> None:
+        with self._cond:
+            m = self._get_metric(worker_id)
+            m.in_flight = max(0, m.in_flight - 1)
+            self._total_requests += 1
+            self._last_request_at = int(time.time())
+            self._last_status_code = status_code
+            if ok:
+                m.served += 1
+                m.total_latency_ms += latency_ms
+                m.ewma_latency_ms = latency_ms if m.ewma_latency_ms <= 0 else (0.7 * m.ewma_latency_ms + 0.3 * latency_ms)
+            else:
+                m.failed += 1
+                self._total_failed += 1
+            self._cond.notify_all()
+
+    def record_rejected(self, status_code: int) -> None:
+        with self._cond:
+            self._total_requests += 1
+            self._total_failed += 1
+            self._last_request_at = int(time.time())
+            self._last_status_code = status_code
+
+    def wait_for_drain(self, timeout_seconds: float = 30.0) -> int:
+        """Wait until all active in-flight inference requests complete (up to timeout_seconds)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        with self._cond:
+            while True:
+                active = sum(m.in_flight for m in self._metrics.values())
+                if active <= 0:
+                    return 0
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return active
+                self._cond.wait(timeout=min(remaining, 0.25))
+
+    def snapshot_stats(self, db: PanelDatabase) -> dict[str, Any]:
+        ready_workers = self.runtime.get_ready_pool_workers()
+        direct_ids = self.tunnel_hub.connected_worker_ids() if self.tunnel_hub is not None else set()
+        with self._cond:
+            per_worker: dict[str, dict[str, Any]] = {}
+            total_capacity = 0
+            active_in_flight = 0
+            direct_ready = 0
+            known_ids = {w.id for w in ready_workers} | set(self._metrics.keys()) | direct_ids
+            for w in ready_workers:
+                m = self._get_metric(w.id)
+                total_capacity += w.max_concurrency
+                active_in_flight += m.in_flight
+                if w.id in direct_ids:
+                    direct_ready += 1
+            for wid in known_ids:
+                m = self._metrics.get(wid) or _WorkerMetrics()
+                avg_ms = round(m.total_latency_ms / m.served, 1) if m.served > 0 else None
+                tinfo = self.tunnel_hub.connection_info(wid) if self.tunnel_hub is not None else None
+                per_worker[wid] = {
+                    "in_flight": m.in_flight,
+                    "served": m.served,
+                    "failed": m.failed,
+                    "avg_latency_ms": avg_ms,
+                    "transport": "direct_ws" if tinfo is not None else "colab_exec",
+                    "tunnel_rtt_ms": tinfo["rtt_ms"] if tinfo is not None else None,
+                }
+            return {
+                "routing_mode": db.get_routing_mode(),
+                "ready_workers_count": len(ready_workers),
+                "direct_workers_count": direct_ready,
+                "total_capacity": total_capacity,
+                "active_in_flight": active_in_flight,
+                "queued_requests": self._queued,
+                "max_queue_size": self._effective_max_queue(total_capacity),
+                "queue_timeout_seconds": self.queue_timeout_seconds,
+                "total_requests": self._total_requests,
+                "total_failed": self._total_failed,
+                "last_request_at": self._last_request_at,
+                "last_status_code": self._last_status_code,
+                "per_worker": per_worker,
+            }
+
+
+def _error_body(message: str, error_type: str = "upstream_error") -> dict[str, Any]:
+    return {"error": {"message": message, "type": error_type}}
+
+
+def _validate_messages(messages: Any) -> bool:
+    if not isinstance(messages, list) or not messages:
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            return False
+        content = message.get("content")
+        if content is None or isinstance(content, str):
+            continue
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                    return False
+            continue
+        return False
+    return True
+
+
+class _GatewayHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        config: AppConfig,
+        db: PanelDatabase,
+        runtime: RuntimeManager,
+        dispatcher: WorkerPoolDispatcher,
+        channel_key: bytes,
+        tunnel_hub: WorkerTunnelHub | None = None,
+        popen_factory: Callable[..., Any] = subprocess.Popen,
+    ) -> None:
+        super().__init__(server_address, _GatewayHandler)
+        self.app_config = config
+        self.db = db
+        self.runtime = runtime
+        self.dispatcher = dispatcher
+        self.channel_key = channel_key
+        self.tunnel_hub = tunnel_hub
+        self.popen_factory = popen_factory
+
+
+class _GatewayHandler(BaseHTTPRequestHandler):
+    server: _GatewayHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def _send_bytes(self, code: int, data: bytes, content_type: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        self._send_bytes(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _check_auth(self) -> bool:
+        received = self.headers.get("Authorization", "").encode("utf-8")
+        expected = b"Bearer " + self.server.channel_key
+        if hmac.compare_digest(received, expected):
+            return True
+        self._send_json(401, _error_body("A valid channel key is required.", "authentication_error"))
+        return False
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            stats = self.server.dispatcher.snapshot_stats(self.server.db)
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "model": self.server.app_config.model_alias,
+                    "ready_workers": stats["ready_workers_count"],
+                    "direct_workers": stats["direct_workers_count"],
+                    "total_capacity": stats["total_capacity"],
+                    "active_in_flight": stats["active_in_flight"],
+                    "queued_requests": stats["queued_requests"],
+                },
+            )
+            return
+        if not self._check_auth():
+            return
+        if path != "/v1/models":
+            self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
+            return
+        self._send_json(
+            200,
+            {
+                "object": "list",
+                "data": [
+                    {
+                        "id": self.server.app_config.model_alias,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "local-colab-pool",
+                    }
+                ],
+            },
+        )
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if not self._check_auth():
+            return
+        if path != "/v1/chat/completions":
+            self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 16_000_000:
+                self._send_json(413, _error_body("A JSON body of up to 16 MB is required.", "invalid_request_error"))
+                return
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or body.get("model") != self.server.app_config.model_alias:
+                self._send_json(
+                    400,
+                    _error_body(
+                        f"Model must be '{self.server.app_config.model_alias}'.",
+                        "invalid_request_error",
+                    ),
+                )
+                return
+            if not _validate_messages(body.get("messages")):
+                self._send_json(
+                    400,
+                    _error_body("This channel accepts non-empty text messages and tool calls.", "invalid_request_error"),
+                )
+                return
+        except (ValueError, UnicodeError):
+            self._send_json(400, _error_body("Invalid JSON body.", "invalid_request_error"))
+            return
+
+        self._dispatch_with_failover(body)
+
+    def _build_exec_cmd_and_env(self, worker: WorkerRecord) -> tuple[list[str], dict[str, str] | None]:
+        cfg = self.server.app_config
+        if cfg.use_wsl:
+            cmd = [r"C:\Windows\System32\wsl.exe", "-d", cfg.wsl_distro, "--exec"]
+            if worker.account_id != "primary":
+                cmd.extend(["env", f"QWEN_COLAB_ACCOUNT={worker.account_id}"])
+            cmd.extend([cfg.wsl_cli_path, "exec", "-s", worker.session_name, "--timeout", "180"])
+            return cmd, None
+
+        env = {
+            **os.environ,
+            "COLAB_PANEL_ROOT": str(cfg.data_root),
+            "QWEN_COLAB_ACCOUNT": worker.account_id,
+        }
+        if cfg.master_key:
+            env["COLAB_PANEL_MASTER_KEY"] = cfg.master_key
+        acc = self.server.db.get_account(worker.account_id)
+        if acc and acc.proxy_url:
+            env["HTTP_PROXY"] = acc.proxy_url
+            env["HTTPS_PROXY"] = acc.proxy_url
+        cmd = [sys.executable, "-m", "colab_panel.cli_wrapper", "exec", "-s", worker.session_name, "--timeout", "300"]
+        return cmd, env
+
+    def _dispatch_with_failover(self, body: dict[str, Any]) -> None:
+        excluded: set[str] = set()
+        last_unavailable_msg: str | None = None
+        ready_count = len(self.server.runtime.get_ready_pool_workers())
+        max_attempts = max(3, min(ready_count, 6))
+
+        for _attempt in range(max_attempts):
+            try:
+                worker = self.server.dispatcher.acquire(exclude_ids=excluded)
+            except NoReadyWorkerError as exc:
+                self.server.dispatcher.record_rejected(503)
+                self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
+                return
+            except PoolBusyError as exc:
+                self.server.dispatcher.record_rejected(429)
+                self._send_json(429, _error_body(str(exc), "rate_limit_error"))
+                return
+
+            started = time.monotonic()
+            wrote, status_code, unavailable_msg, should_mark_offline = self._run_on_worker(worker, body)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.server.dispatcher.release(
+                worker.id,
+                ok=wrote and 200 <= status_code < 500,
+                status_code=status_code if wrote else 503,
+                latency_ms=elapsed_ms,
+            )
+            if wrote:
+                return
+
+            # Worker died or session disappeared before writing any bytes -> failover.
+            reason = unavailable_msg or f"会话 {worker.session_name} 无响应"
+            last_unavailable_msg = reason
+            if should_mark_offline:
+                self.server.runtime.mark_worker_offline(worker.id, reason)
+            excluded.add(worker.id)
+
+        self._send_json(
+            503,
+            _error_body(
+                last_unavailable_msg or "所有尝试的 GPU 实例均不可用，请在 Web 控制面板检查状态。",
+                "service_unavailable",
+            ),
+        )
+
+    def _run_on_worker(self, worker: WorkerRecord, body: dict[str, Any]) -> tuple[bool, int, str | None, bool]:
+        outgoing = {k: body[k] for k in ALLOWED_OPENAI_FIELDS if k in body}
+        # Qwen4 chat template supports exact levels: xhigh, high, low, off (map OpenAI medium/none safely).
+        effort = outgoing.get("reasoning_effort")
+        if isinstance(effort, str):
+            norm = effort.strip().lower()
+            effort_map = {"medium": "low", "minimal": "low", "none": "off", "off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}
+            if norm in effort_map:
+                outgoing["reasoning_effort"] = effort_map[norm]
+            else:
+                outgoing.pop("reasoning_effort", None)
+        hub = self.server.tunnel_hub
+        if hub is not None and hub.is_connected(worker.id):
+            wrote, status_code, unavailable_msg, disconnected = self._run_on_worker_direct(worker, outgoing)
+            if wrote:
+                return True, status_code, unavailable_msg, False
+            if disconnected:
+                # Tunnel dropped before any response byte: retry once via CLI fallback or failover cleanly.
+                return False, status_code, unavailable_msg or "直连隧道断开", False
+            return False, status_code, unavailable_msg, True
+
+        wrote, status_code, unavailable_msg = self._run_on_worker_cli(worker, outgoing)
+        return wrote, status_code, unavailable_msg, not wrote
+
+    def _run_on_worker_direct(
+        self,
+        worker: WorkerRecord,
+        outgoing: dict[str, Any],
+    ) -> tuple[bool, int, str | None, bool]:
+        hub = self.server.tunnel_hub
+        assert hub is not None
+        wrote = False
+        upstream_status = 502
+        unavailable_msg: str | None = None
+        disconnected = False
+        try:
+            for kind, value in hub.stream_chat(worker.id, outgoing, timeout_seconds=320.0):
+                if kind == "status":
+                    upstream_status = int(value)
+                elif kind == "unavailable":
+                    unavailable_msg = value.decode("utf-8", errors="replace")
+                elif kind == "body":
+                    self._send_bytes(upstream_status, value)
+                    wrote = True
+                elif kind == "event":
+                    if not wrote:
+                        self.send_response(upstream_status)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache, no-transform")
+                        self.end_headers()
+                        wrote = True
+                    self.wfile.write(value + b"\n\n")
+                    self.wfile.flush()
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            disconnected = True
+            unavailable_msg = str(exc)
+        return wrote, upstream_status, unavailable_msg, disconnected
+
+    def _run_on_worker_cli(self, worker: WorkerRecord, outgoing: dict[str, Any]) -> tuple[bool, int, str | None]:
+        payload_b64 = base64.b64encode(json.dumps(outgoing, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        program = KERNEL_PROXY_CELL.replace("PAYLOAD", payload_b64)
+
+        wrote = False
+        upstream_status = 502
+        unavailable_msg: str | None = None
+        exec_cmd, exec_env = self._build_exec_cmd_and_env(worker)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "creationflags": NO_WINDOW,
+        }
+        if exec_env is not None:
+            popen_kwargs["env"] = exec_env
+        proc = self.server.popen_factory(exec_cmd, **popen_kwargs)
+        timer = threading.Timer(330, proc.kill)
+        timer.start()
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(program.encode("utf-8"))
+            proc.stdin.close()
+
+            for line in proc.stdout:
+                if not line.startswith(b"COLABCHANNEL "):
+                    continue
+                parts = line.rstrip(b"\r\n").split(b" ", 2)
+                if len(parts) != 3:
+                    continue
+                _, kind, encoded = parts
+                value = base64.b64decode(encoded)
+                if kind == b"status":
+                    upstream_status = int(value)
+                elif kind == b"unavailable":
+                    unavailable_msg = value.decode("utf-8", errors="replace")
+                elif kind == b"body":
+                    self._send_bytes(upstream_status, value)
+                    wrote = True
+                elif kind == b"event":
+                    if not wrote:
+                        self.send_response(upstream_status)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache, no-transform")
+                        self.end_headers()
+                        wrote = True
+                    self.wfile.write(value + b"\n\n")
+                    self.wfile.flush()
+            proc.wait()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+        return wrote, upstream_status, unavailable_msg
+
+
+class GatewayService:
+    """Lifecycle wrapper around the concurrent multi-GPU OpenAI HTTP gateway."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: PanelDatabase,
+        vault: CredentialVault,
+        runtime: RuntimeManager,
+        *,
+        tunnel_hub: WorkerTunnelHub | None = None,
+        popen_factory: Callable[..., Any] = subprocess.Popen,
+        queue_timeout_seconds: float | None = None,
+        max_queue_size: int | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.vault = vault
+        self.runtime = runtime
+        self.tunnel_hub = tunnel_hub
+        self._popen_factory = popen_factory
+        self.dispatcher = WorkerPoolDispatcher(
+            runtime,
+            tunnel_hub=tunnel_hub,
+            queue_timeout_seconds=(
+                config.gateway_queue_timeout if queue_timeout_seconds is None else queue_timeout_seconds
+            ),
+            max_queue_size=(config.gateway_max_queue if max_queue_size is None else max_queue_size),
+        )
+        self._lock = threading.Lock()
+        self._server: _GatewayHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._started_at: int | None = None
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._server is not None
+
+    @property
+    def bound_port(self) -> int | None:
+        with self._lock:
+            if self._server is None:
+                return None
+            return int(self._server.server_address[1])
+
+    def start(self) -> None:
+        with self._lock:
+            if self._server is not None:
+                return
+            key_bytes = self.vault.get_or_create_channel_key().encode("utf-8")
+            server = _GatewayHTTPServer(
+                (self.config.gateway_host, self.config.gateway_port),
+                self.config,
+                self.db,
+                self.runtime,
+                self.dispatcher,
+                key_bytes,
+                tunnel_hub=self.tunnel_hub,
+                popen_factory=self._popen_factory,
+            )
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.25},
+                name="colab-openai-gateway",
+                daemon=True,
+            )
+            thread.start()
+            self._server = server
+            self._thread = thread
+            self._started_at = int(time.time())
+
+    def drain(self, timeout_seconds: float = 30.0) -> int:
+        """Wait for active in-flight gateway requests to finish before hot-reload."""
+        return self.dispatcher.wait_for_drain(timeout_seconds=timeout_seconds)
+
+    def stop(self) -> None:
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+            self._started_at = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=5)
+
+    def pool_stats(self) -> dict[str, Any]:
+        return self.dispatcher.snapshot_stats(self.db)
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._server is not None
+            port = int(self._server.server_address[1]) if self._server else self.config.gateway_port
+            started_at = self._started_at
+        pool = self.pool_stats()
+        return {
+            "running": running,
+            "local_url": f"http://{self.config.gateway_host}:{port}",
+            "port": port,
+            "model": self.config.model_alias,
+            "routing_mode": pool["routing_mode"],
+            "active_account_id": self.db.get_channel_account(),
+            "started_at": started_at,
+            "pool": pool,
+        }

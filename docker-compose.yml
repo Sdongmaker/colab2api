@@ -1,0 +1,50 @@
+services:
+  colab2api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: colab2api:latest
+    container_name: colab2api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - COLAB_PANEL_ROOT=/app/data
+      - COLAB_PANEL_HOST=0.0.0.0
+      - COLAB_PANEL_PORT=38542
+      - COLAB_GATEWAY_HOST=0.0.0.0
+      - COLAB_GATEWAY_PORT=38541
+      - COLAB_USE_WSL=0
+      - COLAB_AUTO_START_GATEWAY=1
+      - COLAB_GATEWAY_ADVERTISED_URL=${COLAB_GATEWAY_ADVERTISED_URL:-http://colab2api:38541}
+      - COLAB_PANEL_PUBLIC_URL=${COLAB_PANEL_PUBLIC_URL:-}
+      - COLAB_NEW_API_URL=${COLAB_NEW_API_URL:-}
+      - COLAB_MODEL_ALIAS=${COLAB_MODEL_ALIAS:-qwen4-ja-fixed}
+      - COLAB_BARK_URL=${COLAB_BARK_URL:-}
+      - COLAB_OAUTH_REDIRECT_URI=${COLAB_OAUTH_REDIRECT_URI:-http://localhost:38542/oauth/callback}
+    volumes:
+      - ./data:/app/data
+      - ./src:/app/src:ro
+    ports:
+      # Web control panel (protected by COLAB_PANEL_ACCESS_KEY; bind 127.0.0.1 when behind HTTPS reverse proxy)
+      - "${PANEL_BIND_IP:-0.0.0.0}:38542:38542"
+      # OpenAI-compatible inference gateway (default loopback-only; use Docker internal network for New API / One API)
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:38541:38541"
+    networks:
+      - colab2api-net
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  colab2api-net:
+    driver: bridge
+    # Optional: enable IPv6 egress if your host supports IPv6 for lower latency to Google Colab APIs
+    # enable_ipv6: true
+    # ipam:
+    #   config:
+    #     - subnet: fd00:c01a:b2a1::/64

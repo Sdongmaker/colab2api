@@ -1,0 +1,295 @@
+"""Cross-account multi-GPU cluster orchestrator for maintaining target pool replicas."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from .config import ALLOWED_GPUS
+from .db import PanelDatabase
+from .runtime import RuntimeManager
+from .storage import CredentialVault
+
+CLUSTER_SETTING_KEY = "cluster_config"
+RECONCILE_INTERVAL_SECONDS = 10.0
+ACTIVE_PHASES = frozenset({"ready", "reconnecting", "allocating", "preparing", "loading", "hunting"})
+PAID_GPUS = frozenset({"H100", "A100", "G4", "L4"})
+
+
+@dataclass
+class ClusterConfig:
+    enabled: bool = False
+    target_replicas: int = 8
+    gpu_priority: list[str] = field(default_factory=lambda: ["A100", "H100"])
+    max_per_account: int = 2
+    max_concurrency: int = 1
+    idle_minutes: int = 10
+    keep_alive: bool = False
+    high_mem: bool = False
+    interval_seconds: int = 30
+    min_balance_cu: float = 5.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ClusterConfig:
+        raw_gpus = data.get("gpu_priority") or ["A100", "H100"]
+        if isinstance(raw_gpus, str):
+            raw_gpus = [g.strip().upper() for g in raw_gpus.split(",") if g.strip()]
+        gpus = [g for g in raw_gpus if g in ALLOWED_GPUS]
+        if not gpus:
+            gpus = ["A100"]
+        # Deduplicate while preserving priority order.
+        seen: set[str] = set()
+        deduped = []
+        for g in gpus:
+            if g not in seen:
+                seen.add(g)
+                deduped.append(g)
+
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            target_replicas=max(1, min(16, int(data.get("target_replicas", 8)))),
+            gpu_priority=deduped,
+            max_per_account=max(1, min(5, int(data.get("max_per_account", 2)))),
+            max_concurrency=max(1, min(8, int(data.get("max_concurrency", 1)))),
+            idle_minutes=max(1, min(1440, int(data.get("idle_minutes", 10)))),
+            keep_alive=bool(data.get("keep_alive", False)),
+            high_mem=bool(data.get("high_mem", False)),
+            interval_seconds=max(10, min(600, int(data.get("interval_seconds", 30)))),
+            min_balance_cu=max(0.0, min(10000.0, float(data.get("min_balance_cu", 5.0)))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ClusterOrchestrator:
+    """Maintains a desired count of in-pool GPU workers spread evenly across accounts."""
+
+    def __init__(
+        self,
+        db: PanelDatabase,
+        vault: CredentialVault,
+        runtime: RuntimeManager,
+    ) -> None:
+        self.db = db
+        self.vault = vault
+        self.runtime = runtime
+        self._lock = threading.RLock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_reconcile_at: int | None = None
+        self._last_action: str = ""
+        self._config = self._load_config()
+
+    def _load_config(self) -> ClusterConfig:
+        raw = self.db.get_setting(CLUSTER_SETTING_KEY, "")
+        if not raw:
+            return ClusterConfig()
+        try:
+            return ClusterConfig.from_dict(json.loads(raw))
+        except Exception:
+            return ClusterConfig()
+
+    def _save_config(self, cfg: ClusterConfig) -> None:
+        self.db.set_setting(CLUSTER_SETTING_KEY, json.dumps(cfg.to_dict(), ensure_ascii=False))
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._wake_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop,
+                name="colab-cluster-orchestrator",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+
+    def trigger_reconcile(self) -> None:
+        """Wake the background reconciler immediately (e.g. after a worker drops offline)."""
+        self._wake_event.set()
+
+    def get_config(self) -> ClusterConfig:
+        with self._lock:
+            return ClusterConfig.from_dict(self._config.to_dict())
+
+    def update_config(self, patch: dict[str, Any], *, reconcile_now: bool = True) -> dict[str, Any]:
+        with self._lock:
+            merged = self._config.to_dict()
+            for key, value in patch.items():
+                if value is not None:
+                    merged[key] = value
+            cfg = ClusterConfig.from_dict(merged)
+            self._config = cfg
+            self._save_config(cfg)
+        if cfg.enabled and reconcile_now:
+            self.reconcile_once()
+        self.trigger_reconcile()
+        return self.status()
+
+    def stop_cluster(self, *, cancel_hunts: bool = True, stop_workers: bool = False) -> dict[str, Any]:
+        with self._lock:
+            cfg = self.get_config()
+            cfg.enabled = False
+            self._config = cfg
+            self._save_config(cfg)
+            self._last_action = "已关闭集群自动补位"
+
+        cancelled = 0
+        stopped = 0
+        if cancel_hunts or stop_workers:
+            for w in self.runtime.list_workers():
+                if cancel_hunts and w.get("hunting"):
+                    try:
+                        self.runtime.cancel_hunt(w["id"])
+                        cancelled += 1
+                    except Exception:
+                        pass
+                elif stop_workers and not w.get("busy") and w.get("phase") in ("ready", "offline"):
+                    try:
+                        self.runtime.stop_worker(w["id"])
+                        stopped += 1
+                    except Exception:
+                        pass
+        result = self.status()
+        result["cancelled_hunts"] = cancelled
+        result["stopping_workers"] = stopped
+        return result
+
+    def _pick_gpu_for_account(self, cfg: ClusterConfig, balance: float | None) -> str | None:
+        primary = cfg.gpu_priority[0]
+        if balance is None or balance >= cfg.min_balance_cu:
+            return primary
+        # Low/zero balance account: only use free-tier GPU if explicitly listed in priority.
+        if "T4" in cfg.gpu_priority:
+            return "T4"
+        if primary not in PAID_GPUS:
+            return primary
+        return None
+
+    def reconcile_once(self) -> list[dict[str, Any]]:
+        """Run one reconcile cycle: launch staggered cross-account hunts up to target_replicas."""
+        with self._lock:
+            cfg = self.get_config()
+            if not cfg.enabled:
+                return []
+
+            workers = self.runtime.list_workers()
+            active_in_pool = [w for w in workers if w.get("in_pool", True) and w.get("phase") in ACTIVE_PHASES]
+            deficit = cfg.target_replicas - len(active_in_pool)
+            self._last_reconcile_at = int(time.time())
+            if deficit <= 0:
+                return []
+
+            active_by_account: dict[str, int] = {}
+            for w in workers:
+                if w.get("phase") in ACTIVE_PHASES:
+                    aid = w["account_id"]
+                    active_by_account[aid] = active_by_account.get(aid, 0) + 1
+
+            latest_samples = self.db.latest_samples_by_account()
+            accounts = self.db.list_accounts()
+
+            # Build candidate list with balance & capacity.
+            candidates: list[tuple[str, float | None, str]] = []
+            for acc in accounts:
+                if not self.vault.has_grant(acc.id):
+                    continue
+                sample = latest_samples.get(acc.id)
+                bal = float(sample.balance) if sample is not None else None
+                gpu = self._pick_gpu_for_account(cfg, bal)
+                if gpu is None:
+                    continue
+                candidates.append((acc.id, bal, gpu))
+
+            launched: list[dict[str, Any]] = []
+            for idx in range(deficit):
+                # Pick account with fewest active workers first, then highest known balance.
+                eligible = [
+                    (active_by_account.get(aid, 0), -(bal if bal is not None else 999999.0), aid, gpu)
+                    for aid, bal, gpu in candidates
+                    if active_by_account.get(aid, 0) < cfg.max_per_account
+                ]
+                if not eligible:
+                    break
+                eligible.sort()
+                _, _, chosen_aid, chosen_gpu = eligible[0]
+
+                # Rotate through gpu_priority if multiple paid GPUs are listed and we launch several slots.
+                if len(cfg.gpu_priority) > 1 and chosen_gpu != "T4":
+                    paid_choices = [g for g in cfg.gpu_priority if g in PAID_GPUS]
+                    if paid_choices:
+                        chosen_gpu = paid_choices[(len(active_in_pool) + idx) % len(paid_choices)]
+
+                try:
+                    st = self.runtime.hunt_worker(
+                        chosen_aid,
+                        gpu=chosen_gpu,
+                        interval_seconds=cfg.interval_seconds,
+                        max_attempts=0,
+                        idle_minutes=cfg.idle_minutes,
+                        keep_alive=cfg.keep_alive,
+                        high_mem=cfg.high_mem,
+                        max_concurrency=cfg.max_concurrency,
+                        in_pool=True,
+                        initial_delay_seconds=idx * 2.5,
+                    )
+                    launched.append(st)
+                    active_by_account[chosen_aid] = active_by_account.get(chosen_aid, 0) + 1
+                except Exception:
+                    # Exclude this account for the rest of this tick if it failed immediately.
+                    active_by_account[chosen_aid] = cfg.max_per_account
+
+            if launched:
+                self._last_action = f"自动补位发起 {len(launched)} 路抢卡"
+            elif deficit > 0:
+                self._last_action = f"尚缺 {deficit} 卡（当前可用账号配额已满或余额不足）"
+            return launched
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            cfg = self.get_config()
+            workers = self.runtime.list_workers()
+            ready_in_pool = sum(1 for w in workers if w.get("in_pool", True) and w.get("phase") == "ready")
+            active_in_pool = sum(1 for w in workers if w.get("in_pool", True) and w.get("phase") in ACTIVE_PHASES)
+            hunting_count = sum(1 for w in workers if w.get("in_pool", True) and w.get("hunting"))
+            starting_count = max(0, active_in_pool - ready_in_pool - hunting_count)
+
+            latest_samples = self.db.latest_samples_by_account()
+            eligible_accounts = 0
+            for acc in self.db.list_accounts():
+                if not self.vault.has_grant(acc.id):
+                    continue
+                sample = latest_samples.get(acc.id)
+                bal = float(sample.balance) if sample is not None else None
+                if self._pick_gpu_for_account(cfg, bal) is not None:
+                    eligible_accounts += 1
+
+            return {
+                **cfg.to_dict(),
+                "ready_replicas": ready_in_pool,
+                "active_replicas": active_in_pool,
+                "hunting_replicas": hunting_count,
+                "starting_replicas": starting_count,
+                "eligible_accounts": eligible_accounts,
+                "max_cluster_capacity": eligible_accounts * cfg.max_per_account,
+                "last_reconcile_at": self._last_reconcile_at,
+                "last_action": self._last_action,
+            }
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.reconcile_once()
+            except Exception:
+                pass
+            self._wake_event.wait(timeout=RECONCILE_INTERVAL_SECONDS)
+            self._wake_event.clear()

@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Colab2API · 多账号 GPU 推理控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Sticky Compact Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-row">
+          <span class="brand-dot" id="globalDot"></span>
+          <span class="brand-title">Colab2API</span>
+        </div>
+        <div class="brand-sub">多账号 Colab · 多 GPU 并发网关</div>
+      </div>
+
+      <section class="side-block">
+        <div class="side-head">
+          <span id="accountCountTitle">Google 账号</span>
+          <div class="side-head-btns">
+            <button id="refreshAllBtn" class="btn btn-xs btn-ghost-dark" type="button" title="并发刷新全部账号余额与实例 (Shift+R)">全刷</button>
+            <button id="openAddAccountBtn" class="btn btn-xs btn-accent" type="button">+ 添加</button>
+          </div>
+        </div>
+        <div id="accountsSummaryBar" class="accounts-summary">总余额 — · 总消耗 —</div>
+        <input id="accountSearchInput" class="search-dark hidden" type="search" placeholder="筛选账号 / 备注…" aria-label="筛选账号" />
+        <ul id="accountList" class="account-list" aria-label="Google 账号列表"></ul>
+      </section>
+
+      <section class="side-block channel-panel">
+        <div class="side-head">
+          <span>New API 接入</span>
+          <span id="channelBadge" class="pill pill-muted">未开启</span>
+        </div>
+
+        <div class="seg-dark" role="group" aria-label="路由模式">
+          <button id="modePoolBtn" class="seg-btn active" type="button" data-mode="pool">多卡并发池</button>
+          <button id="modeSingleBtn" class="seg-btn" type="button" data-mode="single_account">单账号</button>
+        </div>
+
+        <div id="singleAccountWrap" class="hidden">
+          <select id="channelAccountSelect" class="select-dark" aria-label="指定承载账号"></select>
+        </div>
+
+        <button id="toggleChannelBtn" class="btn btn-sm btn-accent btn-block" type="button">开启公网渠道</button>
+
+        <div class="copy-list">
+          <div class="copy-row">
+            <div class="copy-meta">
+              <span class="copy-k">上游地址</span>
+              <code id="channelUrlText" class="copy-v">未开启</code>
+            </div>
+            <button id="copyUrlBtn" class="btn btn-xs btn-ghost-dark" type="button" disabled>复制</button>
+          </div>
+          <div class="copy-row">
+            <div class="copy-meta">
+              <span class="copy-k">渠道 Key</span>
+              <code id="channelKeyText" class="copy-v">—</code>
+            </div>
+            <button id="copyKeyBtn" class="btn btn-xs btn-ghost-dark" type="button">复制</button>
+          </div>
+          <div class="copy-row">
+            <div class="copy-meta">
+              <span class="copy-k">模型名</span>
+              <code id="channelModelText" class="copy-v">qwen4-ja-fixed</code>
+            </div>
+            <button id="copyModelBtn" class="btn btn-xs btn-ghost-dark" type="button">复制</button>
+          </div>
+        </div>
+
+        <a id="newApiLink" class="side-link hidden" href="#" target="_blank" rel="noopener">
+          打开 New API 后台 ↗
+        </a>
+      </section>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <div class="container">
+        <!-- Compact Top Header -->
+        <header class="header-bar">
+          <div class="header-left">
+            <h1 id="currentAccountTitle" class="acc-title">加载中…</h1>
+            <span id="sampleMeta" class="acc-meta">正在读取…</span>
+          </div>
+          <div class="header-right">
+            <div class="pool-strip" title="跨账号全局并发池状态">
+              <span>就绪 <strong id="poolReadyCount">0</strong></span>
+              <span class="sep">·</span>
+              <span>直连 <strong id="poolDirectCount">0</strong></span>
+              <span class="sep">·</span>
+              <span>并发 <strong id="poolConcurrency">0/0</strong></span>
+              <span class="sep">·</span>
+              <span>排队 <strong id="poolQueued">0</strong></span>
+              <span class="sep">·</span>
+              <span>请求 <strong id="poolTotalReq">0</strong></span>
+            </div>
+            <button id="refreshBtn" class="btn btn-sm btn-secondary" type="button">刷新</button>
+            <button id="logoutBtn" class="btn btn-sm btn-ghost hidden" type="button">退出</button>
+          </div>
+        </header>
+
+        <div id="globalAlert" class="alert hidden" role="alert"></div>
+
+        <!-- Slim 4-Metric Strip -->
+        <section class="metrics-row">
+          <div class="metric">
+            <div class="metric-k">可用余额 · CU</div>
+            <div id="kpiBalance" class="metric-v">—</div>
+            <div id="kpiBalanceSub" class="metric-s">等待采样</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">实时消耗 · CU/小时</div>
+            <div id="kpiRate" class="metric-v">—</div>
+            <div id="kpiRateSub" class="metric-s">未计费</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">预计可运行</div>
+            <div id="kpiHours" class="metric-v">—</div>
+            <div id="kpiBudgetSub" class="metric-s">2,000 CU 预算待测</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">活动实例</div>
+            <div id="kpiCount" class="metric-v">—</div>
+            <div id="kpiDedicatedSub" class="metric-s">受管就绪 0 台</div>
+          </div>
+        </section>
+
+        <!-- Clean One-Row Quick Launch Bar -->
+        <section class="card launch-card">
+          <div class="launch-main">
+            <div class="launch-group">
+              <span class="launch-label">选择 GPU</span>
+              <div id="gpuPills" class="gpu-pills" role="radiogroup" aria-label="选择 GPU"></div>
+            </div>
+
+            <div class="launch-actions">
+              <button id="keepAliveBtn" class="btn btn-sm btn-keepalive" type="button" aria-pressed="false">
+                空闲 10m 释放
+              </button>
+              <button id="toggleAdvBtn" class="btn btn-sm btn-ghost" type="button" aria-expanded="false">
+                高级 ▾
+              </button>
+              <button id="huntWorkerBtn" class="btn btn-hunt" type="button" title="自动轮询申请所选 GPU">
+                自动抢卡
+              </button>
+              <button id="launchWorkerBtn" class="btn btn-primary" type="button">+ 启动 GPU</button>
+            </div>
+          </div>
+
+          <div id="gpuHint" class="launch-hint"></div>
+
+          <!-- Collapsible Advanced Options -->
+          <div id="advPanel" class="adv-panel hidden">
+            <div class="adv-item">
+              <label for="idleMinutesInput">空闲释放</label>
+              <input id="idleMinutesInput" class="input-sm" type="number" min="1" max="1440" value="10" />
+              <span class="muted">分钟</span>
+              <button id="saveIdleBtn" class="btn btn-xs btn-secondary" type="button">设为默认</button>
+            </div>
+            <div class="adv-item" title="A100 40GB 建议 1，H100 80GB 可设为 2">
+              <label for="maxConcInput">单卡并发</label>
+              <input id="maxConcInput" class="input-xs" type="number" min="1" max="8" value="1" />
+              <span class="muted">槽位</span>
+            </div>
+            <label class="adv-check">
+              <input id="highMemCheck" type="checkbox" />
+              <span>高系统内存</span>
+            </label>
+            <label class="adv-check">
+              <input id="inPoolCheck" type="checkbox" checked />
+              <span>就绪后自动加入并发池</span>
+            </label>
+            <div class="adv-item" title="抢卡每轮重试间隔（10~600 秒）">
+              <label for="huntIntervalInput">抢卡间隔</label>
+              <input id="huntIntervalInput" class="input-xs" type="number" min="10" max="600" value="30" />
+              <span class="muted">秒</span>
+            </div>
+            <div class="adv-item" title="0 为不限次数">
+              <label for="huntMaxInput">最大重试</label>
+              <input id="huntMaxInput" class="input-xs" type="number" min="0" max="10000" value="0" />
+              <span class="muted">次</span>
+            </div>
+            <div class="adv-item adv-bark">
+              <label for="barkUrlInput">Bark 通知</label>
+              <input id="barkUrlInput" class="input-md" type="text" placeholder="https://api.day.app/设备Key" />
+              <button id="saveBarkBtn" class="btn btn-xs btn-secondary" type="button">保存</button>
+              <button id="testBarkBtn" class="btn btn-xs btn-secondary" type="button">测试推送</button>
+              <span id="barkStatusText" class="muted small"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Primary Hero: GPU Instances & Live Hardware Monitoring -->
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2>GPU 实例与实时监控</h2>
+              <div class="seg-light">
+                <button id="filterAllBtn" class="seg-light-btn active" type="button">全部账号</button>
+                <button id="filterCurrentBtn" class="seg-light-btn" type="button">仅当前账号</button>
+              </div>
+            </div>
+            <div class="card-head-btns">
+              <button id="toggleClusterBarBtn" class="btn btn-xs btn-secondary" type="button">集群编排 ▾</button>
+              <button id="stopAllBtn" class="btn btn-xs btn-danger hidden" type="button">全部停止</button>
+              <button id="monitorAllBtn" class="btn btn-xs btn-secondary" type="button">刷新全部监控</button>
+            </div>
+          </div>
+
+          <div id="clusterBar" class="cluster-bar hidden">
+            <div class="cluster-bar-row">
+              <span id="clusterStatusPill" class="pill pill-muted">未开启</span>
+              <div class="adv-item">
+                <label for="clusterTargetInput">目标</label>
+                <input id="clusterTargetInput" class="input-xs" type="number" min="1" max="16" value="8" />
+                <span class="muted">卡</span>
+              </div>
+              <div class="adv-item">
+                <label for="clusterMaxPerAccInput">单号上限</label>
+                <input id="clusterMaxPerAccInput" class="input-xs" type="number" min="1" max="5" value="2" />
+                <span class="muted">卡</span>
+              </div>
+              <div class="adv-item">
+                <label for="clusterGpuSelect">卡型</label>
+                <select id="clusterGpuSelect" class="select-sm">
+                  <option value="A100,H100">A100 / H100</option>
+                  <option value="H100,A100">H100 / A100</option>
+                  <option value="A100">仅 A100</option>
+                  <option value="H100">仅 H100</option>
+                  <option value="A100,H100,G4">A100 / H100 / G4</option>
+                </select>
+              </div>
+              <div class="adv-item">
+                <label for="clusterConcInput">单卡并发</label>
+                <input id="clusterConcInput" class="input-xs" type="number" min="1" max="8" value="1" />
+              </div>
+              <div class="cluster-bar-actions">
+                <button id="clusterToggleBtn" class="btn btn-xs btn-hunt" type="button">开启集群补位</button>
+                <button id="clusterSaveBtn" class="btn btn-xs btn-secondary" type="button">保存配置</button>
+              </div>
+            </div>
+            <div id="clusterSummaryText" class="cluster-sub muted small"></div>
+          </div>
+
+          <div id="workersContainer" class="workers-grid">
+            <div class="empty-state">暂无运行中的 GPU 实例，点击上方「+ 启动 GPU」即可开始。</div>
+          </div>
+        </section>
+
+        <!-- Compact Tabbed Details (Instances / Billing Samples) -->
+        <section class="card">
+          <div class="card-head">
+            <div class="tabs">
+              <button id="tabInstancesBtn" class="tab-btn active" type="button">Google 实时实例 (0)</button>
+              <button id="tabSamplesBtn" class="tab-btn" type="button">近期积分采样 (0)</button>
+            </div>
+            <span class="muted small">当前账号数据</span>
+          </div>
+
+          <div id="tabInstancesPanel" class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>GPU / 类型</th>
+                  <th>规格</th>
+                  <th>归属会话</th>
+                  <th>运行时长</th>
+                </tr>
+              </thead>
+              <tbody id="instancesBody">
+                <tr><td colspan="4" class="empty-cell">当前账号无活动实例</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="tabSamplesPanel" class="table-wrap hidden">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>采样时间</th>
+                  <th>余额 · CU</th>
+                  <th>CU/小时</th>
+                  <th>实例</th>
+                </tr>
+              </thead>
+              <tbody id="samplesBody">
+                <tr><td colspan="4" class="empty-cell">暂无采样记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Two-Step OAuth Modal -->
+  <div id="oauthModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="oauthModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="oauthModalTitle">添加 Google Colab 账号</h2>
+        <button id="closeOauthModalBtn" class="btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="oauth-step">
+          <div class="step-title">第 1 步：生成并在已登录浏览器打开 Google 官方链接</div>
+          <div class="inline-row">
+            <button id="genAuthUrlBtn" class="btn btn-sm btn-primary" type="button">生成授权链接</button>
+            <button id="copyAuthUrlBtn" class="btn btn-sm btn-secondary" type="button" disabled>复制链接</button>
+            <a id="openAuthUrlLink" class="btn btn-sm btn-secondary disabled-link" href="#" target="_blank" rel="noopener">打开链接 ↗</a>
+            <span id="oauthExpiryText" class="muted small"></span>
+          </div>
+          <textarea id="authUrlBox" class="textarea-mono" rows="2" readonly placeholder="点击「生成授权链接」获取本次唯一网址…"></textarea>
+        </div>
+
+        <div class="oauth-step">
+          <div class="step-title">第 2 步：粘贴授权完成后的完整回调网址</div>
+          <textarea id="callbackUrlInput" class="textarea-mono" rows="2" placeholder="粘贴 http://localhost:38542/oauth/callback?state=...&code=..."></textarea>
+          <div id="oauthFeedback" class="alert hidden"></div>
+          <div class="modal-footer">
+            <button id="addNextAccountBtn" class="btn btn-sm btn-secondary hidden" type="button">继续添加下一个</button>
+            <button id="submitCallbackBtn" class="btn btn-sm btn-primary" type="button" disabled>提交回调完成添加</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Access Key Login Overlay (shown when COLAB_PANEL_ACCESS_KEY is configured) -->
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
+    <form id="authForm" class="auth-card">
+      <div class="auth-badge">访问鉴权</div>
+      <h2 id="authGateTitle">Colab2API 控制台</h2>
+      <p class="muted small">此控制面板已启用 Access Key 鉴权，请输入访问密钥继续。</p>
+      <input id="authKeyInput" class="auth-input" type="password" autocomplete="current-password" placeholder="输入面板 Access Key…" required />
+      <div id="authError" class="alert alert-err hidden"></div>
+      <button id="authSubmitBtn" class="btn btn-primary btn-block" type="submit">验证并进入</button>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

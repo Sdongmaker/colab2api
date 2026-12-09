@@ -1,0 +1,1021 @@
+"""Single source of truth for fast Colab remote runtime bootstrap, idle guard, and model deployment."""
+from __future__ import annotations
+
+import json
+from textwrap import dedent
+
+from .config import MODEL_ALIAS
+
+# Fast deployment script for soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed (MXFP4 GGUF):
+# - Pinned revision 2f5b36ccd9a25adb785059b2128309831f3fb795 & llama.cpp b13019
+# - Parallel engine preparation & 16-thread model download
+# - Optional signed server binary cache per CUDA SM arch (1-2s reuse vs 3-5min compile)
+# - Uses all vCPUs (-j $(nproc)) when compiling from source
+# - Fast integrity check (TLS + exact byte size + GGUF magic header); strict sha256 optional
+DEPLOY_QWEN4_SH = dedent(r"""
+#!/usr/bin/env bash
+# Linux x86_64 + NVIDIA GPU. Run "bash deploy-qwen4.sh help" for usage.
+set -euo pipefail
+umask 077
+
+root=${QWEN_DIR:-"${HOME}/qwen4-ja"}
+file=Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf
+repo=soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF
+revision=2f5b36ccd9a25adb785059b2128309831f3fb795
+size=33025704448
+digest=9eecff9fb72e34b2a8980a7ca1ed6bc319de6d4a6b035b55ac392b9c64e3de58
+tag=b13019
+commit=7f6ead10de4fdc3ddd5028db4de6d1dd3d8694b2
+src="$root/llama.cpp-$tag"
+bindir="$src/build/bin"
+server="$bindir/llama-server"
+keyfile=${QWEN_KEY_FILE:-"$root/upstream.key"}
+verify_mode=${QWEN_VERIFY_MODE:-"fast"}
+cache_url=${QWEN_CACHE_URL:-""}
+cache_token=${QWEN_CACHE_TOKEN:-""}
+model_url="https://huggingface.co/$repo/resolve/$revision/$file?download=true"
+
+usage() {
+    cat <<'HELP'
+面向 Linux + NVIDIA GPU 的高速文本推理脚本
+  bash deploy-qwen4.sh prepare   并行准备 CUDA 引擎（优先命中二进制缓存）与多线程下载权重
+  bash deploy-qwen4.sh serve     在前台启动已准备好的模型
+HELP
+}
+fail() { echo "$*" >&2; exit 1; }
+
+verify_model_file() {
+    local target="$1"
+    local actual_size
+    actual_size=$(stat -c %s "$target")
+    if [[ "$actual_size" != "$size" ]]; then
+        echo "文件大小不匹配（实得 $actual_size，预期 $size）。" >&2
+        return 1
+    fi
+    python3 - "$target" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    magic = f.read(4)
+if magic != b"GGUF":
+    raise SystemExit("文件头不是有效 GGUF 格式。")
+PY
+    if [[ "$verify_mode" == "strict" ]]; then
+        local actual
+        actual=$(sha256sum "$target")
+        if [[ "${actual%% *}" != "$digest" ]]; then
+            echo "SHA-256 严格校验未通过。" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+download_model() {
+    local part="$root/$file.part"
+    if [[ -f "$root/$file" ]]; then
+        if verify_model_file "$root/$file"; then
+            echo "模型权重已就绪（复用本地文件）。"
+            return 0
+        fi
+        fail "已有模型校验失败，请移走 $root/$file 后重试。"
+    fi
+
+    if [[ ! -f "$part" || "$(stat -c %s "$part")" != "$size" ]]; then
+        if command -v aria2c >/dev/null 2>&1; then
+            echo "使用 aria2c 16 线程高速拉取 33.03 GB 权重…"
+            aria2c -x 16 -s 16 -k 16M --file-allocation=none --continue=true \
+                --summary-interval=15 --console-log-level=warn \
+                -d "$root" -o "$file.part" "$model_url"
+        else
+            echo "使用 16 线程 HTTP Range 高速拉取 33.03 GB 权重…"
+            python3 - "$model_url" "$part" "$size" <<'PY' || \
+                curl --fail --silent --show-error --location --retry 4 --connect-timeout 25 --continue-at - \
+                    --output "$part" "$model_url"
+import concurrent.futures
+import os
+import sys
+import time
+import requests
+
+url, dest, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+t0 = time.monotonic()
+
+head = requests.get(url, headers={"Range": "bytes=0-0"}, allow_redirects=True, stream=True, timeout=25)
+final_url = head.url
+accept_ranges = head.headers.get("Accept-Ranges", "").lower()
+content_range = head.headers.get("Content-Range", "")
+head.close()
+
+if head.status_code != 206 or f"/{expected}" not in content_range:
+    raise SystemExit(2)
+
+fd = os.open(dest, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    os.ftruncate(fd, expected)
+    workers = 16
+    part_size = (expected + workers - 1) // workers
+    ranges = [(i * part_size, min(expected - 1, (i + 1) * part_size - 1)) for i in range(workers)]
+
+    def fetch_range(bounds):
+        start, end = bounds
+        pos = start
+        for attempt in range(5):
+            try:
+                with requests.get(
+                    final_url,
+                    headers={"Range": f"bytes={pos}-{end}"},
+                    stream=True,
+                    timeout=(15, 60),
+                ) as r:
+                    r.raise_for_status()
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        os.pwrite(fd, chunk, pos)
+                        pos += len(chunk)
+                if pos == end + 1:
+                    return end - start + 1
+            except Exception:
+                if attempt == 4:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"chunk {start}-{end} incomplete at {pos}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        total = sum(ex.map(fetch_range, ranges))
+    if total != expected:
+        raise RuntimeError(f"total bytes {total} != {expected}")
+finally:
+    os.close(fd)
+
+elapsed = max(0.1, time.monotonic() - t0)
+print(f"33.03 GB 权重下载完成，用时 {elapsed:.1f}s（均值 {expected / 1048576 / elapsed:.0f} MiB/s）。", flush=True)
+PY
+        fi
+    fi
+
+    if ! verify_model_file "$part"; then
+        rm -f -- "$part"
+        fail '模型下载校验失败，已清理临时文件，请重试。'
+    fi
+    mv -- "$part" "$root/$file"
+    echo "模型权重校验通过（模式：$verify_mode）。"
+}
+
+prepare_engine() {
+    local arch="$1"
+    local jobs="${QWEN_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+    local cache_tgz="$root/llama-$tag-sm_$arch.tar.gz"
+
+    if [[ -x "$server" ]]; then
+        echo "CUDA 引擎已存在，跳过构建。"
+        if [[ -n "$cache_url" && -n "$cache_token" ]]; then
+            if ! curl --fail --silent --head --connect-timeout 8 --max-time 15 \
+                -H "X-Cache-Token: $cache_token" "$cache_url/sm_$arch" >/dev/null 2>&1; then
+                echo "补充回传已有引擎至服务端缓存（sm_$arch）…"
+                if tar -czf "$cache_tgz" -C "$bindir" .; then
+                    curl --fail --silent --show-error --connect-timeout 10 --max-time 180 \
+                        -X PUT -H "X-Cache-Token: $cache_token" \
+                        --data-binary @"$cache_tgz" "$cache_url/sm_$arch" >/dev/null \
+                        && echo "引擎二进制已缓存至服务端（sm_$arch）。" \
+                        || echo "缓存回传失败（不影响本次推理）。"
+                    rm -f -- "$cache_tgz"
+                fi
+            fi
+        fi
+        return 0
+    fi
+
+    if [[ -n "$cache_url" && -n "$cache_token" ]]; then
+        echo "检查线上二进制缓存（sm_$arch）…"
+        if curl --fail --silent --show-error --connect-timeout 10 --max-time 60 \
+            -H "X-Cache-Token: $cache_token" \
+            -o "$cache_tgz" "$cache_url/sm_$arch"; then
+            mkdir -p "$bindir"
+            if tar -xzf "$cache_tgz" -C "$bindir" && [[ -x "$server" ]]; then
+                rm -f -- "$cache_tgz"
+                echo "命中服务端引擎二进制缓存（sm_$arch），免编译启动！"
+                return 0
+            fi
+            rm -f -- "$cache_tgz"
+        else
+            echo "未命中 sm_$arch 缓存，首次编译完成后将自动回传缓存。"
+        fi
+    fi
+
+    if [[ ! -d "$src" ]]; then
+        git clone --quiet --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp.git "$src"
+    fi
+    [[ "$(git -C "$src" rev-parse HEAD)" == "$commit" ]] || fail 'llama.cpp 版本校验未通过。'
+    echo "开始编译 llama-server（sm_$arch，并行线程 $jobs）…"
+    cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$arch" \
+        -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF >/dev/null
+    cmake --build "$src/build" --config Release --target llama-server -j "$jobs"
+
+    if [[ -n "$cache_url" && -n "$cache_token" && -x "$server" ]]; then
+        echo "正在回传编译产物至服务端缓存（sm_$arch）以便后续秒开…"
+        if tar -czf "$cache_tgz" -C "$bindir" .; then
+            curl --fail --silent --show-error --connect-timeout 10 --max-time 180 \
+                -X PUT -H "X-Cache-Token: $cache_token" \
+                --data-binary @"$cache_tgz" "$cache_url/sm_$arch" >/dev/null \
+                && echo "引擎二进制已缓存至服务端（sm_$arch）。" \
+                || echo "缓存回传失败（不影响本次推理）。"
+            rm -f -- "$cache_tgz"
+        fi
+    fi
+}
+
+prepare() {
+    local cmd gpu arch storage already part dl_pid eng_pid dl_rc eng_rc
+    for cmd in git curl cmake c++ nvidia-smi python3 flock tar; do
+        command -v "$cmd" >/dev/null || fail "缺少命令 $cmd，请先安装再运行。"
+    done
+    if ! command -v nvcc >/dev/null && [[ -x /usr/local/cuda/bin/nvcc ]]; then
+        export PATH="/usr/local/cuda/bin:$PATH"
+    fi
+    command -v nvcc >/dev/null || fail '没有找到 nvcc。请选择带 CUDA Toolkit 的 GPU 运行时或 devel 镜像。'
+    gpu=$(nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader)
+    echo "GPU: $gpu"
+    arch=$(awk -F, 'NR==1 {gsub(/[.[:space:]]/, "", $3); print $3}' <<< "$gpu")
+    [[ "$arch" =~ ^[0-9]+$ ]] || fail '无法取得 GPU 计算能力。'
+
+    mkdir -p "$root"
+    exec 9>"$root/prepare.lock"
+    if ! flock -n 9; then
+        echo "检测到已有准备任务正在后台运行，等待其完成…"
+        flock 9
+    fi
+    part="$root/$file.part"
+    already=0
+    if [[ -f "$root/$file" ]]; then
+        already=$(stat -c %s "$root/$file")
+    elif [[ -f "$part" ]]; then
+        already=$(stat -c %s "$part")
+    fi
+    storage=$(df -B1 --output=avail "$root" | tail -1)
+    (( storage >= size - already + 5*1024*1024*1024 )) || fail '磁盘不足。请为剩余下载量及至少 5 GiB 编译空间留出余量。'
+
+    # Run model download and engine cache/build concurrently!
+    download_model &
+    dl_pid=$!
+    prepare_engine "$arch" &
+    eng_pid=$!
+
+    dl_rc=0
+    eng_rc=0
+    wait "$dl_pid" || dl_rc=$?
+    wait "$eng_pid" || eng_rc=$?
+    (( dl_rc == 0 )) || fail "模型权重下载失败（退出码 $dl_rc）。"
+    (( eng_rc == 0 )) || fail "CUDA 引擎准备失败（退出码 $eng_rc）。"
+
+    if [[ ! -e "$keyfile" ]]; then
+        python3 - "$keyfile" <<'PY'
+import secrets
+import sys
+with open(sys.argv[1], "x", encoding="ascii") as f:
+    f.write(secrets.token_urlsafe(40) + "\n")
+PY
+    fi
+    test -s "$keyfile" || fail '上游密钥文件为空。'
+    echo "模型和 CUDA 引擎已就绪。密钥文件保存在 $keyfile"
+}
+
+serve() {
+    [[ -x "$server" && -f "$root/$file" && -s "$keyfile" ]] || fail '请先运行 prepare。'
+    export LD_LIBRARY_PATH="$bindir:${LD_LIBRARY_PATH:-}"
+    local kv_type="${QWEN_KV_TYPE:-q8_0}"
+    exec "$server" -m "$root/$file" -a qwen4-ja-fixed \
+        -ngl auto -ot 'per_layer_token_embd\.weight=CPU' \
+        -fa on -ctk "$kv_type" -ctv "$kv_type" \
+        -c "${QWEN_CTX:-1048576}" -np "${QWEN_PARALLEL:-1}" --jinja \
+        --reasoning "${QWEN_REASONING:-on}" \
+        --reasoning-effort "${QWEN_REASONING_EFFORT:-low}" \
+        --reasoning-format "${QWEN_REASONING_FORMAT:-deepseek}" \
+        --host "${QWEN_BIND:-127.0.0.1}" --port "${QWEN_PORT:-18080}" \
+        --api-key-file "$keyfile"
+}
+
+case "${1:-help}" in
+    prepare) prepare ;;
+    serve) serve ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac
+""").lstrip()
+
+# IdleRelease with live keep-alive ("持续在线") and silent monitoring support.
+IDLE_GUARD_PY = dedent("""
+import contextlib
+import math
+import threading
+import time
+from google.colab import runtime
+
+
+class IdleRelease:
+    \"\"\"Arm one timer for this kernel. Supports live keep-alive and silent telemetry cells.\"\"\"
+
+    def __init__(self, seconds, release, keep_alive=False):
+        self.release = release
+        self.lock = threading.Condition()
+        self.active = 0
+        self.releasing = False
+        self.closed = False
+        self.keep_alive = False
+        self._silent_cell = False
+        self.seconds = 600.0
+        self.deadline = time.monotonic() + 600.0
+        self.configure(seconds, keep_alive=keep_alive)
+        self.worker = threading.Thread(target=self._watch, name="qwen-idle-release", daemon=True)
+        self.worker.start()
+
+    def configure(self, seconds, keep_alive=None):
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("空闲时间须大于零。")
+        with self.lock:
+            self.seconds = float(seconds)
+            if keep_alive is not None:
+                self.keep_alive = bool(keep_alive)
+            self.deadline = time.monotonic() + self.seconds
+            self.lock.notify_all()
+
+    def set_keep_alive(self, enabled):
+        with self.lock:
+            self.keep_alive = bool(enabled)
+            if not self.keep_alive:
+                self.deadline = time.monotonic() + self.seconds
+            self.lock.notify_all()
+
+    def status(self):
+        with self.lock:
+            rem = None if (self.keep_alive or self.active > 0) else max(0.0, self.deadline - time.monotonic())
+            return {
+                "keep_alive": self.keep_alive,
+                "idle_minutes": round(self.seconds / 60.0, 2),
+                "active": self.active,
+                "remaining_seconds": None if rem is None else round(rem, 1),
+            }
+
+    def begin(self, *args, **kwargs):
+        with self.lock:
+            if self.releasing or self.closed:
+                raise RuntimeError("该会话正在释放。请重新连接后再提问。")
+            self.active += 1
+            self.lock.notify_all()
+
+    def mark_silent_cell(self):
+        with self.lock:
+            self._silent_cell = True
+
+    def end(self, *args, **kwargs):
+        with self.lock:
+            self.active = max(0, self.active - 1)
+            if self._silent_cell:
+                self._silent_cell = False
+            else:
+                self.deadline = time.monotonic() + self.seconds
+            self.lock.notify_all()
+
+    @contextlib.contextmanager
+    def activity(self):
+        self.begin()
+        try:
+            yield
+        finally:
+            self.end()
+
+    def _watch(self):
+        while True:
+            with self.lock:
+                while self.active or self.keep_alive or time.monotonic() < self.deadline:
+                    delay = (
+                        None
+                        if (self.active or self.keep_alive)
+                        else max(0.0, self.deadline - time.monotonic())
+                    )
+                    self.lock.wait(delay)
+                self.releasing = True
+            try:
+                self.release()
+            except Exception as exc:
+                print(f"Colab 未确认释放（{type(exc).__name__}），30 秒后重试。", flush=True)
+                with self.lock:
+                    self.releasing = False
+                    self.deadline = time.monotonic() + 30
+                    self.lock.notify_all()
+            else:
+                with self.lock:
+                    self.closed = True
+                return
+""").lstrip()
+
+SESSION_INFERENCE_PY = dedent(f"""
+import socket
+import requests
+
+local_base = "http://127.0.0.1:18080"
+alias = {MODEL_ALIAS!r}
+log_path = root / "server.log"
+
+
+def model_is_ready(headers):
+    try:
+        if not requests.get(local_base + "/health", timeout=2).ok:
+            return False
+        response = requests.get(local_base + "/v1/models", headers=headers, timeout=2)
+        return response.ok and any(m["id"] == alias for m in response.json()["data"])
+    except (requests.RequestException, KeyError, ValueError):
+        return False
+
+
+def ensure_model():
+    global qwen_process
+    marker = root / "prepared-7f6ead10-2f5b36cc-v2"
+    if not marker.exists():
+        print("COLABPANEL_STAGE preparing", flush=True)
+        _prep = subprocess.Popen(
+            ["bash", str(installer), "prepare"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert _prep.stdout is not None
+        for _ln in _prep.stdout:
+            print(_ln, end="", flush=True)
+        if _prep.wait() != 0:
+            raise RuntimeError("prepare 执行失败，请查看上方日志。")
+        marker.touch()
+    local_key = Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+    headers = {{"Authorization": f"Bearer {{local_key}}"}}
+    if model_is_ready(headers):
+        try:
+            _cur_ctx = int((requests.get(local_base + "/props", headers=headers, timeout=3).json().get("default_generation_settings") or {{}}).get("n_ctx") or 0)
+        except Exception:
+            _cur_ctx = 0
+        _want_ctx = int(env.get("QWEN_CTX", "1048576"))
+        _cfg_sig = f"{{_want_ctx}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}"
+        _sig_file = root / "serve-config.sig"
+        _cur_sig = _sig_file.read_text().strip() if _sig_file.exists() else ""
+        if _cur_ctx >= _want_ctx and _cur_sig == _cfg_sig:
+            return headers
+        print(f"检测到推理引擎配置变更（上下文 {{_cur_ctx}} → {{_want_ctx}}），正在原地重启生效…", flush=True)
+        _prev = globals().get("qwen_process")
+        if _prev is not None and _prev.poll() is None:
+            _prev.terminate()
+            try:
+                _prev.wait(timeout=10)
+            except Exception:
+                _prev.kill()
+        subprocess.run(["pkill", "-f", "llama-server"], check=False)
+        time.sleep(1.0)
+    print("COLABPANEL_STAGE loading", flush=True)
+    (root / "serve-config.sig").write_text(
+        f"{{env.get('QWEN_CTX', '1048576')}}:{{env.get('QWEN_KV_TYPE', 'q8_0')}}:{{env.get('QWEN_REASONING', 'on')}}:{{env.get('QWEN_REASONING_EFFORT', 'low')}}",
+        encoding="utf-8",
+    )
+    previous = globals().get("qwen_process")
+    if previous is None or previous.poll() is not None:
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", 18080)) == 0:
+                raise RuntimeError("18080 端口已被占用，请检查 server.log。")
+        with log_path.open("wb") as log:
+            qwen_process = subprocess.Popen(
+                ["bash", str(installer), "serve"],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        if qwen_process.poll() is not None:
+            print(log_path.read_text(errors="replace")[-3500:].replace(local_key, "[已隐藏]"), flush=True)
+            raise RuntimeError("服务启动失败，请查看上方日志。")
+        if model_is_ready(headers):
+            return headers
+        time.sleep(0.5)
+    raise TimeoutError(f"模型加载超过 10 分钟，日志在 {{log_path}}。")
+
+
+def ask(question):
+    if not question.strip():
+        raise ValueError("请输入问题。")
+    with qwen_idle.activity():
+        headers = ensure_model()
+        response = requests.post(
+            local_base + "/v1/chat/completions",
+            headers=headers,
+            json={{
+                "model": alias,
+                "messages": [{{"role": "user", "content": question}}],
+                "max_tokens": 512,
+                "stream": False,
+            }},
+            timeout=(10, 240),
+        )
+        response.raise_for_status()
+        answer = response.json()
+        msg = answer["choices"][0]["message"]
+        reply_text = (msg.get("content") or "").strip() or (msg.get("reasoning_content") or "").strip()[:120]
+        print("COLABPANEL_REPLY " + json.dumps({{"reply": reply_text, "usage": answer.get("usage", {{}})}}, ensure_ascii=False), flush=True)
+        return reply_text
+""").lstrip()
+
+DIRECT_TUNNEL_AGENT_PY = dedent("""
+import base64 as _tb64
+import concurrent.futures as _tcf
+import hashlib as _thashlib
+import json as _tjson
+import os as _tos
+import shutil as _tshutil
+import socket as _tsocket
+import ssl as _tssl
+import struct as _tstruct
+import subprocess as _tsp
+import threading as _tthreading
+import time as _ttime
+from pathlib import Path as _TPath
+from urllib.parse import urlsplit as _turlsplit
+import requests as _trequests
+
+
+def _collect_local_monitor():
+    info = {
+        "gpu_name": None,
+        "gpu_util_pct": None,
+        "vram_used_mb": None,
+        "vram_total_mb": None,
+        "temp_c": None,
+        "model_ready": False,
+        "idle_status": None,
+    }
+    if _tshutil.which("nvidia-smi"):
+        try:
+            out = _tsp.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+            ).strip().splitlines()[0]
+            parts = [p.strip() for p in out.split(",")]
+            if len(parts) >= 5:
+                info["gpu_name"] = parts[0]
+                info["gpu_util_pct"] = int(float(parts[1])) if parts[1] not in ("", "N/A") else None
+                info["vram_used_mb"] = int(float(parts[2])) if parts[2] not in ("", "N/A") else None
+                info["vram_total_mb"] = int(float(parts[3])) if parts[3] not in ("", "N/A") else None
+                info["temp_c"] = int(float(parts[4])) if parts[4] not in ("", "N/A") else None
+        except Exception:
+            pass
+    try:
+        k = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+        info["model_ready"] = bool(model_is_ready({"Authorization": "Bearer " + k}))
+    except Exception:
+        info["model_ready"] = False
+    try:
+        info["idle_status"] = qwen_idle.status()
+    except Exception:
+        pass
+    return info
+
+
+class _MiniWSClient:
+    \"\"\"Zero-dependency RFC 6455 client for reverse tunnel to Colab2API control plane.\"\"\"
+
+    def __init__(self, url, token, timeout=15.0):
+        parsed = _turlsplit(url)
+        scheme = parsed.scheme.lower()
+        use_tls = scheme in ("wss", "https")
+        host = parsed.hostname
+        port = parsed.port or (443 if use_tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = path + "?" + parsed.query
+
+        raw_sock = _tsocket.create_connection((host, port), timeout=timeout)
+        raw_sock.setsockopt(_tsocket.IPPROTO_TCP, _tsocket.TCP_NODELAY, 1)
+        if use_tls:
+            ctx = _tssl.create_default_context()
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+
+        ws_key = _tb64.b64encode(_tos.urandom(16)).decode("ascii")
+        host_hdr = f"{host}:{port}" if parsed.port else host
+        req = (
+            f"GET {path} HTTP/1.1\\r\\n"
+            f"Host: {host_hdr}\\r\\n"
+            "Upgrade: websocket\\r\\n"
+            "Connection: Upgrade\\r\\n"
+            f"Sec-WebSocket-Key: {ws_key}\\r\\n"
+            "Sec-WebSocket-Version: 13\\r\\n"
+            f"X-Worker-Token: {token}\\r\\n"
+            "\\r\\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\\r\\n\\r\\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise ConnectionError("WebSocket handshake closed")
+            buf += chunk
+            if len(buf) > 16384:
+                sock.close()
+                raise ConnectionError("WebSocket handshake header too large")
+        head, extra = buf.split(b"\\r\\n\\r\\n", 1)
+        status_line = head.split(b"\\r\\n", 1)[0].decode("ascii", errors="replace")
+        if " 101 " not in status_line:
+            sock.close()
+            raise ConnectionError(f"WebSocket upgrade rejected: {status_line}")
+
+        sock.settimeout(60.0)
+        self._sock = sock
+        self._buf = bytearray(extra)
+        self._send_lock = _tthreading.Lock()
+        self.closed = False
+
+    def _recv_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    @staticmethod
+    def _mask(data, mask_key):
+        n = len(data)
+        if n == 0:
+            return b""
+        full = (mask_key * ((n + 3) // 4))[:n]
+        return (int.from_bytes(data, "big") ^ int.from_bytes(full, "big")).to_bytes(n, "big")
+
+    def send_frame(self, opcode, payload=b""):
+        mask_key = _tos.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(_tstruct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(_tstruct.pack("!Q", length))
+        header.extend(mask_key)
+        frame = bytes(header) + self._mask(payload, mask_key)
+        with self._send_lock:
+            self._sock.sendall(frame)
+
+    def send_json(self, obj):
+        self.send_frame(0x1, _tjson.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def recv_text(self):
+        chunks = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = _tstruct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = _tstruct.unpack("!Q", self._recv_exact(8))[0]
+            mask_key = self._recv_exact(4) if masked else None
+            payload = self._recv_exact(length) if length else b""
+            if mask_key is not None:
+                payload = self._mask(payload, mask_key)
+            if opcode == 0x8:
+                raise EOFError("WebSocket close frame")
+            if opcode == 0x9:
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def close(self):
+        self.closed = True
+        try:
+            self.send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name=""):
+    prev = globals().get("qwen_tunnel_stop")
+    if prev is not None:
+        prev.set()
+    if not tunnel_url or not tunnel_token:
+        return False
+
+    stop_ev = _tthreading.Event()
+    ready_ev = _tthreading.Event()
+    globals()["qwen_tunnel_stop"] = stop_ev
+    pool = _tcf.ThreadPoolExecutor(max_workers=max(2, int(parallel) + 2))
+
+    def _handle_chat(ws, req_id, body):
+        try:
+            with qwen_idle.activity():
+                key = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+                headers = {"Authorization": "Bearer " + key}
+                with _trequests.post(
+                    local_base + "/v1/chat/completions",
+                    json=body,
+                    headers=headers,
+                    stream=True,
+                    timeout=(5, 300),
+                ) as resp:
+                    ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
+                    if resp.ok and body.get("stream"):
+                        for line in resp.iter_lines(chunk_size=1):
+                            if line.startswith(b"data:"):
+                                ws.send_json({
+                                    "type": "event",
+                                    "id": req_id,
+                                    "b64": _tb64.b64encode(line).decode("ascii"),
+                                })
+                    else:
+                        ws.send_json({
+                            "type": "body",
+                            "id": req_id,
+                            "b64": _tb64.b64encode(resp.content).decode("ascii"),
+                        })
+                    ws.send_json({"type": "done", "id": req_id})
+        except Exception as exc:
+            try:
+                ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+
+    def _handle_rpc(ws, msg):
+        req_id = msg.get("id", "")
+        mtype = msg.get("type")
+        try:
+            if mtype == "monitor":
+                data = _collect_local_monitor()
+                ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": data})
+            elif mtype == "policy":
+                mins = float(msg.get("idle_minutes", 10))
+                ka = bool(msg.get("keep_alive", False))
+                qwen_idle.configure(mins * 60.0, keep_alive=ka)
+                ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": qwen_idle.status()})
+            else:
+                ws.send_json({"type": "rpc_result", "id": req_id, "ok": False, "error": f"unknown rpc {mtype}"})
+        except Exception as exc:
+            try:
+                ws.send_json({"type": "rpc_result", "id": req_id, "ok": False, "error": str(exc)})
+            except Exception:
+                pass
+
+    def _run():
+        backoff = 1.5
+        while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
+            ws = None
+            try:
+                ws = _MiniWSClient(tunnel_url, tunnel_token, timeout=15.0)
+                ws.send_json({"type": "hello", "gpu": gpu_name, "parallel": int(parallel), "version": 1})
+                ready_ev.set()
+                backoff = 1.5
+                while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
+                    try:
+                        raw = ws.recv_text()
+                    except _tsocket.timeout:
+                        continue
+                    msg = _tjson.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "ping":
+                        ws.send_json({"type": "pong", "ts": msg.get("ts")})
+                    elif mtype == "chat":
+                        pool.submit(_handle_chat, ws, msg.get("id", ""), msg.get("body") or {})
+                    elif mtype in ("monitor", "policy"):
+                        pool.submit(_handle_rpc, ws, msg)
+            except Exception:
+                pass
+            finally:
+                if ws is not None:
+                    ws.close()
+            if stop_ev.wait(backoff):
+                break
+            backoff = min(backoff * 1.5, 10.0)
+        pool.shutdown(wait=False)
+
+    t = _tthreading.Thread(target=_run, name="qwen-direct-tunnel", daemon=True)
+    t.start()
+    return ready_ev.wait(timeout=4.0)
+""").lstrip()
+
+
+def build_monitor_script() -> str:
+    """Non-intrusive GPU telemetry probe (VRAM, utilization, temperature, llama-server health, idle countdown)."""
+    return dedent("""
+import json as _json, shutil as _shutil, subprocess as _sp
+from pathlib import Path as _Path
+
+if "qwen_idle" in globals() and hasattr(qwen_idle, "mark_silent_cell"):
+    qwen_idle.mark_silent_cell()
+
+_info = {
+    "gpu_name": None,
+    "gpu_util_pct": None,
+    "vram_used_mb": None,
+    "vram_total_mb": None,
+    "temp_c": None,
+    "model_ready": False,
+    "idle_status": None,
+}
+if _shutil.which("nvidia-smi"):
+    try:
+        _out = _sp.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip().splitlines()[0]
+        _parts = [p.strip() for p in _out.split(",")]
+        if len(_parts) >= 5:
+            _info["gpu_name"] = _parts[0]
+            _info["gpu_util_pct"] = int(float(_parts[1])) if _parts[1] not in ("", "N/A") else None
+            _info["vram_used_mb"] = int(float(_parts[2])) if _parts[2] not in ("", "N/A") else None
+            _info["vram_total_mb"] = int(float(_parts[3])) if _parts[3] not in ("", "N/A") else None
+            _info["temp_c"] = int(float(_parts[4])) if _parts[4] not in ("", "N/A") else None
+    except Exception:
+        pass
+
+if "model_is_ready" in globals() and "env" in globals():
+    try:
+        _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+        _info["model_ready"] = bool(model_is_ready({"Authorization": "Bearer " + _key}))
+    except Exception:
+        _info["model_ready"] = False
+
+if "qwen_idle" in globals() and hasattr(qwen_idle, "status"):
+    try:
+        _info["idle_status"] = qwen_idle.status()
+    except Exception:
+        pass
+
+print("COLABPANEL_MONITOR " + _json.dumps(_info, ensure_ascii=False), flush=True)
+""").lstrip()
+
+
+def build_remote_bootstrap_script(
+    *,
+    requested_gpu: str,
+    idle_minutes: int,
+    keep_alive: bool,
+    max_concurrency: int = 1,
+    probe_question: str = "请只回复就绪。",
+    bin_cache_url: str = "",
+    bin_cache_token: str = "",
+    tunnel_url: str = "",
+    tunnel_token: str = "",
+    verify_mode: str = "fast",
+) -> str:
+    """Build the self-contained Python program executed inside the Colab kernel on startup."""
+    script_literal = json.dumps(DEPLOY_QWEN4_SH)
+    parallel = max(1, int(max_concurrency))
+    fallback_ctx = 1048576 if requested_gpu in ("A100", "H100") else 131072
+    monitor_inline = build_monitor_script()
+    return dedent(f"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+requested_gpu = {requested_gpu!r}
+idle_minutes = {int(idle_minutes)!r}
+keep_alive_enabled = {bool(keep_alive)!r}
+
+{IDLE_GUARD_PY}
+
+if globals().get("qwen_idle") is None:
+    qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
+    _events = get_ipython().events
+    _events.register("pre_run_cell", qwen_idle.begin)
+    _events.register("post_run_cell", qwen_idle.end)
+else:
+    qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
+
+root = Path("/content/qwen4-ja")
+root.mkdir(exist_ok=True, parents=True)
+if not shutil.which("nvidia-smi"):
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 GPU 后启动。")
+hardware = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+    text=True,
+).strip()
+print("COLABPANEL_HARDWARE " + hardware, flush=True)
+if requested_gpu in ("A100", "H100", "L4", "T4") and requested_gpu not in hardware:
+    raise RuntimeError(f"当前运行时为 {{hardware}}，与所选 {{requested_gpu}} 不同。请检查现有会话。")
+
+try:
+    _vram_mib = int(float(subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        text=True,
+    ).strip().splitlines()[0]))
+except Exception:
+    _vram_mib = 0
+
+if _vram_mib >= 70000:
+    _auto_ctx = 1048576
+    _kv_type = "q8_0"
+elif _vram_mib >= 38000:
+    _auto_ctx = 1048576
+    _kv_type = "q4_0"
+elif _vram_mib >= 22000:
+    _auto_ctx = 131072
+    _kv_type = "q4_0"
+elif _vram_mib > 0:
+    _auto_ctx = 32768
+    _kv_type = "q4_0"
+else:
+    _auto_ctx = {int(fallback_ctx)!r}
+    _kv_type = "q4_0"
+
+_parallel = {parallel!r}
+print(f"上下文窗口已配置：{{_auto_ctx}} tokens（KV={{_kv_type}}，并发槽位 {{_parallel}}，默认思考强度 low）", flush=True)
+
+free_gib = shutil.disk_usage(root).free / 2**30
+print(f"本地磁盘可用 {{free_gib:.1f}} GiB", flush=True)
+env = {{
+    **os.environ,
+    "QWEN_DIR": str(root),
+    "QWEN_BIND": "127.0.0.1",
+    "QWEN_PORT": "18080",
+    "QWEN_CTX": str(_auto_ctx),
+    "QWEN_KV_TYPE": _kv_type,
+    "QWEN_REASONING": "on",
+    "QWEN_REASONING_EFFORT": "low",
+    "QWEN_REASONING_FORMAT": "deepseek",
+    "QWEN_PARALLEL": str(_parallel),
+    "QWEN_VERIFY_MODE": {verify_mode!r},
+    "QWEN_CACHE_URL": {bin_cache_url!r},
+    "QWEN_CACHE_TOKEN": {bin_cache_token!r},
+    "QWEN_KEY_FILE": str(root / "upstream.key"),
+}}
+installer = root / "deploy-qwen4.sh"
+installer.write_text({script_literal}, encoding="utf-8")
+
+{SESSION_INFERENCE_PY}
+
+{DIRECT_TUNNEL_AGENT_PY}
+
+print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+ask({probe_question!r})
+if {tunnel_url!r} and {tunnel_token!r}:
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
+print("COLABPANEL_STAGE ready", flush=True)
+{monitor_inline}
+""").lstrip()
+
+
+def build_policy_update_script(*, idle_minutes: int, keep_alive: bool) -> str:
+    """Lightweight cell script to toggle keep-alive or update idle minutes on a live kernel."""
+    return dedent(f"""
+import json as _json
+if "qwen_idle" in globals():
+    if hasattr(qwen_idle, "set_keep_alive"):
+        qwen_idle.configure({int(idle_minutes) * 60}, keep_alive={bool(keep_alive)!r})
+        print("COLABPANEL_POLICY " + _json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+    else:
+        qwen_idle.configure(365 * 86400 if {bool(keep_alive)!r} else {int(idle_minutes) * 60})
+        print("COLABPANEL_POLICY " + _json.dumps({{"keep_alive": {bool(keep_alive)!r}, "idle_minutes": {int(idle_minutes)}}}, ensure_ascii=False), flush=True)
+else:
+    print("COLABPANEL_NO_GUARD", flush=True)
+""").lstrip()
+
+
+def build_heartbeat_script() -> str:
+    """Lightweight keep-alive heartbeat cell to prevent Colab platform idle disconnect."""
+    return dedent("""
+import json as _json
+if "model_is_ready" in globals() and "env" in globals():
+    _key = Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
+    _ok = model_is_ready({"Authorization": "Bearer " + _key})
+    print("COLABPANEL_HEARTBEAT " + _json.dumps({"ready": bool(_ok)}), flush=True)
+else:
+    print("COLABPANEL_HEARTBEAT " + _json.dumps({"ready": False}), flush=True)
+""").lstrip()

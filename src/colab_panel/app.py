@@ -1,0 +1,1139 @@
+"""FastAPI application for the multi-account, multi-GPU concurrent Colab Web Control Panel."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import threading
+import time
+from collections import defaultdict, deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .bin_cache import BinaryCacheManager
+from .cluster import ClusterOrchestrator
+from .colab_api import ColabAPIClient
+from .config import ALLOWED_GPUS, AppConfig
+from .db import PanelDatabase
+from .gateway import GatewayService
+from .notify import BarkNotifier
+from .oauth import OAuthFlowError, OAuthManager
+from .runtime import RuntimeManager
+from .storage import CredentialVault
+from .tunnel import TunnelManager
+from .worker_tunnel import WorkerTunnelHub
+
+STATIC_DIR = Path(__file__).parent / "static"
+SESSION_COOKIE_NAME = "colab_panel_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_FAILURES = 10
+
+CALLBACK_HELPER_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Google 授权回调 · Colab 控制面板</title>
+  <style>
+    body {
+      margin: 0; padding: 32px 16px; background: #f3f6f8; color: #162a31;
+      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+      display: flex; justify-content: center;
+    }
+    .card {
+      max-width: 640px; width: 100%; background: #fff; border-radius: 14px;
+      padding: 28px; box-shadow: 0 10px 30px rgba(15, 39, 46, 0.08);
+      border: 1px solid #d9e4e8;
+    }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #0b6e61; }
+    p { margin: 0 0 14px; line-height: 1.6; color: #3d5259; font-size: 14px; }
+    .url-box {
+      width: 100%; box-sizing: border-box; min-height: 84px; padding: 12px;
+      border: 1px solid #c6d6dc; border-radius: 8px; background: #f8fbfc;
+      font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #162a31;
+      resize: none;
+    }
+    .actions { display: flex; gap: 10px; margin-top: 14px; align-items: center; }
+    button {
+      background: #0b6e61; color: #fff; border: 0; border-radius: 8px;
+      padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { background: #09594f; }
+    .hint { font-size: 13px; color: #0b6e61; font-weight: 500; }
+    .warn { color: #b42318; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="title">Google 授权回调已到达</h1>
+    <p id="desc">
+      本页面不会自动消费授权码。请复制下方或浏览器地址栏中的<strong>完整网址</strong>，
+      然后切回 Colab Web 控制面板的「添加账号」弹窗粘贴并提交。
+    </p>
+    <textarea id="fullUrl" class="url-box" readonly></textarea>
+    <div class="actions">
+      <button id="copyBtn" type="button">复制本页完整网址</button>
+      <span id="status" class="hint"></span>
+    </div>
+  </div>
+  <script>
+    const url = window.location.href;
+    const box = document.getElementById("fullUrl");
+    const status = document.getElementById("status");
+    const params = new URLSearchParams(window.location.search);
+    box.value = url;
+    if (params.get("error")) {
+      document.getElementById("title").textContent = "Google 授权未完成";
+      document.getElementById("title").classList.add("warn");
+      document.getElementById("desc").textContent =
+        "Google 返回了取消或错误参数（" + params.get("error") + "）。你也可以复制本页网址粘贴回面板查看详细提示，或直接关闭此页重新生成链接。";
+    }
+    document.getElementById("copyBtn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        status.textContent = "已复制到剪贴板，请切回控制面板粘贴提交。";
+      } catch {
+        box.select();
+        document.execCommand("copy");
+        status.textContent = "已选中并尝试复制，请切回控制面板粘贴提交。";
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+class AuthLoginRequest(BaseModel):
+    access_key: str = Field(..., min_length=1)
+
+
+class OAuthCompleteRequest(BaseModel):
+    callback_url: str = Field(..., min_length=1)
+    expected_state: str | None = None
+
+
+class LaunchWorkerRequest(BaseModel):
+    gpu: str = Field(default="A100")
+    idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    keep_alive: bool | None = None
+    high_mem: bool = False
+    max_concurrency: int = Field(default=1, ge=1, le=8)
+    in_pool: bool = True
+
+
+class HuntWorkerRequest(LaunchWorkerRequest):
+    interval_seconds: int = Field(default=30, ge=10, le=600)
+    max_attempts: int = Field(default=0, ge=0, le=10000)
+
+
+class UpdateNotifyRequest(BaseModel):
+    bark_url: str = Field(default="")
+    group: str | None = None
+
+
+class UpdateAliasRequest(BaseModel):
+    alias: str = Field(default="", max_length=40)
+
+
+class UpdateProxyRequest(BaseModel):
+    proxy_url: str = Field(default="", max_length=300)
+
+
+class UpdateClusterRequest(BaseModel):
+    enabled: bool | None = None
+    target_replicas: int | None = Field(default=None, ge=1, le=16)
+    gpu_priority: list[str] | None = None
+    max_per_account: int | None = Field(default=None, ge=1, le=5)
+    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    keep_alive: bool | None = None
+    high_mem: bool | None = None
+    interval_seconds: int | None = Field(default=None, ge=10, le=600)
+    min_balance_cu: float | None = Field(default=None, ge=0.0, le=10000.0)
+
+
+class StopClusterRequest(BaseModel):
+    cancel_hunts: bool = True
+    stop_workers: bool = False
+
+
+class HotReloadRequest(BaseModel):
+    drain_timeout_seconds: float = Field(default=30.0, ge=0.0, le=180.0)
+
+
+class UpdateWorkerPolicyRequest(BaseModel):
+    idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    keep_alive: bool | None = None
+    in_pool: bool | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+
+
+class UpdateAccountPolicyRequest(BaseModel):
+    idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    keep_alive: bool | None = None
+    preferred_gpu: str | None = None
+
+
+class SetChannelAccountRequest(BaseModel):
+    account_id: str = Field(..., min_length=1)
+
+
+class SetRoutingModeRequest(BaseModel):
+    routing_mode: str = Field(..., pattern="^(pool|single_account)$")
+    account_id: str | None = None
+
+
+class PanelAuthManager:
+    """Access-key verifier with HMAC-signed session cookies and per-IP login rate limiting."""
+
+    def __init__(self, access_key: str, master_key: str = "") -> None:
+        self._access_key = access_key.strip()
+        seed = f"colab-panel-session:{self._access_key}:{master_key}".encode()
+        self._signing_key = hashlib.sha256(seed).digest()
+        self._lock = threading.Lock()
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._access_key)
+
+    def verify_key(self, candidate: str | None) -> bool:
+        if not self.enabled:
+            return True
+        if not candidate:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), self._access_key.encode("utf-8"))
+
+    def issue_cookie_value(self, now: int | None = None) -> str:
+        exp = (int(time.time()) if now is None else now) + SESSION_TTL_SECONDS
+        payload = str(exp).encode("ascii")
+        sig = hmac.new(self._signing_key, payload, hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def verify_cookie_value(self, value: str | None, now: int | None = None) -> bool:
+        if not self.enabled:
+            return True
+        if not value or "." not in value:
+            return False
+        exp_str, sig = value.split(".", 1)
+        if not exp_str.isdigit():
+            return False
+        exp = int(exp_str)
+        current = int(time.time()) if now is None else now
+        if current > exp:
+            return False
+        expected_sig = hmac.new(self._signing_key, exp_str.encode("ascii"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+
+    def is_authenticated(self, request: Request) -> bool:
+        if not self.enabled:
+            return True
+        header_key = request.headers.get("X-Panel-Key")
+        if header_key and self.verify_key(header_key):
+            return True
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer ") and self.verify_key(auth_header[7:].strip()):
+            return True
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        return self.verify_cookie_value(cookie_val)
+
+    def check_rate_limit(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._failures[client_ip]
+            while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
+                bucket.popleft()
+            return len(bucket) < LOGIN_MAX_FAILURES
+
+    def record_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._failures[client_ip]
+            while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
+                bucket.popleft()
+            bucket.append(now)
+
+    def clear_failures(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+
+
+class PanelServices:
+    """Container holding all service objects for easy testing & clean lifecycle."""
+
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        *,
+        db: PanelDatabase | None = None,
+        vault: CredentialVault | None = None,
+        oauth: OAuthManager | None = None,
+        colab: ColabAPIClient | None = None,
+        runtime: RuntimeManager | None = None,
+        gateway: GatewayService | None = None,
+        tunnel: TunnelManager | None = None,
+    ) -> None:
+        self.config = config or AppConfig.default()
+        self.db = db or PanelDatabase(self.config.db_path)
+        self.vault = vault or CredentialVault(self.config.data_root, master_key=self.config.master_key)
+        self.oauth = oauth or OAuthManager(self.config, self.db, self.vault)
+        self.colab = colab or ColabAPIClient(self.config, self.db, self.vault)
+        self.bin_cache = BinaryCacheManager(
+            self.config.bin_cache_dir,
+            signing_secret=self.config.master_key or self.config.access_key or "local-dev-cache",
+        )
+        self.notifier = BarkNotifier(self.config, self.db)
+        self.tunnel_hub = WorkerTunnelHub(
+            signing_secret=self.config.master_key or self.config.access_key or "local-dev-tunnel",
+        )
+        self.runtime = runtime or RuntimeManager(
+            self.config,
+            self.db,
+            bin_cache=self.bin_cache,
+            notifier=self.notifier,
+            tunnel_hub=self.tunnel_hub,
+        )
+        self.gateway = gateway or GatewayService(
+            self.config,
+            self.db,
+            self.vault,
+            self.runtime,
+            tunnel_hub=self.tunnel_hub,
+        )
+        self.tunnel = tunnel or TunnelManager(self.config, self.gateway)
+        self.cluster = ClusterOrchestrator(self.db, self.vault, self.runtime)
+        self.tunnel_hub.set_callbacks(
+            on_connect=self.runtime.on_tunnel_connected,
+            on_disconnect=self.runtime.on_tunnel_disconnected,
+            on_telemetry=self.runtime.record_tunnel_telemetry,
+        )
+        self.runtime.set_on_worker_offline(lambda _wid: self.cluster.trigger_reconcile())
+        self.auth = PanelAuthManager(self.config.access_key, self.config.master_key)
+        self.started_at = int(time.time())
+        self._reload_lock = threading.Lock()
+        self._reload_in_progress = False
+        self._reload_callback: Callable[[], None] | None = None
+
+    def set_reload_callback(self, callback: Callable[[], None] | None) -> None:
+        self._reload_callback = callback
+
+    @staticmethod
+    def validate_code_tree() -> int:
+        """In-memory syntax-check all Python modules in colab_panel (read-only mount safe)."""
+        pkg_dir = Path(__file__).parent
+        checked = 0
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            compile(py_file.read_text(encoding="utf-8"), str(py_file), "exec")
+            checked += 1
+        return checked
+
+    def trigger_hot_reload(self, *, drain_timeout_seconds: float = 30.0) -> dict[str, Any]:
+        """Validate new code, drain in-flight requests, checkpoint tasks, and trigger in-place reload."""
+        checked = self.validate_code_tree()
+        with self._reload_lock:
+            if self._reload_in_progress:
+                return {
+                    "ok": True,
+                    "reloading": True,
+                    "checked_files": checked,
+                    "message": "热更新重载已在进行中。",
+                }
+            self._reload_in_progress = True
+
+        cb = self._reload_callback
+
+        def _do_reload() -> None:
+            try:
+                self.cluster.shutdown()
+                self.gateway.drain(timeout_seconds=drain_timeout_seconds)
+                self.runtime.checkpoint_for_reload()
+                if cb is not None:
+                    cb()
+            finally:
+                if cb is None:
+                    with self._reload_lock:
+                        self._reload_in_progress = False
+
+        if cb is not None:
+            t = threading.Thread(target=_do_reload, name="colab-hot-reload", daemon=True)
+            t.start()
+        else:
+            # In test / embedded ASGI mode without CLI supervisor, checkpoint synchronously.
+            self.gateway.drain(timeout_seconds=min(drain_timeout_seconds, 1.0))
+            checkpoint = self.runtime.checkpoint_for_reload()
+            with self._reload_lock:
+                self._reload_in_progress = False
+            return {
+                "ok": True,
+                "reloading": False,
+                "hot_reload_supported": False,
+                "checked_files": checked,
+                "checkpoint": checkpoint,
+                "message": "代码语法校验通过并已完成任务断点保存。",
+            }
+
+        return {
+            "ok": True,
+            "reloading": True,
+            "hot_reload_supported": True,
+            "checked_files": checked,
+            "persistent_tasks": self.runtime.persistent_task_counts(),
+            "message": "代码校验通过，正在平滑排空请求并无缝重载（抢卡与运行中 GPU 不会中断）。",
+        }
+
+    def system_status(self) -> dict[str, Any]:
+        pool = self.gateway.pool_stats()
+        return {
+            "pid": os.getpid(),
+            "started_at": self.started_at,
+            "uptime_seconds": max(0, int(time.time()) - self.started_at),
+            "reloading": self._reload_in_progress,
+            "hot_reload_supported": self._reload_callback is not None,
+            "active_in_flight": pool.get("active_in_flight", 0),
+            "persistent_tasks": self.runtime.persistent_task_counts(),
+        }
+
+    def startup(self) -> None:
+        self.runtime.start_background_tasks()
+        # Always resume durable hunting/running tasks BEFORE starting cluster reconciler to prevent duplicate hunts.
+        self.runtime.resume_persistent_tasks()
+        self.cluster.start()
+        if self.config.auto_start_gateway:
+            self.gateway.start()
+
+    def shutdown(self) -> None:
+        self.cluster.shutdown()
+        self.runtime.checkpoint_for_reload()
+        self.runtime.shutdown()
+        self.tunnel.close_channel()
+
+
+def _mask_proxy(proxy_url: str) -> str:
+    if not proxy_url:
+        return ""
+    try:
+        parsed = urlsplit(proxy_url)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        if parsed.username or parsed.password:
+            return f"{parsed.scheme}://***@{host}{port}"
+        return f"{parsed.scheme}://{host}{port}"
+    except Exception:
+        return "***"
+
+
+def _mask_key(key: str) -> str:
+    if len(key) <= 10:
+        return "****"
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def create_app(services: PanelServices | None = None) -> FastAPI:
+    svc = services or PanelServices()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        svc.startup()
+        try:
+            yield
+        finally:
+            svc.shutdown()
+
+    app = FastAPI(
+        title="Colab Qwen 多账号多 GPU 并发控制面板",
+        version="0.3.0",
+        lifespan=lifespan,
+    )
+    app.state.services = svc
+
+    @app.middleware("http")
+    async def security_and_auth_middleware(request: Request, call_next):
+        path = request.url.path
+        is_api = path.startswith("/api/")
+        public_api = (
+            path in ("/api/auth/status", "/api/auth/login", "/api/auth/logout")
+            or path.startswith("/api/internal/bin-cache/")
+        )
+
+        if is_api and not public_api and not svc.auth.is_authenticated(request):
+            response = JSONResponse(
+                status_code=401,
+                content={"detail": "需要有效的面板访问密钥（Access Key）。"},
+            )
+        else:
+            response = await call_next(request)
+
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if is_api:
+            response.headers["Cache-Control"] = "no-store"
+        elif path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    # --- Signed Binary Cache Endpoints for Fast Colab Cold-Start ---
+
+    @app.head("/api/internal/bin-cache/{arch}")
+    def head_bin_cache(arch: str, request: Request) -> Response:
+        token = request.headers.get("X-Cache-Token") or request.query_params.get("token")
+        if not svc.bin_cache.verify_token(token):
+            raise HTTPException(status_code=401, detail="Invalid or expired binary cache token.")
+        try:
+            hit = svc.bin_cache.get_artifact(arch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if hit is None:
+            raise HTTPException(status_code=404, detail="Cache miss.")
+        return Response(status_code=200)
+
+    @app.get("/api/internal/bin-cache/{arch}")
+    def download_bin_cache(arch: str, request: Request) -> FileResponse:
+        token = request.headers.get("X-Cache-Token") or request.query_params.get("token")
+        if not svc.bin_cache.verify_token(token):
+            raise HTTPException(status_code=401, detail="Invalid or expired binary cache token.")
+        try:
+            hit = svc.bin_cache.get_artifact(arch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if hit is None:
+            raise HTTPException(status_code=404, detail="Cache miss.")
+        path, digest = hit
+        return FileResponse(
+            path,
+            media_type="application/gzip",
+            headers={"X-Artifact-SHA256": digest, "Cache-Control": "no-store"},
+        )
+
+    @app.put("/api/internal/bin-cache/{arch}")
+    async def upload_bin_cache(arch: str, request: Request) -> dict[str, Any]:
+        token = request.headers.get("X-Cache-Token") or request.query_params.get("token")
+        if not svc.bin_cache.verify_token(token):
+            raise HTTPException(status_code=401, detail="Invalid or expired binary cache token.")
+        body = await request.body()
+        try:
+            meta = svc.bin_cache.save_artifact(arch, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **meta}
+
+    @app.websocket("/api/internal/worker-tunnel/{worker_id}")
+    async def worker_tunnel_endpoint(worker_id: str, websocket: WebSocket) -> None:
+        token = websocket.headers.get("x-worker-token") or websocket.query_params.get("token")
+        if not svc.tunnel_hub.verify_token(worker_id, token):
+            await websocket.close(code=4401)
+            return
+        await svc.tunnel_hub.handle_websocket(worker_id, websocket)
+
+    @app.get("/", response_class=FileResponse)
+    def index_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/oauth/callback", response_class=HTMLResponse)
+    def oauth_callback_helper() -> HTMLResponse:
+        return HTMLResponse(
+            content=CALLBACK_HELPER_HTML,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # --- Panel Access Key Auth ---
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, bool]:
+        return {
+            "auth_required": svc.auth.enabled,
+            "authenticated": svc.auth.is_authenticated(request),
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(payload: AuthLoginRequest, request: Request, response: Response) -> dict[str, bool]:
+        if not svc.auth.enabled:
+            return {"ok": True, "auth_required": False}
+        ip = _client_ip(request)
+        if not svc.auth.check_rate_limit(ip):
+            raise HTTPException(status_code=429, detail="失败次数过多，请 5 分钟后再试。")
+        if not svc.auth.verify_key(payload.access_key):
+            svc.auth.record_failure(ip)
+            raise HTTPException(status_code=401, detail="访问密钥不正确。")
+        svc.auth.clear_failures(ip)
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=svc.auth.issue_cookie_value(),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        return {"ok": True, "auth_required": True}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> dict[str, bool]:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    def _serialize_workers(account_id: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        pool = svc.gateway.pool_stats()
+        per_worker = pool.get("per_worker", {})
+        workers = svc.runtime.list_workers(account_id=account_id)
+        for w in workers:
+            metrics = per_worker.get(w["id"], {})
+            w["in_flight"] = int(metrics.get("in_flight", 0))
+            w["served_requests"] = int(metrics.get("served", 0))
+            w["failed_requests"] = int(metrics.get("failed", 0))
+            w["avg_latency_ms"] = metrics.get("avg_latency_ms")
+            w["transport"] = metrics.get("transport", "colab_exec")
+            w["tunnel_rtt_ms"] = metrics.get("tunnel_rtt_ms")
+        return workers, pool
+
+    def _serialize_accounts() -> list[dict[str, Any]]:
+        channel_account = svc.db.get_channel_account()
+        all_workers = svc.runtime.list_workers()
+        latest_samples = svc.db.latest_samples_by_account()
+        ready_by_acc: dict[str, int] = {}
+        active_by_acc: dict[str, int] = {}
+        hunting_by_acc: dict[str, int] = {}
+        for w in all_workers:
+            aid = w["account_id"]
+            if w["phase"] == "ready":
+                ready_by_acc[aid] = ready_by_acc.get(aid, 0) + 1
+            if w["phase"] == "hunting":
+                hunting_by_acc[aid] = hunting_by_acc.get(aid, 0) + 1
+            if w["phase"] in ("allocating", "preparing", "loading", "ready"):
+                active_by_acc[aid] = active_by_acc.get(aid, 0) + 1
+
+        items: list[dict[str, Any]] = []
+        for acc in svc.db.list_accounts():
+            sample = latest_samples.get(acc.id)
+            items.append(
+                {
+                    "id": acc.id,
+                    "label": acc.label,
+                    "alias": acc.alias,
+                    "display_name": acc.display_name,
+                    "subject": acc.subject,
+                    "has_grant": svc.vault.has_grant(acc.id),
+                    "idle_minutes": acc.idle_minutes,
+                    "keep_alive": acc.keep_alive,
+                    "preferred_gpu": acc.preferred_gpu,
+                    "has_proxy": bool(acc.proxy_url),
+                    "proxy_masked": _mask_proxy(acc.proxy_url),
+                    "is_channel_account": acc.id == channel_account,
+                    "ready_workers": ready_by_acc.get(acc.id, 0),
+                    "active_workers": active_by_acc.get(acc.id, 0),
+                    "hunting_workers": hunting_by_acc.get(acc.id, 0),
+                    "last_balance": round(sample.balance, 2) if sample else None,
+                    "last_rate": round(sample.rate, 2) if sample else None,
+                    "last_count": sample.count if sample else None,
+                    "last_sampled_at": sample.at if sample else None,
+                }
+            )
+        return items
+
+    def _accounts_summary(accounts: list[dict[str, Any]]) -> dict[str, Any]:
+        total_balance = sum(float(a["last_balance"]) for a in accounts if a.get("last_balance") is not None)
+        total_rate = sum(float(a["last_rate"]) for a in accounts if a.get("last_rate") is not None)
+        total_instances = sum(int(a["last_count"]) for a in accounts if a.get("last_count") is not None)
+        return {
+            "total_accounts": len(accounts),
+            "total_balance_cu": round(total_balance, 2),
+            "total_rate_hourly": round(total_rate, 2),
+            "total_active_instances": total_instances,
+        }
+
+    def _serialize_channel() -> dict[str, Any]:
+        tunnel_status = svc.tunnel.status()
+        key = svc.vault.get_or_create_channel_key()
+        active_id = svc.db.get_channel_account()
+        active_acc = svc.db.get_account(active_id)
+
+        state = tunnel_status["state"]
+        provider = tunnel_status.get("provider")
+        public_url = tunnel_status.get("public_url")
+        direct_mode = False
+
+        # In Linux/Docker server mode with auto-started gateway + advertised internal/domain URL:
+        if state == "closed" and svc.gateway.is_running and svc.config.gateway_advertised_url:
+            state = "direct"
+            provider = "direct"
+            public_url = svc.config.gateway_advertised_url
+            direct_mode = True
+
+        return {
+            **tunnel_status,
+            "state": state,
+            "provider": provider,
+            "public_url": public_url,
+            "direct_mode": direct_mode,
+            "model_alias": svc.config.model_alias,
+            "new_api_url": svc.config.new_api_url,
+            "routing_mode": svc.db.get_routing_mode(),
+            "active_account_id": active_id,
+            "active_account_label": active_acc.label if active_acc else active_id,
+            "key_masked": _mask_key(key),
+        }
+
+    @app.get("/api/system/status")
+    def system_status() -> dict[str, Any]:
+        return svc.system_status()
+
+    @app.post("/api/system/hot-reload")
+    def trigger_hot_reload(payload: HotReloadRequest | None = None) -> dict[str, Any]:
+        req = payload or HotReloadRequest()
+        try:
+            return svc.trigger_hot_reload(drain_timeout_seconds=req.drain_timeout_seconds)
+        except SyntaxError as exc:
+            raise HTTPException(status_code=400, detail=f"代码语法校验失败，已中止热更新：{exc}") from exc
+
+    @app.get("/api/state")
+    def get_state() -> dict[str, Any]:
+        workers, pool = _serialize_workers()
+        accounts = _serialize_accounts()
+        return {
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+            "workers": workers,
+            "pool": pool,
+            "cluster": svc.cluster.status(),
+            "channel": _serialize_channel(),
+            "notify": svc.notifier.status(),
+            "allowed_gpus": list(ALLOWED_GPUS),
+            "model_alias": svc.config.model_alias,
+            "new_api_url": svc.config.new_api_url,
+            "auth_required": svc.auth.enabled,
+        }
+
+    @app.get("/api/workers")
+    def list_workers(account_id: str | None = None) -> dict[str, Any]:
+        workers, pool = _serialize_workers(account_id=account_id)
+        accounts = _serialize_accounts()
+        return {
+            "workers": workers,
+            "pool": pool,
+            "cluster": svc.cluster.status(),
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    @app.post("/api/accounts/refresh-all")
+    def refresh_all_accounts() -> dict[str, Any]:
+        """Concurrently refresh Google Colab snapshots for all authorized accounts."""
+        all_accounts = svc.db.list_accounts()
+        snapshots: dict[str, dict[str, Any]] = {}
+
+        def _fetch_one(acc_id: str) -> tuple[str, dict[str, Any]]:
+            snap = svc.colab.fetch_snapshot(acc_id)
+            acc_obj = svc.db.get_account(acc_id)
+            return acc_id, {
+                **snap,
+                "policy": {
+                    "idle_minutes": acc_obj.idle_minutes if acc_obj else 10,
+                    "keep_alive": acc_obj.keep_alive if acc_obj else False,
+                    "preferred_gpu": acc_obj.preferred_gpu if acc_obj else "A100",
+                },
+            }
+
+        if all_accounts:
+            max_w = min(8, len(all_accounts))
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                for aid, snap_data in ex.map(lambda a: _fetch_one(a.id), all_accounts):
+                    snapshots[aid] = snap_data
+
+        workers, pool = _serialize_workers()
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+            "snapshots": snapshots,
+            "workers": workers,
+            "pool": pool,
+        }
+
+    @app.put("/api/accounts/{account_id}/alias")
+    def set_account_alias(account_id: str, payload: UpdateAliasRequest) -> dict[str, Any]:
+        try:
+            updated = svc.db.set_account_alias(account_id, payload.alias)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            "account": {"id": updated.id, "label": updated.label, "alias": updated.alias, "display_name": updated.display_name},
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    @app.put("/api/accounts/{account_id}/proxy")
+    def set_account_proxy(account_id: str, payload: UpdateProxyRequest) -> dict[str, Any]:
+        try:
+            updated = svc.db.set_account_proxy(account_id, payload.proxy_url)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            "account": {
+                "id": updated.id,
+                "has_proxy": bool(updated.proxy_url),
+                "proxy_masked": _mask_proxy(updated.proxy_url),
+            },
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    # --- Cluster Target Orchestrator Endpoints ---
+
+    @app.get("/api/cluster")
+    def get_cluster() -> dict[str, Any]:
+        return svc.cluster.status()
+
+    @app.put("/api/cluster")
+    def update_cluster(payload: UpdateClusterRequest) -> dict[str, Any]:
+        try:
+            cluster = svc.cluster.update_config(payload.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            "cluster": cluster,
+            "workers": workers,
+            "pool": pool,
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    @app.post("/api/cluster/stop")
+    def stop_cluster(payload: StopClusterRequest | None = None) -> dict[str, Any]:
+        req = payload or StopClusterRequest()
+        cluster = svc.cluster.stop_cluster(cancel_hunts=req.cancel_hunts, stop_workers=req.stop_workers)
+        workers, pool = _serialize_workers()
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            "cluster": cluster,
+            "workers": workers,
+            "pool": pool,
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    @app.post("/api/workers/stop-all")
+    def stop_all_workers() -> dict[str, Any]:
+        svc.cluster.stop_cluster(cancel_hunts=False, stop_workers=False)
+        res = svc.runtime.stop_all_active()
+        workers, pool = _serialize_workers()
+        accounts = _serialize_accounts()
+        return {
+            "ok": True,
+            **res,
+            "cluster": svc.cluster.status(),
+            "workers": workers,
+            "pool": pool,
+            "accounts": accounts,
+            "summary": _accounts_summary(accounts),
+        }
+
+    @app.post("/api/oauth/start")
+    def oauth_start() -> dict[str, Any]:
+        try:
+            return svc.oauth.start_authorization()
+        except OAuthFlowError as exc:
+            raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message}) from exc
+
+    @app.post("/api/oauth/complete")
+    def oauth_complete(payload: OAuthCompleteRequest) -> dict[str, Any]:
+        try:
+            result = svc.oauth.complete_authorization(
+                payload.callback_url,
+                expected_state=payload.expected_state,
+            )
+        except OAuthFlowError as exc:
+            raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message}) from exc
+        return {
+            "account": {
+                "id": result.account.id,
+                "label": result.account.label,
+                "idle_minutes": result.account.idle_minutes,
+                "keep_alive": result.account.keep_alive,
+                "preferred_gpu": result.account.preferred_gpu,
+            },
+            "is_duplicate": result.is_duplicate,
+            "message": result.message,
+            "accounts": _serialize_accounts(),
+        }
+
+    @app.delete("/api/accounts/{account_id}")
+    def delete_account(account_id: str) -> dict[str, Any]:
+        try:
+            if svc.db.get_account(account_id) is None:
+                raise KeyError("账号不存在。")
+            svc.vault.delete_grant(account_id)
+            svc.db.delete_account(account_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {
+            "ok": True,
+            "accounts": _serialize_accounts(),
+            "workers": workers,
+            "pool": pool,
+            "channel": _serialize_channel(),
+        }
+
+    @app.get("/api/accounts/{account_id}/snapshot")
+    def account_snapshot(account_id: str) -> dict[str, Any]:
+        try:
+            snap = svc.colab.fetch_snapshot(account_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        acc = svc.db.get_account(account_id)
+        workers, pool = _serialize_workers(account_id=account_id)
+        return {
+            **snap,
+            "policy": {
+                "idle_minutes": acc.idle_minutes if acc else 10,
+                "keep_alive": acc.keep_alive if acc else False,
+                "preferred_gpu": acc.preferred_gpu if acc else "A100",
+            },
+            "workers": workers,
+            "pool": pool,
+        }
+
+    @app.put("/api/accounts/{account_id}/policy")
+    def update_account_policy(account_id: str, payload: UpdateAccountPolicyRequest) -> dict[str, Any]:
+        if payload.preferred_gpu is not None and payload.preferred_gpu not in ALLOWED_GPUS:
+            raise HTTPException(status_code=400, detail=f"不支持的 GPU：{payload.preferred_gpu}")
+        try:
+            return svc.runtime.update_account_policy(
+                account_id,
+                idle_minutes=payload.idle_minutes,
+                keep_alive=payload.keep_alive,
+                preferred_gpu=payload.preferred_gpu,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Multi-GPU Worker Endpoints ---
+
+    @app.post("/api/accounts/{account_id}/workers")
+    def launch_worker(account_id: str, payload: LaunchWorkerRequest) -> dict[str, Any]:
+        try:
+            worker = svc.runtime.launch_worker(
+                account_id,
+                gpu=payload.gpu,
+                idle_minutes=payload.idle_minutes,
+                keep_alive=payload.keep_alive,
+                high_mem=payload.high_mem,
+                max_concurrency=payload.max_concurrency,
+                in_pool=payload.in_pool,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    @app.post("/api/accounts/{account_id}/hunt")
+    def hunt_worker(account_id: str, payload: HuntWorkerRequest) -> dict[str, Any]:
+        try:
+            worker = svc.runtime.hunt_worker(
+                account_id,
+                gpu=payload.gpu,
+                interval_seconds=payload.interval_seconds,
+                max_attempts=payload.max_attempts,
+                idle_minutes=payload.idle_minutes,
+                keep_alive=payload.keep_alive,
+                high_mem=payload.high_mem,
+                max_concurrency=payload.max_concurrency,
+                in_pool=payload.in_pool,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    @app.post("/api/workers/{worker_id}/cancel-hunt")
+    def cancel_hunt(worker_id: str) -> dict[str, Any]:
+        try:
+            worker = svc.runtime.cancel_hunt(worker_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    # --- Bark Push Notification Endpoints ---
+
+    @app.get("/api/notify")
+    def get_notify() -> dict[str, Any]:
+        return svc.notifier.status()
+
+    @app.put("/api/notify")
+    def update_notify(payload: UpdateNotifyRequest) -> dict[str, Any]:
+        try:
+            return svc.notifier.set_config(payload.bark_url, group=payload.group)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/notify/test")
+    def test_notify() -> dict[str, Any]:
+        ok, msg = svc.notifier.send(
+            "Colab 控制台测试通知",
+            "Bark 推送通道正常，抢卡成功及模型就绪后将自动通知。",
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "message": msg}
+
+    @app.post("/api/workers/{worker_id}/restart")
+    def restart_worker(worker_id: str) -> dict[str, Any]:
+        try:
+            worker = svc.runtime.restart_worker(worker_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    @app.post("/api/workers/{worker_id}/stop")
+    def stop_worker(worker_id: str) -> dict[str, Any]:
+        try:
+            worker = svc.runtime.stop_worker(worker_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    @app.put("/api/workers/{worker_id}/policy")
+    def update_worker_policy(worker_id: str, payload: UpdateWorkerPolicyRequest) -> dict[str, Any]:
+        try:
+            res = svc.runtime.update_worker_policy(
+                worker_id,
+                idle_minutes=payload.idle_minutes,
+                keep_alive=payload.keep_alive,
+                in_pool=payload.in_pool,
+                max_concurrency=payload.max_concurrency,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {**res, "workers": workers, "pool": pool}
+
+    @app.post("/api/workers/{worker_id}/monitor")
+    def monitor_worker(worker_id: str) -> dict[str, Any]:
+        try:
+            res = svc.runtime.probe_worker_telemetry(worker_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {**res, "workers": workers, "pool": pool}
+
+    @app.delete("/api/workers/{worker_id}")
+    def remove_worker(worker_id: str) -> dict[str, Any]:
+        try:
+            svc.runtime.remove_worker_record(worker_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {"ok": True, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+
+    # --- Channel & Routing Endpoints ---
+
+    @app.get("/api/channel")
+    def get_channel() -> dict[str, Any]:
+        return _serialize_channel()
+
+    @app.post("/api/channel/key/reveal")
+    def reveal_channel_key() -> dict[str, Any]:
+        return {"key": svc.vault.get_or_create_channel_key()}
+
+    @app.put("/api/channel/account")
+    def set_channel_account(payload: SetChannelAccountRequest) -> dict[str, Any]:
+        try:
+            svc.db.set_channel_account(payload.account_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "channel": _serialize_channel(), "accounts": _serialize_accounts()}
+
+    @app.put("/api/channel/routing")
+    def set_routing_mode(payload: SetRoutingModeRequest) -> dict[str, Any]:
+        try:
+            svc.db.set_routing_mode(payload.routing_mode)
+            if payload.account_id is not None:
+                svc.db.set_channel_account(payload.account_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workers, pool = _serialize_workers()
+        return {
+            "ok": True,
+            "channel": _serialize_channel(),
+            "accounts": _serialize_accounts(),
+            "workers": workers,
+            "pool": pool,
+        }
+
+    @app.post("/api/channel/open")
+    def open_channel() -> dict[str, Any]:
+        try:
+            svc.tunnel.open_channel()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _serialize_channel()
+
+    @app.post("/api/channel/close")
+    def close_channel() -> dict[str, Any]:
+        svc.tunnel.close_channel()
+        return _serialize_channel()
+
+    return app

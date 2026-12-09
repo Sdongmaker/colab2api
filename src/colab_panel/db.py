@@ -1,0 +1,591 @@
+"""SQLite persistence layer supporting multi-account & multi-GPU worker pools."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import DEFAULT_GPU, DEFAULT_IDLE_MINUTES
+
+
+@dataclass(frozen=True)
+class AccountRecord:
+    id: str
+    label: str
+    subject: str | None
+    alias: str
+    idle_minutes: int
+    keep_alive: bool
+    preferred_gpu: str
+    proxy_url: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.alias.strip() or self.label
+
+
+@dataclass(frozen=True)
+class WorkerRecord:
+    id: str
+    account_id: str
+    session_name: str
+    requested_gpu: str
+    actual_gpu: str | None
+    high_mem: bool
+    idle_minutes: int
+    keep_alive: bool
+    max_concurrency: int
+    in_pool: bool
+    created_at: int
+    desired_state: str = "stopped"  # hunting | running | stopped
+    last_phase: str = "stopped"
+    hunt_interval_seconds: int = 30
+    hunt_max_attempts: int = 0
+    hunt_attempt: int = 0
+    allocated_at: int | None = None
+    ready_at: int | None = None
+
+
+@dataclass(frozen=True)
+class SampleRecord:
+    at: int
+    balance: float
+    rate: float
+    count: int
+
+
+class PanelDatabase:
+    """Thread-safe SQLite repository for accounts, GPU workers, samples, running refs & settings."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self.init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def init_db(self) -> None:
+        with self._lock, self._connect() as db:
+            db.executescript(
+                f"""
+                CREATE TABLE IF NOT EXISTS accounts(
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    subject TEXT
+                );
+                CREATE TABLE IF NOT EXISTS samples(
+                    account TEXT,
+                    at INTEGER,
+                    balance REAL,
+                    rate REAL,
+                    count INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS sample_time ON samples(account, at);
+                CREATE TABLE IF NOT EXISTS running(
+                    account TEXT,
+                    ref TEXT,
+                    since INTEGER,
+                    PRIMARY KEY(account, ref)
+                );
+                CREATE TABLE IF NOT EXISTS account_prefs(
+                    account TEXT PRIMARY KEY,
+                    idle_minutes INTEGER NOT NULL DEFAULT {DEFAULT_IDLE_MINUTES},
+                    keep_alive INTEGER NOT NULL DEFAULT 0,
+                    preferred_gpu TEXT NOT NULL DEFAULT '{DEFAULT_GPU}'
+                );
+                CREATE TABLE IF NOT EXISTS workers(
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    session_name TEXT NOT NULL,
+                    requested_gpu TEXT NOT NULL,
+                    actual_gpu TEXT,
+                    high_mem INTEGER NOT NULL DEFAULT 0,
+                    idle_minutes INTEGER NOT NULL DEFAULT {DEFAULT_IDLE_MINUTES},
+                    keep_alive INTEGER NOT NULL DEFAULT 0,
+                    max_concurrency INTEGER NOT NULL DEFAULT 1,
+                    in_pool INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(account_id, session_name)
+                );
+                CREATE INDEX IF NOT EXISTS workers_account ON workers(account_id);
+                CREATE TABLE IF NOT EXISTS settings(
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO settings(key, value) VALUES ('routing_mode', 'pool');
+                """
+            )
+            # Idempotent schema migrations for accounts.
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(accounts)").fetchall()}
+            if "alias" not in cols:
+                db.execute("ALTER TABLE accounts ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            if "proxy_url" not in cols:
+                db.execute("ALTER TABLE accounts ADD COLUMN proxy_url TEXT NOT NULL DEFAULT ''")
+
+            # Idempotent schema migrations for durable worker state (hot-reload / restart resume).
+            wcols = {row["name"] for row in db.execute("PRAGMA table_info(workers)").fetchall()}
+            worker_migrations = (
+                ("desired_state", "TEXT NOT NULL DEFAULT 'stopped'"),
+                ("last_phase", "TEXT NOT NULL DEFAULT 'stopped'"),
+                ("hunt_interval_seconds", "INTEGER NOT NULL DEFAULT 30"),
+                ("hunt_max_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("hunt_attempt", "INTEGER NOT NULL DEFAULT 0"),
+                ("allocated_at", "INTEGER"),
+                ("ready_at", "INTEGER"),
+            )
+            for col_name, col_def in worker_migrations:
+                if col_name not in wcols:
+                    db.execute(f"ALTER TABLE workers ADD COLUMN {col_name} {col_def}")
+
+    @staticmethod
+    def _row_to_worker(row: sqlite3.Row) -> WorkerRecord:
+        keys = set(row.keys())
+        return WorkerRecord(
+            id=str(row["id"]),
+            account_id=str(row["account_id"]),
+            session_name=str(row["session_name"]),
+            requested_gpu=str(row["requested_gpu"]),
+            actual_gpu=str(row["actual_gpu"]) if row["actual_gpu"] else None,
+            high_mem=bool(row["high_mem"]),
+            idle_minutes=int(row["idle_minutes"]),
+            keep_alive=bool(row["keep_alive"]),
+            max_concurrency=int(row["max_concurrency"]),
+            in_pool=bool(row["in_pool"]),
+            created_at=int(row["created_at"]),
+            desired_state=str(row["desired_state"] or "stopped") if "desired_state" in keys else "stopped",
+            last_phase=str(row["last_phase"] or "stopped") if "last_phase" in keys else "stopped",
+            hunt_interval_seconds=int(row["hunt_interval_seconds"] or 30) if "hunt_interval_seconds" in keys else 30,
+            hunt_max_attempts=int(row["hunt_max_attempts"] or 0) if "hunt_max_attempts" in keys else 0,
+            hunt_attempt=int(row["hunt_attempt"] or 0) if "hunt_attempt" in keys else 0,
+            allocated_at=int(row["allocated_at"]) if ("allocated_at" in keys and row["allocated_at"] is not None) else None,
+            ready_at=int(row["ready_at"]) if ("ready_at" in keys and row["ready_at"] is not None) else None,
+        )
+
+    # --- Accounts ---
+
+    def list_accounts(self) -> list[AccountRecord]:
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
+                       COALESCE(a.proxy_url, '') AS proxy_url,
+                       COALESCE(p.idle_minutes, ?) AS idle_minutes,
+                       COALESCE(p.keep_alive, 0) AS keep_alive,
+                       COALESCE(p.preferred_gpu, ?) AS preferred_gpu
+                FROM accounts a
+                LEFT JOIN account_prefs p ON p.account = a.id
+                ORDER BY CASE WHEN COALESCE(a.alias, '') != '' THEN a.alias ELSE a.label END COLLATE NOCASE, a.id
+                """,
+                (DEFAULT_IDLE_MINUTES, DEFAULT_GPU),
+            ).fetchall()
+            return [
+                AccountRecord(
+                    id=row["id"],
+                    label=row["label"],
+                    subject=row["subject"],
+                    alias=str(row["alias"] or ""),
+                    idle_minutes=int(row["idle_minutes"]),
+                    keep_alive=bool(row["keep_alive"]),
+                    preferred_gpu=str(row["preferred_gpu"]),
+                    proxy_url=str(row["proxy_url"] or ""),
+                )
+                for row in rows
+            ]
+
+    def get_account(self, account_id: str) -> AccountRecord | None:
+        with self._lock, self._connect() as db:
+            row = db.execute(
+                """
+                SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
+                       COALESCE(a.proxy_url, '') AS proxy_url,
+                       COALESCE(p.idle_minutes, ?) AS idle_minutes,
+                       COALESCE(p.keep_alive, 0) AS keep_alive,
+                       COALESCE(p.preferred_gpu, ?) AS preferred_gpu
+                FROM accounts a
+                LEFT JOIN account_prefs p ON p.account = a.id
+                WHERE a.id = ?
+                """,
+                (DEFAULT_IDLE_MINUTES, DEFAULT_GPU, account_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return AccountRecord(
+                id=row["id"],
+                label=row["label"],
+                subject=row["subject"],
+                alias=str(row["alias"] or ""),
+                idle_minutes=int(row["idle_minutes"]),
+                keep_alive=bool(row["keep_alive"]),
+                preferred_gpu=str(row["preferred_gpu"]),
+                proxy_url=str(row["proxy_url"] or ""),
+            )
+
+    def find_account_by_subject(self, subject: str) -> AccountRecord | None:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT id FROM accounts WHERE subject = ?", (subject,)).fetchone()
+            if row is None:
+                return None
+            return self.get_account(row["id"])
+
+    def upsert_account(self, account_id: str, label: str, subject: str | None) -> AccountRecord:
+        with self._lock, self._connect() as db:
+            existing_row = db.execute("SELECT alias, proxy_url FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            existing_alias = str(existing_row["alias"]) if existing_row and existing_row["alias"] else ""
+            existing_proxy = str(existing_row["proxy_url"]) if existing_row and existing_row["proxy_url"] else ""
+            db.execute(
+                "INSERT OR REPLACE INTO accounts(id, label, subject, alias, proxy_url) VALUES (?, ?, ?, ?, ?)",
+                (account_id, label, subject, existing_alias, existing_proxy),
+            )
+            db.execute(
+                """
+                INSERT OR IGNORE INTO account_prefs(account, idle_minutes, keep_alive, preferred_gpu)
+                VALUES (?, ?, 0, ?)
+                """,
+                (account_id, DEFAULT_IDLE_MINUTES, DEFAULT_GPU),
+            )
+        record = self.get_account(account_id)
+        assert record is not None
+        return record
+
+    def set_account_alias(self, account_id: str, alias: str) -> AccountRecord:
+        if self.get_account(account_id) is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+        clean = alias.strip()[:40]
+        with self._lock, self._connect() as db:
+            db.execute("UPDATE accounts SET alias = ? WHERE id = ?", (clean, account_id))
+        updated = self.get_account(account_id)
+        assert updated is not None
+        return updated
+
+    def set_account_proxy(self, account_id: str, proxy_url: str) -> AccountRecord:
+        if self.get_account(account_id) is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+        clean = proxy_url.strip()
+        if clean and not clean.startswith(("http://", "https://", "socks5://", "socks5h://")):
+            raise ValueError("代理地址须以 http://、https:// 或 socks5:// 开头。")
+        with self._lock, self._connect() as db:
+            db.execute("UPDATE accounts SET proxy_url = ? WHERE id = ?", (clean, account_id))
+        updated = self.get_account(account_id)
+        assert updated is not None
+        return updated
+
+    def update_account_identity_if_missing(self, account_id: str, label: str, subject: str) -> None:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT subject FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if row is not None and not row["subject"]:
+                db.execute(
+                    "UPDATE accounts SET label = ?, subject = ? WHERE id = ?",
+                    (label, subject, account_id),
+                )
+
+    def update_account_prefs(
+        self,
+        account_id: str,
+        *,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        preferred_gpu: str | None = None,
+    ) -> AccountRecord:
+        existing = self.get_account(account_id)
+        if existing is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+        new_idle = existing.idle_minutes if idle_minutes is None else int(idle_minutes)
+        new_keep_alive = existing.keep_alive if keep_alive is None else bool(keep_alive)
+        new_gpu = existing.preferred_gpu if preferred_gpu is None else str(preferred_gpu)
+        if not 1 <= new_idle <= 1440:
+            raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
+        with self._lock, self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO account_prefs(account, idle_minutes, keep_alive, preferred_gpu)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account) DO UPDATE SET
+                    idle_minutes = excluded.idle_minutes,
+                    keep_alive = excluded.keep_alive,
+                    preferred_gpu = excluded.preferred_gpu
+                """,
+                (account_id, new_idle, int(new_keep_alive), new_gpu),
+            )
+        updated = self.get_account(account_id)
+        assert updated is not None
+        return updated
+
+    def delete_account(self, account_id: str) -> None:
+        with self._lock, self._connect() as db:
+            for table in ("running", "samples", "account_prefs"):
+                db.execute(f"DELETE FROM {table} WHERE account = ?", (account_id,))
+            db.execute("DELETE FROM workers WHERE account_id = ?", (account_id,))
+            db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            current_channel = self.get_setting("channel_account", "")
+            if current_channel == account_id:
+                nxt = db.execute("SELECT id FROM accounts ORDER BY label COLLATE NOCASE LIMIT 1").fetchone()
+                next_id = str(nxt["id"]) if nxt else ""
+                db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('channel_account', ?)", (next_id,))
+
+    # --- Multi-GPU Workers ---
+
+    def create_worker(
+        self,
+        *,
+        worker_id: str,
+        account_id: str,
+        session_name: str,
+        requested_gpu: str,
+        high_mem: bool = False,
+        idle_minutes: int = DEFAULT_IDLE_MINUTES,
+        keep_alive: bool = False,
+        max_concurrency: int = 1,
+        in_pool: bool = True,
+        created_at: int | None = None,
+    ) -> WorkerRecord:
+        if self.get_account(account_id) is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+        if not 1 <= int(idle_minutes) <= 1440:
+            raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
+        if not 1 <= int(max_concurrency) <= 8:
+            raise ValueError("单卡并发槽位须在 1 到 8 之间。")
+        ts = int(time.time()) if created_at is None else int(created_at)
+        with self._lock, self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO workers(
+                    id, account_id, session_name, requested_gpu, actual_gpu,
+                    high_mem, idle_minutes, keep_alive, max_concurrency, in_pool, created_at
+                )
+                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    worker_id,
+                    account_id,
+                    session_name,
+                    requested_gpu,
+                    int(high_mem),
+                    int(idle_minutes),
+                    int(keep_alive),
+                    int(max_concurrency),
+                    int(in_pool),
+                    ts,
+                ),
+            )
+        worker = self.get_worker(worker_id)
+        assert worker is not None
+        return worker
+
+    def get_worker(self, worker_id: str) -> WorkerRecord | None:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT * FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            return self._row_to_worker(row) if row is not None else None
+
+    def list_workers(self, account_id: str | None = None) -> list[WorkerRecord]:
+        with self._lock, self._connect() as db:
+            if account_id is not None:
+                rows = db.execute(
+                    "SELECT * FROM workers WHERE account_id = ? ORDER BY created_at DESC",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT * FROM workers ORDER BY created_at DESC").fetchall()
+            return [self._row_to_worker(row) for row in rows]
+
+    def update_worker(
+        self,
+        worker_id: str,
+        *,
+        actual_gpu: str | None = None,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        max_concurrency: int | None = None,
+        in_pool: bool | None = None,
+    ) -> WorkerRecord:
+        existing = self.get_worker(worker_id)
+        if existing is None:
+            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+        new_actual = existing.actual_gpu if actual_gpu is None else actual_gpu
+        new_idle = existing.idle_minutes if idle_minutes is None else int(idle_minutes)
+        new_keep = existing.keep_alive if keep_alive is None else bool(keep_alive)
+        new_conc = existing.max_concurrency if max_concurrency is None else int(max_concurrency)
+        new_pool = existing.in_pool if in_pool is None else bool(in_pool)
+        if not 1 <= new_idle <= 1440:
+            raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
+        if not 1 <= new_conc <= 8:
+            raise ValueError("单卡并发槽位须在 1 到 8 之间。")
+        with self._lock, self._connect() as db:
+            db.execute(
+                """
+                UPDATE workers
+                SET actual_gpu = ?, idle_minutes = ?, keep_alive = ?, max_concurrency = ?, in_pool = ?
+                WHERE id = ?
+                """,
+                (new_actual, new_idle, int(new_keep), new_conc, int(new_pool), worker_id),
+            )
+        updated = self.get_worker(worker_id)
+        assert updated is not None
+        return updated
+
+    def update_worker_runtime_meta(
+        self,
+        worker_id: str,
+        *,
+        desired_state: str | None = None,
+        last_phase: str | None = None,
+        hunt_interval_seconds: int | None = None,
+        hunt_max_attempts: int | None = None,
+        hunt_attempt: int | None = None,
+        allocated_at: int | None = None,
+        ready_at: int | None = None,
+    ) -> None:
+        """Persist durable worker lifecycle & hunt checkpoint fields without overwriting unspecified fields."""
+        fields: list[str] = []
+        values: list[object] = []
+        if desired_state is not None:
+            fields.append("desired_state = ?")
+            values.append(str(desired_state))
+        if last_phase is not None:
+            fields.append("last_phase = ?")
+            values.append(str(last_phase))
+        if hunt_interval_seconds is not None:
+            fields.append("hunt_interval_seconds = ?")
+            values.append(int(hunt_interval_seconds))
+        if hunt_max_attempts is not None:
+            fields.append("hunt_max_attempts = ?")
+            values.append(int(hunt_max_attempts))
+        if hunt_attempt is not None:
+            fields.append("hunt_attempt = ?")
+            values.append(int(hunt_attempt))
+        if allocated_at is not None:
+            fields.append("allocated_at = ?")
+            values.append(int(allocated_at))
+        if ready_at is not None:
+            fields.append("ready_at = ?")
+            values.append(int(ready_at))
+        if not fields:
+            return
+        values.append(worker_id)
+        with self._lock, self._connect() as db:
+            db.execute(f"UPDATE workers SET {', '.join(fields)} WHERE id = ?", tuple(values))
+
+    def delete_worker(self, worker_id: str) -> None:
+        with self._lock, self._connect() as db:
+            db.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
+
+    # --- Samples & Observed Running ---
+
+    def record_sample(self, account_id: str, balance: float, rate: float, count: int, at: int | None = None) -> int:
+        ts = int(time.time()) if at is None else int(at)
+        with self._lock, self._connect() as db:
+            db.execute(
+                "INSERT INTO samples(account, at, balance, rate, count) VALUES (?, ?, ?, ?, ?)",
+                (account_id, ts, balance, rate, count),
+            )
+        return ts
+
+    def recent_samples(self, account_id: str, limit: int = 12) -> list[SampleRecord]:
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT at, balance, rate, count
+                FROM samples
+                WHERE account = ?
+                ORDER BY at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (account_id, limit),
+            ).fetchall()
+            return [
+                SampleRecord(
+                    at=int(row["at"]),
+                    balance=float(row["balance"]),
+                    rate=float(row["rate"]),
+                    count=int(row["count"]),
+                )
+                for row in rows
+            ]
+
+    def latest_samples_by_account(self) -> dict[str, SampleRecord]:
+        """Return the most recent usage sample for every account in one query."""
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT s.account, s.at, s.balance, s.rate, s.count
+                FROM samples s
+                INNER JOIN (
+                    SELECT account, MAX(rowid) AS max_rid
+                    FROM samples
+                    GROUP BY account
+                ) latest ON latest.account = s.account AND latest.max_rid = s.rowid
+                """
+            ).fetchall()
+            return {
+                str(row["account"]): SampleRecord(
+                    at=int(row["at"]),
+                    balance=float(row["balance"]),
+                    rate=float(row["rate"]),
+                    count=int(row["count"]),
+                )
+                for row in rows
+            }
+
+    def sync_observed_running(self, account_id: str, live_refs: set[str], now: int) -> dict[str, int]:
+        """Track first-observed timestamps for active endpoints and prune ended ones."""
+        observed: dict[str, int] = {}
+        with self._lock, self._connect() as db:
+            for ref in live_refs:
+                db.execute(
+                    "INSERT OR IGNORE INTO running(account, ref, since) VALUES (?, ?, ?)",
+                    (account_id, ref, now),
+                )
+                row = db.execute(
+                    "SELECT since FROM running WHERE account = ? AND ref = ?",
+                    (account_id, ref),
+                ).fetchone()
+                observed[ref] = int(row["since"]) if row else now
+            for (existing_ref,) in db.execute(
+                "SELECT ref FROM running WHERE account = ?",
+                (account_id,),
+            ).fetchall():
+                if existing_ref not in live_refs:
+                    db.execute(
+                        "DELETE FROM running WHERE account = ? AND ref = ?",
+                        (account_id, existing_ref),
+                    )
+        return observed
+
+    # --- Settings ---
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
+
+    def get_channel_account(self) -> str:
+        account_id = self.get_setting("channel_account", "")
+        if account_id and self.get_account(account_id) is not None:
+            return account_id
+        accounts = self.list_accounts()
+        return accounts[0].id if accounts else ""
+
+    def set_channel_account(self, account_id: str) -> str:
+        if self.get_account(account_id) is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+        self.set_setting("channel_account", account_id)
+        return account_id
+
+    def get_routing_mode(self) -> str:
+        mode = self.get_setting("routing_mode", "pool")
+        return mode if mode in ("pool", "single_account") else "pool"
+
+    def set_routing_mode(self, mode: str) -> str:
+        if mode not in ("pool", "single_account"):
+            raise ValueError("路由模式仅支持 pool（多账号并发池）或 single_account（单账号）。")
+        self.set_setting("routing_mode", mode)
+        return mode

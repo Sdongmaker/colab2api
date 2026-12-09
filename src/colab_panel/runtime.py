@@ -1,0 +1,1598 @@
+"""Multi-account, multi-GPU async worker lifecycle manager with keep-alive heartbeats."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from .bin_cache import BinaryCacheManager
+from .config import ALLOWED_GPUS, AppConfig
+from .db import PanelDatabase, WorkerRecord
+from .notebook import (
+    build_heartbeat_script,
+    build_monitor_script,
+    build_policy_update_script,
+    build_remote_bootstrap_script,
+)
+from .notify import BarkNotifier
+from .worker_tunnel import WorkerTunnelHub
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+HEARTBEAT_INTERVAL_SECONDS = 720  # 12 minutes
+DIRECT_TELEMETRY_INTERVAL_SECONDS = 20  # auto-refresh VRAM/load/temp over direct WS tunnel
+
+FATAL_BOOTSTRAP_MARKERS = (
+    "当前运行时没有 NVIDIA GPU",
+    "与所选",
+    "磁盘不足",
+    "模型下载校验失败",
+    "服务启动失败",
+    "llama.cpp 版本校验未通过",
+    "没有找到 nvcc",
+    "8080 端口已被占用",
+    "18080 端口已被占用",
+    "not found",
+)
+
+TRANSIENT_EXEC_MARKERS = (
+    "Connection was lost",
+    "Connection closed",
+    "WebSocket",
+    "ConnectionReset",
+    "RemoteDisconnected",
+    "BrokenPipe",
+    "EOFError",
+    "timed out",
+    "Timeout",
+    "502",
+    "503",
+    "504",
+    "Kernel died",
+    "Kernel restarting",
+    "connection_ready",
+)
+
+
+def _is_fatal_bootstrap_output(output: str) -> bool:
+    return any(marker in output for marker in FATAL_BOOTSTRAP_MARKERS)
+
+
+def _is_transient_exec_output(output: str) -> bool:
+    if _is_fatal_bootstrap_output(output):
+        return False
+    if not output.strip():
+        return True
+    return any(marker in output for marker in TRANSIENT_EXEC_MARKERS)
+
+
+@dataclass
+class WorkerRuntimeState:
+    worker_id: str
+    account_id: str
+    session_name: str
+    phase: str = "idle"  # idle | allocating | preparing | loading | ready | stopping | stopped | offline | failed
+    requested_gpu: str = "A100"
+    actual_gpu: str | None = None
+    high_mem: bool = False
+    max_concurrency: int = 1
+    message: str = "未启动"
+    error: str | None = None
+    reply_preview: str | None = None
+    started_at: int | None = None
+    allocated_at: int | None = None
+    ready_at: int | None = None
+    updated_at: int = field(default_factory=lambda: int(time.time()))
+    logs: deque[str] = field(default_factory=lambda: deque(maxlen=80))
+    busy: bool = False
+    hunting: bool = False
+    hunt_attempt: int = 0
+    hunt_max_attempts: int = 0
+    hunt_interval_seconds: int = 30
+    hunt_cancel_event: threading.Event | None = None
+    telemetry: dict[str, Any] | None = None
+    telemetry_at: int | None = None
+
+    def append_log(self, line: str) -> None:
+        text = line.strip()
+        if not text:
+            return
+        stamp = time.strftime("%H:%M:%S")
+        self.logs.append(f"[{stamp}] {text}")
+        self.updated_at = int(time.time())
+
+    def to_dict(self, record: WorkerRecord | None = None, account_label: str | None = None) -> dict[str, Any]:
+        alloc_sec = (
+            self.allocated_at - self.started_at
+            if self.started_at and self.allocated_at and self.allocated_at >= self.started_at
+            else None
+        )
+        load_sec = (
+            self.ready_at - self.allocated_at
+            if self.allocated_at and self.ready_at and self.ready_at >= self.allocated_at
+            else None
+        )
+        total_sec = (
+            self.ready_at - self.started_at
+            if self.started_at and self.ready_at and self.ready_at >= self.started_at
+            else None
+        )
+        return {
+            "id": self.worker_id,
+            "account_id": self.account_id,
+            "account_label": account_label or self.account_id,
+            "session_name": self.session_name,
+            "phase": self.phase,
+            "busy": self.busy,
+            "hunting": self.hunting,
+            "hunt_attempt": self.hunt_attempt,
+            "hunt_max_attempts": self.hunt_max_attempts,
+            "hunt_interval_seconds": self.hunt_interval_seconds,
+            "requested_gpu": record.requested_gpu if record else self.requested_gpu,
+            "actual_gpu": self.actual_gpu or (record.actual_gpu if record else None),
+            "high_mem": record.high_mem if record else self.high_mem,
+            "idle_minutes": record.idle_minutes if record else 10,
+            "keep_alive": record.keep_alive if record else False,
+            "max_concurrency": record.max_concurrency if record else self.max_concurrency,
+            "in_pool": record.in_pool if record else True,
+            "created_at": record.created_at if record else (self.started_at or self.updated_at),
+            "message": self.message,
+            "error": self.error,
+            "reply_preview": self.reply_preview,
+            "started_at": self.started_at,
+            "allocated_at": self.allocated_at,
+            "ready_at": self.ready_at,
+            "alloc_seconds": alloc_sec,
+            "load_seconds": load_sec,
+            "total_seconds": total_sec,
+            "updated_at": self.updated_at,
+            "logs": list(self.logs),
+            "telemetry": self.telemetry,
+            "telemetry_at": self.telemetry_at,
+        }
+
+
+class RuntimeManager:
+    """Orchestrates parallel WSL google-colab-cli workers across multiple accounts & GPUs."""
+
+    FRESH_SESSION_WARMUP_SECONDS: float = 3.0
+    BOOTSTRAP_MAX_ATTEMPTS: int = 5
+    BOOTSTRAP_RETRY_BACKOFFS: tuple[float, ...] = (4.0, 8.0, 12.0, 15.0)
+    TUNNEL_DISCONNECT_GRACE_SECONDS: float = 6.0
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: PanelDatabase,
+        *,
+        bin_cache: BinaryCacheManager | None = None,
+        notifier: BarkNotifier | None = None,
+        tunnel_hub: WorkerTunnelHub | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.bin_cache = bin_cache
+        self.notifier = notifier
+        self.tunnel_hub = tunnel_hub
+        self._lock = threading.RLock()
+        self._states: dict[str, WorkerRuntimeState] = {}
+        self._stop_event = threading.Event()
+        self._reloading = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._telemetry_thread: threading.Thread | None = None
+        self._on_worker_offline: Callable[[str], None] | None = None
+        self._hydrate_existing_workers()
+
+    def set_on_worker_offline(self, callback: Callable[[str], None] | None) -> None:
+        self._on_worker_offline = callback
+
+    def _hydrate_existing_workers(self) -> None:
+        """Load persisted workers from SQLite; durable hunting/running tasks are resumed on startup."""
+        with self._lock:
+            for rec in self.db.list_workers():
+                if rec.desired_state == "hunting":
+                    phase = "hunting"
+                    msg = f"等待热更新续跑抢卡 {rec.requested_gpu}（已尝试 {rec.hunt_attempt} 次）…"
+                elif rec.desired_state == "running":
+                    phase = "reconnecting"
+                    msg = "服务重启完成，正在无感续接运行中的 GPU 实例…"
+                else:
+                    phase = "stopped"
+                    msg = "已停止（可点击「重连/启动」或移除）"
+                self._states[rec.id] = WorkerRuntimeState(
+                    worker_id=rec.id,
+                    account_id=rec.account_id,
+                    session_name=rec.session_name,
+                    phase=phase,
+                    requested_gpu=rec.requested_gpu,
+                    actual_gpu=rec.actual_gpu,
+                    high_mem=rec.high_mem,
+                    max_concurrency=rec.max_concurrency,
+                    allocated_at=rec.allocated_at,
+                    ready_at=rec.ready_at,
+                    hunt_attempt=rec.hunt_attempt,
+                    hunt_max_attempts=rec.hunt_max_attempts,
+                    hunt_interval_seconds=rec.hunt_interval_seconds,
+                    message=msg,
+                )
+
+    def resume_persistent_tasks(self) -> dict[str, int]:
+        """Automatically resume persisted hunting tasks and reattach live GPU workers after restart/hot-reload."""
+        resumed_hunts = 0
+        reattaching_running = 0
+        for rec in self.db.list_workers():
+            with self._lock:
+                st = self._states.get(rec.id)
+                already_busy = st is not None and st.busy
+                already_ready = st is not None and st.phase == "ready"
+            if already_busy or already_ready:
+                continue
+            if rec.desired_state == "hunting":
+                try:
+                    self._begin_start_worker(
+                        rec,
+                        is_brand_new=True,
+                        hunt=True,
+                        hunt_interval=rec.hunt_interval_seconds,
+                        hunt_max_attempts=rec.hunt_max_attempts,
+                        initial_delay_seconds=resumed_hunts * 1.5,
+                        initial_attempt=rec.hunt_attempt,
+                        resumed=True,
+                    )
+                    resumed_hunts += 1
+                except Exception:
+                    pass
+            elif rec.desired_state == "running":
+                reattaching_running += 1
+                with self._lock:
+                    st = self._states.get(rec.id)
+                    if st is not None:
+                        st.phase = "reconnecting"
+                        st.message = "热更新完成，正在无感续接 GPU 实例…"
+                        st.append_log(st.message)
+                t = threading.Thread(
+                    target=self._reattach_running_worker,
+                    args=(rec,),
+                    name=f"colab-reattach-{rec.id}",
+                    daemon=True,
+                )
+                t.start()
+        return {"resumed_hunts": resumed_hunts, "reattaching_running": reattaching_running}
+
+    def on_tunnel_connected(self, worker_id: str, gpu_name: str | None = None) -> None:
+        """Instantly restore a reconnecting/offline worker to ready when its reverse WS tunnel reconnects."""
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            return
+        now = int(time.time())
+        need_probe = False
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None or st.busy or st.phase == "stopping":
+                return
+            if st.phase in ("reconnecting", "offline") or (st.phase == "stopped" and rec.desired_state == "running"):
+                st.phase = "ready"
+                st.error = None
+                if gpu_name and not st.actual_gpu:
+                    st.actual_gpu = gpu_name
+                if st.ready_at is None:
+                    st.ready_at = rec.ready_at or now
+                if st.allocated_at is None:
+                    st.allocated_at = rec.allocated_at or st.ready_at
+                st.message = "直连隧道已无感续接，模型就绪。"
+                st.append_log(st.message)
+                self.db.update_worker_runtime_meta(
+                    worker_id,
+                    desired_state="running",
+                    last_phase="ready",
+                    allocated_at=st.allocated_at,
+                    ready_at=st.ready_at,
+                )
+            need_probe = st.phase == "ready" and st.telemetry is None
+
+        if need_probe and self.tunnel_hub is not None:
+            threading.Thread(
+                target=self._probe_direct_telemetry_silent,
+                args=(worker_id,),
+                name=f"colab-init-telemetry-{worker_id}",
+                daemon=True,
+            ).start()
+
+    def on_tunnel_disconnected(self, worker_id: str) -> None:
+        """When a ready worker's direct tunnel drops, verify after a short grace window and evict if released."""
+        if self._stop_event.is_set() or self._reloading.is_set():
+            return
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None or st.busy or st.phase != "ready":
+                return
+        threading.Thread(
+            target=self._verify_after_tunnel_disconnect,
+            args=(worker_id,),
+            name=f"colab-disc-check-{worker_id}",
+            daemon=True,
+        ).start()
+
+    def _verify_after_tunnel_disconnect(self, worker_id: str) -> None:
+        deadline = time.monotonic() + max(0.0, float(self.TUNNEL_DISCONNECT_GRACE_SECONDS))
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set() or self._reloading.is_set():
+                return
+            if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
+                return
+            time.sleep(min(0.5, max(0.01, deadline - time.monotonic())))
+
+        if self._stop_event.is_set() or self._reloading.is_set():
+            return
+        if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
+            return
+
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            return
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None or st.busy or st.phase != "ready":
+                return
+            last_tel = st.telemetry or {}
+            idle_st = last_tel.get("idle_status") if isinstance(last_tel, dict) else None
+            rem_sec = idle_st.get("remaining_seconds") if isinstance(idle_st, dict) else None
+
+        cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=0, request_timeout=20)
+        try:
+            proc = subprocess.run(
+                [*cli, "status", "-s", rec.session_name],
+                check=False,
+                env=cli_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+                timeout=25,
+            )
+        except Exception:
+            return
+
+        if self._stop_event.is_set() or self._reloading.is_set():
+            return
+        if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
+            return
+
+        out_lower = (proc.stdout or "").lower()
+        session_gone = proc.returncode != 0 or "not found" in out_lower or "stopped" in out_lower
+        if not session_gone:
+            return
+
+        is_idle_release = (not rec.keep_alive) and (rem_sec is not None and float(rem_sec) <= 60.0)
+        if is_idle_release:
+            with self._lock:
+                st = self._states.get(worker_id)
+                if st is None or st.phase != "ready":
+                    return
+                st.phase = "stopped"
+                st.actual_gpu = None
+                st.telemetry = None
+                st.telemetry_at = None
+                st.error = None
+                st.message = f"空闲 {rec.idle_minutes} 分钟已自动释放 GPU，已移出并发池。"
+                st.append_log(st.message)
+                st.updated_at = int(time.time())
+            self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="stopped")
+        else:
+            self.mark_worker_offline(worker_id, "Colab 运行时已断开或被回收")
+
+    def _probe_direct_telemetry_silent(self, worker_id: str) -> None:
+        if self.tunnel_hub is None or not self.tunnel_hub.is_connected(worker_id):
+            return
+        try:
+            data = self.tunnel_hub.rpc(worker_id, "monitor", timeout_seconds=8.0)
+            if data:
+                self.record_tunnel_telemetry(worker_id, data)
+        except Exception:
+            pass
+
+    def _telemetry_loop(self) -> None:
+        """Periodically refresh GPU VRAM/load/temp/health over direct WebSocket tunnels (zero subprocess)."""
+        while not self._stop_event.wait(DIRECT_TELEMETRY_INTERVAL_SECONDS):
+            if self.tunnel_hub is None or self._reloading.is_set():
+                continue
+            connected_ids = self.tunnel_hub.connected_worker_ids()
+            for wid in connected_ids:
+                with self._lock:
+                    st = self._states.get(wid)
+                    if st is None or st.busy or st.phase != "ready":
+                        continue
+                self._probe_direct_telemetry_silent(wid)
+
+    def _reattach_running_worker(self, rec: WorkerRecord) -> None:
+        """Wait briefly for instant WS tunnel reconnect, otherwise probe or resume existing Colab session."""
+        # 1. Fast path: wait up to 5s for Colab's reverse WebSocket agent to auto-reconnect (~1.5s typical).
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not self._stop_event.is_set() and not self._reloading.is_set():
+            with self._lock:
+                st = self._states.get(rec.id)
+                if st is None or st.phase != "reconnecting":
+                    return
+            if self.tunnel_hub is not None and self.tunnel_hub.is_connected(rec.id):
+                self.on_tunnel_connected(rec.id)
+                return
+            time.sleep(0.25)
+
+        if self._stop_event.is_set() or self._reloading.is_set():
+            return
+
+        # 2. Fallback path: check if Colab session is still alive via CLI probe.
+        cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=1, request_timeout=25)
+        try:
+            proc = subprocess.run(
+                [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
+                check=False,
+                env=cli_env,
+                input=build_monitor_script(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+                timeout=30,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("COLABPANEL_MONITOR "):
+                        parsed = json.loads(line[len("COLABPANEL_MONITOR ") :].strip())
+                        if parsed.get("model_ready"):
+                            now = int(time.time())
+                            with self._lock:
+                                st = self._states.get(rec.id)
+                                if st is not None and st.phase == "reconnecting":
+                                    st.phase = "ready"
+                                    st.telemetry = parsed
+                                    st.telemetry_at = now
+                                    st.ready_at = st.ready_at or rec.ready_at or now
+                                    st.allocated_at = st.allocated_at or rec.allocated_at or st.ready_at
+                                    st.message = "已无感续接运行中的 Colab 实例。"
+                                    st.append_log(st.message)
+                            self.db.update_worker_runtime_meta(rec.id, desired_state="running", last_phase="ready")
+                            return
+                        # Session exists on Colab, but model wasn't ready yet (mid-preparing/loading) -> resume!
+                        with self._lock:
+                            st = self._states.get(rec.id)
+                            if st is None or st.phase != "reconnecting":
+                                return
+                        self._begin_start_worker(rec, is_brand_new=False)
+                        return
+        except Exception:
+            pass
+
+        # 3. Session genuinely gone -> mark offline and notify cluster orchestrator.
+        with self._lock:
+            st = self._states.get(rec.id)
+            if st is None or st.phase != "reconnecting":
+                return
+            st.phase = "offline"
+            st.error = "重启后续接检查发现 Colab 会话已释放"
+            st.message = f"实例已离线：{st.error}"
+            st.append_log(st.message)
+        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="offline")
+        if self._on_worker_offline is not None:
+            try:
+                self._on_worker_offline(rec.id)
+            except Exception:
+                pass
+
+    def checkpoint_for_reload(self) -> dict[str, int]:
+        """Persist all active hunting/running states and pause local loops WITHOUT stopping remote Colab GPUs."""
+        self._reloading.set()
+        hunting_saved = 0
+        running_saved = 0
+        with self._lock:
+            for wid, st in self._states.items():
+                if st.hunting or st.phase == "hunting":
+                    hunting_saved += 1
+                    self.db.update_worker_runtime_meta(
+                        wid,
+                        desired_state="hunting",
+                        last_phase="hunting",
+                        hunt_interval_seconds=st.hunt_interval_seconds,
+                        hunt_max_attempts=st.hunt_max_attempts,
+                        hunt_attempt=st.hunt_attempt,
+                    )
+                    if st.hunt_cancel_event is not None:
+                        st.hunt_cancel_event.set()
+                elif st.phase in ("ready", "reconnecting", "allocating", "preparing", "loading"):
+                    running_saved += 1
+                    self.db.update_worker_runtime_meta(
+                        wid,
+                        desired_state="running",
+                        last_phase=st.phase,
+                        allocated_at=st.allocated_at,
+                        ready_at=st.ready_at,
+                    )
+        return {"hunting_saved": hunting_saved, "running_saved": running_saved}
+
+    def persistent_task_counts(self) -> dict[str, int]:
+        with self._lock:
+            hunting = sum(1 for st in self._states.values() if st.hunting or st.phase == "hunting")
+            ready = sum(1 for st in self._states.values() if st.phase == "ready")
+            reconnecting = sum(1 for st in self._states.values() if st.phase == "reconnecting")
+            starting = sum(1 for st in self._states.values() if st.phase in ("allocating", "preparing", "loading"))
+        return {
+            "hunting": hunting,
+            "ready": ready,
+            "reconnecting": reconnecting,
+            "starting": starting,
+        }
+
+    def start_background_tasks(self) -> None:
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name="colab-keepalive-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+        if self._telemetry_thread is None or not self._telemetry_thread.is_alive():
+            self._telemetry_thread = threading.Thread(
+                target=self._telemetry_loop,
+                name="colab-direct-telemetry",
+                daemon=True,
+            )
+            self._telemetry_thread.start()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+
+    def _cli_command_and_env(
+        self,
+        account_id: str,
+        *,
+        assign_retries: int = 3,
+        request_timeout: int = 70,
+    ) -> tuple[list[str], dict[str, str] | None]:
+        if self.config.use_wsl:
+            cmd = [
+                "wsl.exe",
+                "-d",
+                self.config.wsl_distro,
+                "--exec",
+                "env",
+                f"COLAB_CLI_REQUEST_TIMEOUT={request_timeout}",
+                f"COLAB_CLI_ASSIGN_RETRIES={assign_retries}",
+            ]
+            if account_id != "primary":
+                cmd.append(f"QWEN_COLAB_ACCOUNT={account_id}")
+            cmd.append(self.config.wsl_cli_path)
+            return cmd, None
+
+        env = {
+            **os.environ,
+            "COLAB_CLI_REQUEST_TIMEOUT": str(request_timeout),
+            "COLAB_CLI_ASSIGN_RETRIES": str(assign_retries),
+            "COLAB_PANEL_ROOT": str(self.config.data_root),
+            "QWEN_COLAB_ACCOUNT": account_id,
+        }
+        if self.config.master_key:
+            env["COLAB_PANEL_MASTER_KEY"] = self.config.master_key
+        acc = self.db.get_account(account_id)
+        if acc and acc.proxy_url:
+            env["HTTP_PROXY"] = acc.proxy_url
+            env["HTTPS_PROXY"] = acc.proxy_url
+        return [sys.executable, "-m", "colab_panel.cli_wrapper"], env
+
+    def _account_labels(self) -> dict[str, str]:
+        return {a.id: a.display_name for a in self.db.list_accounts()}
+
+    def list_workers(self, account_id: str | None = None) -> list[dict[str, Any]]:
+        labels = self._account_labels()
+        records = self.db.list_workers(account_id=account_id)
+        result: list[dict[str, Any]] = []
+        with self._lock:
+            for rec in records:
+                st = self._states.get(rec.id)
+                if st is None:
+                    st = WorkerRuntimeState(
+                        worker_id=rec.id,
+                        account_id=rec.account_id,
+                        session_name=rec.session_name,
+                        phase="stopped",
+                        requested_gpu=rec.requested_gpu,
+                        actual_gpu=rec.actual_gpu,
+                        high_mem=rec.high_mem,
+                        max_concurrency=rec.max_concurrency,
+                    )
+                    self._states[rec.id] = st
+                result.append(st.to_dict(record=rec, account_label=labels.get(rec.account_id, rec.account_id)))
+        return result
+
+    def get_worker_status(self, worker_id: str) -> dict[str, Any]:
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+        labels = self._account_labels()
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None:
+                st = WorkerRuntimeState(
+                    worker_id=rec.id,
+                    account_id=rec.account_id,
+                    session_name=rec.session_name,
+                    phase="stopped",
+                    requested_gpu=rec.requested_gpu,
+                    actual_gpu=rec.actual_gpu,
+                    high_mem=rec.high_mem,
+                    max_concurrency=rec.max_concurrency,
+                )
+                self._states[worker_id] = st
+            return st.to_dict(record=rec, account_label=labels.get(rec.account_id, rec.account_id))
+
+    def get_ready_pool_workers(self) -> list[WorkerRecord]:
+        """Return all ready, in-pool workers matching the active routing mode."""
+        routing_mode = self.db.get_routing_mode()
+        channel_account = self.db.get_channel_account()
+        ready: list[WorkerRecord] = []
+        with self._lock:
+            for rec in self.db.list_workers():
+                if not rec.in_pool:
+                    continue
+                if routing_mode == "single_account" and rec.account_id != channel_account:
+                    continue
+                st = self._states.get(rec.id)
+                if st is not None and st.phase == "ready":
+                    ready.append(rec)
+        return ready
+
+    def mark_worker_ready_for_test(self, worker_id: str) -> None:
+        """Internal helper for unit tests to mark a worker ready without invoking WSL."""
+        now = int(time.time())
+        with self._lock:
+            rec = self.db.get_worker(worker_id)
+            if rec is None:
+                raise KeyError(worker_id)
+            st = self._states.get(worker_id) or WorkerRuntimeState(
+                worker_id=rec.id,
+                account_id=rec.account_id,
+                session_name=rec.session_name,
+                requested_gpu=rec.requested_gpu,
+                max_concurrency=rec.max_concurrency,
+            )
+            st.phase = "ready"
+            st.busy = False
+            st.allocated_at = st.allocated_at or now
+            st.ready_at = now
+            st.message = "模型已就绪"
+            self._states[worker_id] = st
+        self.db.update_worker_runtime_meta(
+            worker_id,
+            desired_state="running",
+            last_phase="ready",
+            allocated_at=st.allocated_at,
+            ready_at=st.ready_at,
+        )
+
+    def mark_worker_offline(self, worker_id: str, reason: str) -> None:
+        """Called by the gateway when a routed worker is found unreachable/unassigned."""
+        became_offline = False
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None:
+                return
+            if st.phase == "ready":
+                st.phase = "offline"
+                st.telemetry = None
+                st.telemetry_at = None
+                st.error = reason
+                st.message = f"实例已离线：{reason}"
+                st.append_log(st.message)
+                became_offline = True
+        if became_offline:
+            self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="offline")
+        if became_offline and self._on_worker_offline is not None:
+            try:
+                self._on_worker_offline(worker_id)
+            except Exception:
+                pass
+
+    def record_tunnel_telemetry(self, worker_id: str, data: dict[str, Any]) -> None:
+        now = int(time.time())
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is not None:
+                st.telemetry = data
+                st.telemetry_at = now
+                st.updated_at = now
+
+    def launch_worker(
+        self,
+        account_id: str,
+        *,
+        gpu: str,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        high_mem: bool = False,
+        max_concurrency: int = 1,
+        in_pool: bool = True,
+    ) -> dict[str, Any]:
+        """Create and asynchronously start a new GPU worker on the given account."""
+        if gpu not in ALLOWED_GPUS:
+            raise ValueError(f"不支持的 GPU 类型：{gpu}")
+        account = self.db.get_account(account_id)
+        if account is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+
+        eff_idle = account.idle_minutes if idle_minutes is None else int(idle_minutes)
+        eff_keep_alive = account.keep_alive if keep_alive is None else bool(keep_alive)
+        eff_conc = int(max_concurrency)
+        self.db.update_account_prefs(
+            account_id,
+            idle_minutes=eff_idle,
+            keep_alive=eff_keep_alive,
+            preferred_gpu=gpu,
+        )
+
+        short = secrets.token_hex(4)
+        worker_id = f"w_{short}"
+        session_name = f"qwen4-{gpu.lower()}-{short}"
+
+        rec = self.db.create_worker(
+            worker_id=worker_id,
+            account_id=account_id,
+            session_name=session_name,
+            requested_gpu=gpu,
+            high_mem=high_mem,
+            idle_minutes=eff_idle,
+            keep_alive=eff_keep_alive,
+            max_concurrency=eff_conc,
+            in_pool=in_pool,
+        )
+        return self._begin_start_worker(rec, is_brand_new=True)
+
+    def hunt_worker(
+        self,
+        account_id: str,
+        *,
+        gpu: str,
+        interval_seconds: int = 30,
+        max_attempts: int = 0,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        high_mem: bool = False,
+        max_concurrency: int = 1,
+        in_pool: bool = True,
+        initial_delay_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        """Start an unlimited (default max_attempts=0) GPU sniping job with Bark push and 10m idle-release guard."""
+        if gpu not in ALLOWED_GPUS:
+            raise ValueError(f"不支持的 GPU 类型：{gpu}")
+        if not 10 <= int(interval_seconds) <= 600:
+            raise ValueError("抢卡重试间隔须在 10 到 600 秒之间。")
+        if not 0 <= int(max_attempts) <= 10000:
+            raise ValueError("最大重试次数须在 0 到 10000 之间。")
+        account = self.db.get_account(account_id)
+        if account is None:
+            raise KeyError(f"账号 {account_id} 不存在。")
+
+        eff_idle = account.idle_minutes if idle_minutes is None else int(idle_minutes)
+        if eff_idle <= 0:
+            eff_idle = 10
+        # Unless keep_alive is explicitly enabled, always enforce idle auto-release (default 10m) to prevent CU waste.
+        eff_keep_alive = bool(keep_alive) if keep_alive is not None else bool(account.keep_alive)
+        self.db.update_account_prefs(
+            account_id,
+            idle_minutes=eff_idle,
+            keep_alive=eff_keep_alive,
+            preferred_gpu=gpu,
+        )
+
+        short = secrets.token_hex(4)
+        worker_id = f"w_{short}"
+        session_name = f"qwen4-{gpu.lower()}-{short}"
+        rec = self.db.create_worker(
+            worker_id=worker_id,
+            account_id=account_id,
+            session_name=session_name,
+            requested_gpu=gpu,
+            high_mem=high_mem,
+            idle_minutes=eff_idle,
+            keep_alive=eff_keep_alive,
+            max_concurrency=int(max_concurrency),
+            in_pool=in_pool,
+        )
+        return self._begin_start_worker(
+            rec,
+            is_brand_new=True,
+            hunt=True,
+            hunt_interval=int(interval_seconds),
+            hunt_max_attempts=int(max_attempts),
+            initial_delay_seconds=float(initial_delay_seconds),
+        )
+
+    def cancel_hunt(self, worker_id: str) -> dict[str, Any]:
+        """Immediately cancel an active GPU sniping loop."""
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None:
+                raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+            if not st.hunting or st.hunt_cancel_event is None:
+                raise RuntimeError("该实例当前不在抢卡队列中。")
+            st.hunt_cancel_event.set()
+            st.message = "正在取消抢卡…"
+            st.append_log("用户请求取消抢卡，将在当前探测结束后立即停止。")
+        self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="stopped")
+        return self.get_worker_status(worker_id)
+
+    def restart_worker(self, worker_id: str) -> dict[str, Any]:
+        """Reconnect or re-allocate an existing stopped/failed/offline worker."""
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+        return self._begin_start_worker(rec, is_brand_new=False)
+
+    def _begin_start_worker(
+        self,
+        rec: WorkerRecord,
+        *,
+        is_brand_new: bool = False,
+        hunt: bool = False,
+        hunt_interval: int = 30,
+        hunt_max_attempts: int = 60,
+        initial_delay_seconds: float = 0.0,
+        initial_attempt: int = 0,
+        resumed: bool = False,
+    ) -> dict[str, Any]:
+        cancel_ev = threading.Event() if hunt else None
+        with self._lock:
+            st = self._states.get(rec.id)
+            if st is not None and st.busy:
+                raise RuntimeError(f"实例 {rec.id} 当前正在执行操作，请稍候。")
+            st = WorkerRuntimeState(
+                worker_id=rec.id,
+                account_id=rec.account_id,
+                session_name=rec.session_name,
+                phase="hunting" if hunt else "allocating",
+                requested_gpu=rec.requested_gpu,
+                actual_gpu=rec.actual_gpu if not is_brand_new else None,
+                high_mem=rec.high_mem,
+                max_concurrency=rec.max_concurrency,
+                started_at=int(time.time()),
+                busy=True,
+                hunting=hunt,
+                hunt_attempt=initial_attempt if hunt else 0,
+                hunt_max_attempts=hunt_max_attempts if hunt else 0,
+                hunt_interval_seconds=hunt_interval,
+                hunt_cancel_event=cancel_ev,
+            )
+            if hunt:
+                st.message = (
+                    f"热更新完成，继续抢卡 {rec.requested_gpu}（续接第 {initial_attempt} 次）…"
+                    if resumed
+                    else f"正在抢卡 {rec.requested_gpu}…"
+                )
+            else:
+                st.message = f"正在申请 {rec.requested_gpu}…"
+            st.append_log(st.message)
+            self._states[rec.id] = st
+
+        self.db.update_worker_runtime_meta(
+            rec.id,
+            desired_state="hunting" if hunt else "running",
+            last_phase="hunting" if hunt else "allocating",
+            hunt_interval_seconds=hunt_interval,
+            hunt_max_attempts=hunt_max_attempts if hunt else 0,
+            hunt_attempt=initial_attempt if hunt else 0,
+        )
+
+        thread = threading.Thread(
+            target=self._run_start_job,
+            args=(rec, is_brand_new, hunt, hunt_interval, hunt_max_attempts, cancel_ev, initial_delay_seconds, initial_attempt),
+            name=f"colab-start-{rec.id}",
+            daemon=True,
+        )
+        thread.start()
+        return self.get_worker_status(rec.id)
+
+    def _notify_bark(self, st: WorkerRuntimeState, title: str, body: str) -> None:
+        if self.notifier is None or not self.notifier.get_base_url():
+            return
+        ok, msg = self.notifier.send(title, body)
+        st.append_log(f"通知推送：{msg}" if ok else f"通知推送未送达：{msg}")
+
+    def _run_start_job(
+        self,
+        rec: WorkerRecord,
+        is_brand_new: bool = False,
+        hunt: bool = False,
+        hunt_interval: int = 30,
+        hunt_max_attempts: int = 60,
+        cancel_ev: threading.Event | None = None,
+        initial_delay_seconds: float = 0.0,
+        initial_attempt: int = 0,
+    ) -> None:
+        st = self._states[rec.id]
+        cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=3)
+        session = rec.session_name
+        created = False
+        account_label = self._account_labels().get(rec.account_id, rec.account_id)
+
+        try:
+            if hunt:
+                if initial_delay_seconds > 0:
+                    st.append_log(f"错峰排队等待 {initial_delay_seconds:.1f}s 后开始抢卡…")
+                    if cancel_ev is not None and cancel_ev.wait(initial_delay_seconds):
+                        if self._reloading.is_set():
+                            return
+                        with self._lock:
+                            st.hunting = False
+                            st.phase = "stopped"
+                            st.message = "已取消抢卡。"
+                            st.error = None
+                            st.append_log(st.message)
+                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                        return
+                # Auto-retry hunting loop using 0 internal retries per attempt for fast cancel/reporting.
+                hunt_cli, hunt_env = self._cli_command_and_env(
+                    rec.account_id,
+                    assign_retries=0,
+                    request_timeout=45,
+                )
+                alloc_cmd = [*hunt_cli, "new", "-s", session, "--gpu", rec.requested_gpu]
+                if rec.high_mem:
+                    alloc_cmd.append("--high-mem")
+
+                attempt = max(0, int(initial_attempt))
+                while True:
+                    if self._reloading.is_set():
+                        return
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        if self._reloading.is_set():
+                            return
+                        with self._lock:
+                            st.hunting = False
+                            st.phase = "stopped"
+                            st.message = f"已手动取消抢卡（共尝试 {attempt} 次）。"
+                            st.error = None
+                            st.append_log(st.message)
+                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                        return
+
+                    attempt += 1
+                    cap_str = f"/{hunt_max_attempts}" if hunt_max_attempts > 0 else ""
+                    with self._lock:
+                        st.hunt_attempt = attempt
+                        st.message = f"抢卡中：第 {attempt}{cap_str} 次申请 {rec.requested_gpu}…"
+                        st.append_log(st.message)
+                    self.db.update_worker_runtime_meta(rec.id, hunt_attempt=attempt)
+
+                    alloc_proc = subprocess.run(
+                        alloc_cmd,
+                        check=False,
+                        env=hunt_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=NO_WINDOW,
+                        timeout=65,
+                    )
+                    if alloc_proc.returncode == 0:
+                        created = True
+                        with self._lock:
+                            st.hunting = False
+                        st.append_log(f"第 {attempt} 次抢卡成功：会话 {session} 已分配 {rec.requested_gpu}。")
+                        self._notify_bark(
+                            st,
+                            f"抢卡成功 · {rec.requested_gpu}",
+                            f"账号 {account_label} 第 {attempt} 次已分配 {rec.requested_gpu}，正在自动加载模型。",
+                        )
+                        break
+
+                    reason = "HTTP 503 暂无可用卡" if "503" in alloc_proc.stdout else (
+                        alloc_proc.stdout.strip().splitlines()[-1] if alloc_proc.stdout.strip() else f"exit={alloc_proc.returncode}"
+                    )
+                    st.append_log(f"第 {attempt}{cap_str} 次未抢到（{reason[:120]}）。")
+
+                    if hunt_max_attempts > 0 and attempt >= hunt_max_attempts:
+                        raise RuntimeError(f"抢卡已达最大尝试次数（{hunt_max_attempts} 次），暂未分配到 {rec.requested_gpu}。")
+
+                    with self._lock:
+                        st.message = f"抢卡中（第 {attempt}{cap_str} 次未抢到），{hunt_interval} 秒后重试…"
+                    if cancel_ev is not None and cancel_ev.wait(timeout=hunt_interval):
+                        if self._reloading.is_set():
+                            return
+                        with self._lock:
+                            st.hunting = False
+                            st.phase = "stopped"
+                            st.message = f"已手动取消抢卡（共尝试 {attempt} 次）。"
+                            st.error = None
+                            st.append_log(st.message)
+                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                        return
+            else:
+                if is_brand_new:
+                    session_missing = True
+                else:
+                    status_proc = subprocess.run(
+                        [*cli, "status", "-s", session],
+                        check=False,
+                        env=cli_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=NO_WINDOW,
+                        timeout=90,
+                    )
+                    missing_marker = f"[colab] Session '{session}' not found."
+                    session_missing = status_proc.returncode == 1 and missing_marker in status_proc.stdout.splitlines()
+
+                    if status_proc.returncode != 0 and not session_missing:
+                        raise RuntimeError(status_proc.stdout.strip() or "无法确认当前 Colab 会话状态。")
+
+                if session_missing:
+                    alloc_cmd = [*cli, "new", "-s", session, "--gpu", rec.requested_gpu]
+                    if rec.high_mem:
+                        alloc_cmd.append("--high-mem")
+                    st.append_log(f"开始向 Google 申请 {rec.requested_gpu}（会话 {session}，最多重试 3 次）…")
+                    alloc_proc = subprocess.run(
+                        alloc_cmd,
+                        check=False,
+                        env=cli_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=NO_WINDOW,
+                        timeout=320,
+                    )
+                    for line in alloc_proc.stdout.splitlines():
+                        st.append_log(line)
+                    if alloc_proc.returncode != 0:
+                        if "503" in alloc_proc.stdout:
+                            raise RuntimeError(f"Google 当前无法分配 {rec.requested_gpu}（HTTP 503，可能暂无库存或受限）。")
+                        raise RuntimeError(
+                            alloc_proc.stdout.strip() or f"申请 {rec.requested_gpu} 失败（退出码 {alloc_proc.returncode}）。"
+                        )
+                    created = True
+                    st.append_log(f"会话 {session} 分配成功。")
+                else:
+                    st.append_log(f"复用已存在的会话 {session}。")
+
+            with self._lock:
+                st.allocated_at = int(time.time())
+                st.phase = "preparing"
+                st.message = "已连接到 GPU 运行时，正在检查硬件并准备模型…"
+            self.db.update_worker_runtime_meta(
+                rec.id,
+                desired_state="running",
+                last_phase="preparing",
+                allocated_at=st.allocated_at,
+            )
+
+            # Re-read latest worker prefs in case user toggled keep_alive during allocation.
+            latest = self.db.get_worker(rec.id) or rec
+            cache_url = ""
+            cache_token = ""
+            if self.bin_cache is not None and self.config.panel_public_url:
+                cache_url = f"{self.config.panel_public_url}/api/internal/bin-cache"
+                cache_token = self.bin_cache.issue_token()
+
+            tunnel_url = ""
+            tunnel_token = ""
+            if self.tunnel_hub is not None and self.config.panel_public_url:
+                ws_base = self.config.panel_public_url
+                if ws_base.startswith("https://"):
+                    ws_base = "wss://" + ws_base[len("https://") :]
+                elif ws_base.startswith("http://"):
+                    ws_base = "ws://" + ws_base[len("http://") :]
+                tunnel_url = f"{ws_base}/api/internal/worker-tunnel/{rec.id}"
+                tunnel_token = self.tunnel_hub.issue_token(rec.id)
+
+            bootstrap_code = build_remote_bootstrap_script(
+                requested_gpu=latest.requested_gpu,
+                idle_minutes=latest.idle_minutes,
+                keep_alive=latest.keep_alive,
+                max_concurrency=latest.max_concurrency,
+                bin_cache_url=cache_url,
+                bin_cache_token=cache_token,
+                tunnel_url=tunnel_url,
+                tunnel_token=tunnel_token,
+                verify_mode="fast",
+            )
+
+            if created and self.FRESH_SESSION_WARMUP_SECONDS > 0:
+                st.append_log(f"会话已分配，等待 Colab 内核初始化（{self.FRESH_SESSION_WARMUP_SECONDS:.0f}s）…")
+                time.sleep(self.FRESH_SESSION_WARMUP_SECONDS)
+
+            last_ret = 1
+            for exec_attempt in range(1, max(1, int(self.BOOTSTRAP_MAX_ATTEMPTS)) + 1):
+                if self._reloading.is_set():
+                    return
+                reached_ready = False
+                attempt_lines: list[str] = []
+                proc = subprocess.Popen(
+                    [*cli, "exec", "-s", session, "--timeout", "1800"],
+                    env=cli_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=NO_WINDOW,
+                )
+                assert proc.stdin is not None and proc.stdout is not None
+                try:
+                    proc.stdin.write(bootstrap_code)
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    attempt_lines.append(line)
+                    if line.startswith("COLABPANEL_HARDWARE "):
+                        hw = line[len("COLABPANEL_HARDWARE ") :].strip()
+                        with self._lock:
+                            st.actual_gpu = hw
+                            st.append_log(f"实际分配硬件：{hw}")
+                        try:
+                            self.db.update_worker(rec.id, actual_gpu=hw)
+                        except KeyError:
+                            pass
+                    elif line.startswith("COLABPANEL_STAGE "):
+                        stage = line[len("COLABPANEL_STAGE ") :].strip()
+                        with self._lock:
+                            if stage == "preparing":
+                                st.phase = "preparing"
+                                st.message = "正在编译 llama.cpp 并下载/校验 33.03 GB 权重…"
+                                st.append_log(st.message)
+                            elif stage == "loading":
+                                st.phase = "loading"
+                                st.message = "正在将模型加载到 GPU 显存…"
+                                st.append_log(st.message)
+                            elif stage == "ready":
+                                reached_ready = True
+                                st.phase = "ready"
+                                st.ready_at = int(time.time())
+                                st.message = "模型已就绪，已自动加入并发推理池。" if latest.in_pool else "模型已就绪（未加入并发池）。"
+                                st.append_log(st.message)
+                    elif line.startswith("COLABPANEL_REPLY "):
+                        payload_str = line[len("COLABPANEL_REPLY ") :].strip()
+                        try:
+                            payload = json.loads(payload_str)
+                            reply_text = str(payload.get("reply", "")).strip()
+                            with self._lock:
+                                st.reply_preview = reply_text
+                                st.append_log(f"模型自检回答：{reply_text[:120]}")
+                        except ValueError:
+                            st.append_log(line)
+                    elif line.startswith("COLABPANEL_POLICY "):
+                        st.append_log(f"空闲策略已生效：{line[len('COLABPANEL_POLICY ') :].strip()}")
+                    elif line.startswith("COLABPANEL_TUNNEL "):
+                        tstate = line[len("COLABPANEL_TUNNEL ") :].strip()
+                        st.append_log("高速直连隧道已建立（零子进程并行转发）。" if tstate == "connected" else "直连隧道连接中，暂由标准链路兜底。")
+                    elif line.startswith("COLABPANEL_MONITOR "):
+                        try:
+                            mon = json.loads(line[len("COLABPANEL_MONITOR ") :].strip())
+                            now_ts = int(time.time())
+                            with self._lock:
+                                st.telemetry = mon
+                                st.telemetry_at = now_ts
+                        except ValueError:
+                            pass
+                    else:
+                        st.append_log(line)
+
+                last_ret = proc.wait(timeout=1860)
+                if (
+                    last_ret == 0
+                    or reached_ready
+                    or (self.tunnel_hub is not None and self.tunnel_hub.is_connected(rec.id))
+                ):
+                    last_ret = 0
+                    break
+
+                if self._reloading.is_set():
+                    return
+
+                joined = "\n".join(attempt_lines)
+                if exec_attempt < self.BOOTSTRAP_MAX_ATTEMPTS and _is_transient_exec_output(joined):
+                    delay = self.BOOTSTRAP_RETRY_BACKOFFS[
+                        min(exec_attempt - 1, len(self.BOOTSTRAP_RETRY_BACKOFFS) - 1)
+                    ]
+                    msg = (
+                        f"Colab 内核连接临时中断，保留已分配的 {rec.requested_gpu}，"
+                        f"{delay:.0f}s 后自动重连继续部署（第 {exec_attempt + 1}/{self.BOOTSTRAP_MAX_ATTEMPTS} 次）…"
+                    )
+                    with self._lock:
+                        st.message = msg
+                        st.append_log(msg)
+                    time.sleep(delay)
+                    continue
+                break
+
+            if last_ret != 0:
+                raise RuntimeError(f"远端准备或模型加载失败（退出码 {last_ret}），请查看下方日志。")
+
+            with self._lock:
+                st.phase = "ready"
+                if st.ready_at is None:
+                    st.ready_at = int(time.time())
+                st.message = "模型已就绪并完成首次回答验证。"
+                st.error = None
+                st.busy = False
+                need_probe = st.telemetry is None
+                ready_hw = st.actual_gpu or rec.requested_gpu
+                ready_secs = (st.ready_at - st.allocated_at) if st.allocated_at else None
+            self.db.update_worker_runtime_meta(
+                rec.id,
+                desired_state="running",
+                last_phase="ready",
+                allocated_at=st.allocated_at,
+                ready_at=st.ready_at,
+            )
+
+            if hunt:
+                dur = f"，加载耗时 {ready_secs}s" if ready_secs is not None else ""
+                latest_w = self.db.get_worker(rec.id) or rec
+                policy_note = (
+                    "已开启持续在线，用完请手动停止。"
+                    if latest_w.keep_alive
+                    else f"{latest_w.idle_minutes} 分钟未使用将自动释放。"
+                )
+                self._notify_bark(
+                    st,
+                    f"模型已就绪 · {rec.requested_gpu}",
+                    f"账号 {account_label} · {ready_hw} 已就绪{dur}，可直接调用。{policy_note}",
+                )
+
+            # Only run fallback probe if inline telemetry wasn't emitted during bootstrap.
+            if need_probe:
+                try:
+                    self.probe_worker_telemetry(rec.id)
+                except Exception:
+                    pass
+
+        except Exception as exc:
+            if self._reloading.is_set():
+                return
+            if created:
+                st.append_log("首次启动未完成，正在自动释放刚申请的专用会话以防持续扣费…")
+                try:
+                    subprocess.run(
+                        [*cli, "stop", "-s", session],
+                        check=False,
+                        env=cli_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        creationflags=NO_WINDOW,
+                        timeout=60,
+                    )
+                    st.append_log("已发送自动释放请求。")
+                except Exception:
+                    st.append_log("自动释放未确认，请在面板核对实例状态。")
+            with self._lock:
+                st.phase = "failed"
+                st.error = str(exc)
+                st.message = str(exc)
+                st.append_log(f"失败：{exc}")
+            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="failed")
+        finally:
+            with self._lock:
+                st.hunting = False
+                st.hunt_cancel_event = None
+                st.busy = False
+                st.updated_at = int(time.time())
+
+    def stop_worker(self, worker_id: str) -> dict[str, Any]:
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None:
+                st = WorkerRuntimeState(
+                    worker_id=rec.id,
+                    account_id=rec.account_id,
+                    session_name=rec.session_name,
+                    requested_gpu=rec.requested_gpu,
+                    max_concurrency=rec.max_concurrency,
+                )
+                self._states[worker_id] = st
+            if st.busy:
+                raise RuntimeError(f"实例 {worker_id} 当前正在执行操作，请稍后再试。")
+            st.busy = True
+            st.phase = "stopping"
+            st.error = None
+            st.message = f"正在释放会话 {rec.session_name}…"
+            st.append_log(st.message)
+
+        thread = threading.Thread(
+            target=self._run_stop_job,
+            args=(rec,),
+            name=f"colab-stop-{rec.id}",
+            daemon=True,
+        )
+        thread.start()
+        return self.get_worker_status(worker_id)
+
+    def _run_stop_job(self, rec: WorkerRecord) -> None:
+        st = self._states[rec.id]
+        if self.tunnel_hub is not None:
+            self.tunnel_hub.close_worker_tunnel(rec.id)
+        cli, cli_env = self._cli_command_and_env(rec.account_id)
+        try:
+            proc = subprocess.run(
+                [*cli, "stop", "-s", rec.session_name],
+                check=False,
+                env=cli_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+                timeout=90,
+            )
+            for line in proc.stdout.splitlines():
+                st.append_log(line)
+            if proc.returncode != 0 and "not found" not in proc.stdout.lower():
+                raise RuntimeError(proc.stdout.strip() or f"停止失败（退出码 {proc.returncode}）。")
+            with self._lock:
+                st.phase = "stopped"
+                st.actual_gpu = None
+                st.telemetry = None
+                st.telemetry_at = None
+                st.reply_preview = None
+                st.message = "已释放此 GPU 运行时，请刷新核对 CU 消耗变化。"
+                st.error = None
+            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+        except Exception as exc:
+            with self._lock:
+                st.phase = "failed"
+                st.error = str(exc)
+                st.message = f"停止失败：{exc}"
+                st.append_log(st.message)
+        finally:
+            with self._lock:
+                st.hunting = False
+                st.hunt_cancel_event = None
+                st.busy = False
+                st.updated_at = int(time.time())
+
+    def stop_all_active(self) -> dict[str, int]:
+        """Cancel all active GPU hunting loops and stop all ready/offline GPU workers."""
+        cancelled = 0
+        stopped = 0
+        with self._lock:
+            states = list(self._states.values())
+        for st in states:
+            if st.hunting:
+                try:
+                    self.cancel_hunt(st.worker_id)
+                    cancelled += 1
+                except Exception:
+                    pass
+            elif not st.busy and st.phase in ("ready", "offline"):
+                try:
+                    self.stop_worker(st.worker_id)
+                    stopped += 1
+                except Exception:
+                    pass
+        return {"cancelled_hunts": cancelled, "stopping_workers": stopped}
+
+    def remove_worker_record(self, worker_id: str) -> None:
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is not None and (st.busy or st.phase == "ready"):
+                raise RuntimeError("请先停止运行中的 GPU 实例，再移除记录。")
+            self._states.pop(worker_id, None)
+        self.db.delete_worker(worker_id)
+
+    def update_worker_policy(
+        self,
+        worker_id: str,
+        *,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        in_pool: bool | None = None,
+        max_concurrency: int | None = None,
+    ) -> dict[str, Any]:
+        """Update per-worker idle/keep-alive/pool/concurrency settings and live-sync if running."""
+        updated = self.db.update_worker(
+            worker_id,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            in_pool=in_pool,
+            max_concurrency=max_concurrency,
+        )
+        synced_live = False
+        sync_note = "已保存实例策略。"
+
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is not None:
+                st.max_concurrency = updated.max_concurrency
+            can_sync = st is not None and not st.busy and st.phase == "ready"
+
+        if can_sync and (idle_minutes is not None or keep_alive is not None):
+            mode = (
+                "持续在线（已禁用自动释放）"
+                if updated.keep_alive
+                else f"空闲 {updated.idle_minutes} 分钟后自动释放"
+            )
+            if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
+                try:
+                    self.tunnel_hub.rpc(
+                        worker_id,
+                        "policy",
+                        {"idle_minutes": updated.idle_minutes, "keep_alive": updated.keep_alive},
+                        timeout_seconds=8.0,
+                    )
+                    synced_live = True
+                    sync_note = f"已通过直连隧道实时同步：{mode}。"
+                    if st is not None:
+                        st.append_log(sync_note)
+                except Exception:
+                    pass
+            if not synced_live:
+                cli, cli_env = self._cli_command_and_env(updated.account_id)
+                try:
+                    code = build_policy_update_script(
+                        idle_minutes=updated.idle_minutes,
+                        keep_alive=updated.keep_alive,
+                    )
+                    res = subprocess.run(
+                        [*cli, "exec", "-s", updated.session_name, "--timeout", "30"],
+                        check=False,
+                        env=cli_env,
+                        input=code,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=NO_WINDOW,
+                        timeout=35,
+                    )
+                    if res.returncode == 0 and "COLABPANEL_POLICY" in res.stdout:
+                        synced_live = True
+                        sync_note = f"已实时同步到运行中的 Colab 内核：{mode}。"
+                        if st is not None:
+                            st.append_log(sync_note)
+                except Exception:
+                    pass
+
+        return {
+            "worker": self.get_worker_status(worker_id),
+            "synced_live": synced_live,
+            "message": sync_note,
+        }
+
+    def update_account_policy(
+        self,
+        account_id: str,
+        *,
+        idle_minutes: int | None = None,
+        keep_alive: bool | None = None,
+        preferred_gpu: str | None = None,
+    ) -> dict[str, Any]:
+        """Update default per-account preferences (applied to newly launched workers)."""
+        updated = self.db.update_account_prefs(
+            account_id,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            preferred_gpu=preferred_gpu,
+        )
+        mode = "持续在线" if updated.keep_alive else f"空闲 {updated.idle_minutes} 分钟释放"
+        return {
+            "account_id": updated.id,
+            "idle_minutes": updated.idle_minutes,
+            "keep_alive": updated.keep_alive,
+            "preferred_gpu": updated.preferred_gpu,
+            "message": f"已保存账号默认策略（{mode}）。",
+        }
+
+    def probe_worker_telemetry(self, worker_id: str) -> dict[str, Any]:
+        """Collect non-intrusive GPU telemetry (VRAM, util%, temp, health, idle countdown)."""
+        rec = self.db.get_worker(worker_id)
+        if rec is None:
+            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None or st.phase != "ready":
+                raise RuntimeError("仅已就绪的 GPU 实例支持采集硬件监控。")
+            if st.busy:
+                raise RuntimeError("该实例当前正忙，请稍后刷新监控。")
+
+        parsed: dict[str, Any] | None = None
+        if self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id):
+            try:
+                parsed = self.tunnel_hub.rpc(worker_id, "monitor", timeout_seconds=10.0)
+            except Exception:
+                parsed = None
+
+        if parsed is None:
+            cli, cli_env = self._cli_command_and_env(rec.account_id)
+            proc = subprocess.run(
+                [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
+                check=False,
+                env=cli_env,
+                input=build_monitor_script(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=NO_WINDOW,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                if "not found" in proc.stdout.lower():
+                    self.mark_worker_offline(worker_id, "Colab 会话已释放或断开")
+                raise RuntimeError(proc.stdout.strip() or f"监控采集失败（退出码 {proc.returncode}）。")
+
+            for line in proc.stdout.splitlines():
+                if line.startswith("COLABPANEL_MONITOR "):
+                    parsed = json.loads(line[len("COLABPANEL_MONITOR ") :].strip())
+                    break
+            if parsed is None:
+                raise RuntimeError("未收到监控数据，请检查内核状态。")
+
+        now = int(time.time())
+        with self._lock:
+            st.telemetry = parsed
+            st.telemetry_at = now
+            st.updated_at = now
+        return {"worker": self.get_worker_status(worker_id), "telemetry": parsed, "sampled_at": now}
+
+    def _heartbeat_loop(self) -> None:
+        """Keep active keep_alive workers alive against Colab platform idle disconnect."""
+        while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
+            for rec in self.db.list_workers():
+                if not rec.keep_alive:
+                    continue
+                with self._lock:
+                    st = self._states.get(rec.id)
+                    if st is None or st.busy or st.phase != "ready":
+                        continue
+                cli, cli_env = self._cli_command_and_env(rec.account_id)
+                try:
+                    res = subprocess.run(
+                        [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
+                        check=False,
+                        env=cli_env,
+                        input=build_heartbeat_script(),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=NO_WINDOW,
+                        timeout=30,
+                    )
+                    if res.returncode == 0:
+                        st.append_log("持续在线心跳已确认。")
+                except Exception:
+                    pass

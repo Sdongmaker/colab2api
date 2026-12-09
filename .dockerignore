@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests
+.env
+.env.*
+data
+*.dpapi
+*.enc
+*.sqlite3
+oauth-client.json
+oauth-scopes.json
+ChromeProfile

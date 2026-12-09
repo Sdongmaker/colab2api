@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend (if added later)
+node_modules/
+frontend/dist/
+
+# Secrets, OAuth & local runtime state (NEVER commit)
+data/
+.env
+.env.*
+!.env.example
+*.dpapi
+*.enc
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+oauth-client.json
+oauth-scopes.json
+pending-google-url.txt
+setup-status.json
+channel-runtime.json
+quick-tunnel.yml
+drive-quota-project.txt
+ChromeProfile/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

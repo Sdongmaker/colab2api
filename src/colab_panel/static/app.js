@@ -1,0 +1,1479 @@
+(() => {
+  const state = {
+    accounts: [],
+    summary: null,
+    workers: [],
+    pool: null,
+    cluster: null,
+    clusterBarOpen: false,
+    selectedAccountId: "",
+    accountSearch: "",
+    selectedGpu: "A100",
+    workerFilter: "all", // all | current
+    activeTab: "instances", // instances | samples
+    expandedLogs: new Set(),
+    monitoringBusy: new Set(),
+    snapshotCache: {}, // accountId -> latest snapshot (enables 0ms instant switching)
+    channel: null,
+    notify: null,
+    snapshot: null,
+    oauthSession: null,
+    pollTimer: null,
+    clockTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  function showAlert(kind, msg) {
+    const el = $("globalAlert");
+    if (!msg) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.className = `alert alert-${kind}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  async function api(path, options = {}) {
+    const resp = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { detail: text };
+    }
+    if (resp.status === 401 && !path.startsWith("/api/auth/")) {
+      showAuthGate("会话已失效或需要重新输入访问密钥。");
+      throw new Error("需要面板访问密钥（HTTP 401）");
+    }
+    if (!resp.ok) {
+      const detail = data.detail;
+      const msg =
+        typeof detail === "object" && detail !== null
+          ? detail.message || JSON.stringify(detail)
+          : detail || `请求失败（HTTP ${resp.status}）`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制${label}`);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      showToast(`已复制${label}`);
+    }
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "—";
+    return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function fmtDuration(seconds) {
+    if (seconds == null || seconds < 0) return "—";
+    const s = Math.floor(seconds);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${m}m ${sec}s`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  }
+
+  function phaseMeta(phase, w = null) {
+    if (phase === "hunting") {
+      const cap = w && w.hunt_max_attempts > 0 ? `/${w.hunt_max_attempts}` : "";
+      const n = w ? w.hunt_attempt || 0 : 0;
+      return [`抢卡中 #${n}${cap}`, "pill-hunt"];
+    }
+    const map = {
+      idle: ["未启动", "pill-muted"],
+      reconnecting: ["热续接中", "pill-warn"],
+      allocating: ["申请 GPU 中", "pill-warn"],
+      preparing: ["编译下载中", "pill-warn"],
+      loading: ["加载显存中", "pill-warn"],
+      ready: ["已就绪", "pill-ok"],
+      stopping: ["释放中", "pill-warn"],
+      stopped: ["已停止", "pill-muted"],
+      offline: ["已离线", "pill-err"],
+      failed: ["失败", "pill-err"],
+    };
+    return map[phase] || [phase, "pill-muted"];
+  }
+
+  function renderAccounts() {
+    const list = $("accountList");
+    list.innerHTML = "";
+    const chSelect = $("channelAccountSelect");
+    chSelect.innerHTML = "";
+
+    $("accountCountTitle").textContent = `Google 账号 (${state.accounts.length})`;
+    $("accountSearchInput").classList.toggle("hidden", state.accounts.length < 4);
+
+    if (state.summary) {
+      const bal = Number(state.summary.total_balance_cu || 0).toFixed(2);
+      const rate = Number(state.summary.total_rate_hourly || 0).toFixed(2);
+      const rateCls = Number(state.summary.total_rate_hourly || 0) > 0 ? "burn" : "";
+      $("accountsSummaryBar").innerHTML =
+        `总余额 <strong>${bal} CU</strong> · 总消耗 <strong class="${rateCls}">${rate}/h</strong>`;
+    }
+
+    const q = state.accountSearch.trim().toLowerCase();
+    for (const acc of state.accounts) {
+      const opt = document.createElement("option");
+      opt.value = acc.id;
+      opt.textContent = acc.display_name || acc.label;
+      if (state.channel && state.channel.active_account_id === acc.id) opt.selected = true;
+      chSelect.appendChild(opt);
+
+      const display = acc.display_name || acc.label;
+      if (q && !display.toLowerCase().includes(q) && !acc.label.toLowerCase().includes(q)) {
+        continue;
+      }
+
+      const li = document.createElement("li");
+      li.className = "account-item" + (acc.id === state.selectedAccountId ? " active" : "");
+
+      const top = document.createElement("div");
+      top.className = "account-row-top";
+
+      const name = document.createElement("div");
+      name.className = "account-name";
+      name.textContent = display;
+      name.title = acc.alias ? `${acc.alias} (${acc.label})` : acc.label;
+      top.appendChild(name);
+
+      const cu = document.createElement("span");
+      const hasBal = acc.last_balance != null;
+      cu.className = "account-cu" + (!hasBal || Number(acc.last_balance) <= 0 ? " zero" : "");
+      cu.textContent = hasBal ? `${Number(acc.last_balance).toFixed(0)} CU` : "—";
+      top.appendChild(cu);
+      li.appendChild(top);
+
+      const sub = document.createElement("div");
+      sub.className = "account-row-sub";
+
+      const tags = document.createElement("div");
+      tags.className = "account-tags";
+      if (acc.alias) {
+        const em = document.createElement("span");
+        em.className = "account-email-sub";
+        em.textContent = acc.label;
+        tags.appendChild(em);
+      }
+      if (acc.ready_workers > 0) {
+        const t = document.createElement("span");
+        t.className = "mini-tag tag-ready";
+        t.textContent = `${acc.ready_workers} 卡就绪`;
+        tags.appendChild(t);
+      } else if (acc.hunting_workers > 0) {
+        const t = document.createElement("span");
+        t.className = "mini-tag tag-hunt";
+        t.textContent = "抢卡中";
+        tags.appendChild(t);
+      } else if (acc.active_workers > 0) {
+        const t = document.createElement("span");
+        t.className = "mini-tag tag-warn";
+        t.textContent = "启动中";
+        tags.appendChild(t);
+      }
+      if (acc.last_rate != null && Number(acc.last_rate) > 0) {
+        const t = document.createElement("span");
+        t.className = "mini-tag tag-burn";
+        t.textContent = `${Number(acc.last_rate).toFixed(2)}/h`;
+        tags.appendChild(t);
+      }
+      if (acc.has_proxy) {
+        const t = document.createElement("span");
+        t.className = "mini-tag";
+        t.textContent = "代理";
+        t.title = acc.proxy_masked || "已配置独立出口代理";
+        tags.appendChild(t);
+      }
+      if (!acc.has_grant) {
+        const t = document.createElement("span");
+        t.className = "mini-tag";
+        t.textContent = "未授权";
+        tags.appendChild(t);
+      }
+      sub.appendChild(tags);
+
+      const acts = document.createElement("div");
+      acts.className = "account-hover-acts";
+
+      const proxyBtn = document.createElement("button");
+      proxyBtn.className = "btn-remove";
+      proxyBtn.type = "button";
+      proxyBtn.textContent = "IP";
+      proxyBtn.title = acc.has_proxy ? `出口代理：${acc.proxy_masked}（点击修改）` : "设置独立出口代理";
+      proxyBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const nextProxy = prompt(
+          `为 ${acc.label} 设置独立出口代理（http:// 或 socks5://，留空清除）：`,
+          acc.has_proxy ? "" : ""
+        );
+        if (nextProxy === null) return;
+        try {
+          const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}/proxy`, {
+            method: "PUT",
+            body: JSON.stringify({ proxy_url: nextProxy.trim() }),
+          });
+          state.accounts = res.accounts;
+          state.summary = res.summary;
+          renderAccounts();
+          showToast(res.account.has_proxy ? "已更新账号出口代理" : "已清除账号出口代理");
+        } catch (err) {
+          showAlert("err", err.message);
+        }
+      });
+      acts.appendChild(proxyBtn);
+
+      const editBtn = document.createElement("button");
+      editBtn.className = "btn-remove";
+      editBtn.type = "button";
+      editBtn.textContent = "✎";
+      editBtn.title = "设置备注名";
+      editBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const nextAlias = prompt(`为 ${acc.label} 设置简短备注（留空恢复邮箱）：`, acc.alias || "");
+        if (nextAlias === null) return;
+        try {
+          const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}/alias`, {
+            method: "PUT",
+            body: JSON.stringify({ alias: nextAlias }),
+          });
+          state.accounts = res.accounts;
+          state.summary = res.summary;
+          renderAccounts();
+          if (state.selectedAccountId === acc.id && state.snapshot) {
+            $("currentAccountTitle").textContent = res.account.display_name;
+          }
+          showToast("备注已更新");
+        } catch (err) {
+          showAlert("err", err.message);
+        }
+      });
+      acts.appendChild(editBtn);
+
+      const rm = document.createElement("button");
+      rm.className = "btn-remove";
+      rm.type = "button";
+      rm.textContent = "✕";
+      rm.title = "移除账号";
+      rm.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (!confirm(`确定移除账号 ${display} 吗？`)) return;
+        try {
+          const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
+          delete state.snapshotCache[acc.id];
+          state.accounts = res.accounts;
+          state.workers = res.workers;
+          state.pool = res.pool;
+          state.channel = res.channel;
+          if (state.selectedAccountId === acc.id) {
+            state.selectedAccountId = state.accounts[0]?.id || "";
+          }
+          renderAll();
+          if (state.selectedAccountId) {
+            await selectAccount(state.selectedAccountId);
+          } else {
+            state.snapshot = null;
+            $("currentAccountTitle").textContent = "尚未添加账号";
+            $("sampleMeta").textContent = "请点击左侧「+ 添加」授权 Google 账号";
+          }
+          showToast("已移除账号");
+        } catch (err) {
+          showAlert("err", err.message);
+        }
+      });
+      acts.appendChild(rm);
+      sub.appendChild(acts);
+      li.appendChild(sub);
+
+      li.addEventListener("click", () => selectAccount(acc.id));
+      list.appendChild(li);
+    }
+  }
+
+  async function selectAccount(accountId) {
+    if (!accountId) return;
+    const changed = state.selectedAccountId !== accountId;
+    state.selectedAccountId = accountId;
+    renderAccounts();
+    if (changed) renderWorkers();
+
+    // 0ms optimistic switch using cached snapshot, then silently refresh live data!
+    const cached = state.snapshotCache[accountId];
+    if (cached) {
+      state.snapshot = cached;
+      renderSnapshot();
+      $("sampleMeta").textContent = `采样于 ${fmtTime(cached.sampled_at)} · 正在同步最新数据…`;
+    }
+    await refreshSnapshot(true);
+  }
+
+  function renderPoolStrip() {
+    const pool = state.pool || {
+      ready_workers_count: 0,
+      direct_workers_count: 0,
+      total_capacity: 0,
+      active_in_flight: 0,
+      queued_requests: 0,
+      total_requests: 0,
+    };
+    $("poolReadyCount").textContent = String(pool.ready_workers_count);
+    $("poolDirectCount").textContent = String(pool.direct_workers_count || 0);
+    $("poolConcurrency").textContent = `${pool.active_in_flight}/${pool.total_capacity}`;
+    $("poolQueued").textContent = String(pool.queued_requests);
+    $("poolTotalReq").textContent = String(pool.total_requests);
+    $("globalDot").classList.toggle("live", pool.ready_workers_count > 0);
+  }
+
+  function renderCluster() {
+    const c = state.cluster;
+    if (!c) return;
+    const bar = $("clusterBar");
+    const open = state.clusterBarOpen || Boolean(c.enabled);
+    bar.classList.toggle("hidden", !open);
+    $("toggleClusterBarBtn").textContent = c.enabled
+      ? `集群 ${c.active_replicas}/${c.target_replicas}`
+      : open
+      ? "集群编排 ▴"
+      : "集群编排 ▾";
+
+    const pill = $("clusterStatusPill");
+    const toggleBtn = $("clusterToggleBtn");
+    if (c.enabled) {
+      pill.className = "pill pill-hunt";
+      pill.textContent = `自动补位中 ${c.ready_replicas}/${c.target_replicas}`;
+      toggleBtn.textContent = "停止集群补位";
+      toggleBtn.className = "btn btn-xs btn-danger";
+    } else {
+      pill.className = "pill pill-muted";
+      pill.textContent = "未开启";
+      toggleBtn.textContent = "开启集群补位";
+      toggleBtn.className = "btn btn-xs btn-hunt";
+    }
+
+    if (document.activeElement !== $("clusterTargetInput")) {
+      $("clusterTargetInput").value = String(c.target_replicas || 8);
+    }
+    if (document.activeElement !== $("clusterMaxPerAccInput")) {
+      $("clusterMaxPerAccInput").value = String(c.max_per_account || 2);
+    }
+    if (document.activeElement !== $("clusterConcInput")) {
+      $("clusterConcInput").value = String(c.max_concurrency || 1);
+    }
+    const gpuVal = (c.gpu_priority || ["A100", "H100"]).join(",");
+    const sel = $("clusterGpuSelect");
+    if (document.activeElement !== sel && Array.from(sel.options).some((o) => o.value === gpuVal)) {
+      sel.value = gpuVal;
+    }
+
+    const parts = [
+      `就绪 ${c.ready_replicas} · 抢卡 ${c.hunting_replicas} · 启动中 ${c.starting_replicas}`,
+      `可用账号 ${c.eligible_accounts}（可承载上限 ${c.max_cluster_capacity} 卡）`,
+    ];
+    if (c.last_action) parts.push(c.last_action);
+    $("clusterSummaryText").textContent = parts.join(" · ");
+  }
+
+  function renderChannel() {
+    const ch = state.channel;
+    if (!ch) return;
+    const badge = $("channelBadge");
+    const btn = $("toggleChannelBtn");
+    const urlText = $("channelUrlText");
+    const copyUrlBtn = $("copyUrlBtn");
+
+    if (ch.direct_mode && ch.public_url) {
+      badge.className = "pill pill-ok";
+      badge.textContent = "已就绪 · 内网直连";
+      btn.classList.add("hidden");
+      urlText.textContent = ch.public_url;
+      urlText.title = ch.public_url;
+      copyUrlBtn.disabled = false;
+    } else if (ch.state === "open" && ch.public_url) {
+      btn.classList.remove("hidden");
+      badge.className = "pill pill-ok";
+      badge.textContent = ch.provider === "localhost_run" ? "已开启 · 备用隧道" : "已开启";
+      btn.textContent = "关闭公网渠道";
+      btn.className = "btn btn-sm btn-danger btn-block";
+      urlText.textContent = ch.public_url;
+      urlText.title = ch.public_url;
+      copyUrlBtn.disabled = false;
+    } else if (ch.state === "starting") {
+      btn.classList.remove("hidden");
+      badge.className = "pill pill-warn";
+      badge.textContent = "启动中";
+      btn.textContent = "正在启动…";
+      urlText.textContent = "建立隧道中…";
+      copyUrlBtn.disabled = true;
+    } else {
+      btn.classList.remove("hidden");
+      badge.className = "pill pill-muted";
+      badge.textContent = "未开启";
+      btn.textContent = "开启公网渠道";
+      btn.className = "btn btn-sm btn-accent btn-block";
+      urlText.textContent = "未开启";
+      urlText.title = "";
+      copyUrlBtn.disabled = true;
+    }
+
+    const mode = ch.routing_mode || "pool";
+    $("modePoolBtn").classList.toggle("active", mode === "pool");
+    $("modeSingleBtn").classList.toggle("active", mode === "single_account");
+    $("singleAccountWrap").classList.toggle("hidden", mode !== "single_account");
+    $("channelAccountSelect").value = ch.active_account_id;
+    $("channelKeyText").textContent = ch.key_masked || "—";
+    $("channelModelText").textContent = ch.model_alias || "qwen4-ja-fixed";
+    const newApiLink = $("newApiLink");
+    if (ch.new_api_url) {
+      newApiLink.href = ch.new_api_url;
+      newApiLink.classList.remove("hidden");
+    } else {
+      newApiLink.classList.add("hidden");
+    }
+  }
+
+  function renderPolicy(policy) {
+    if (!policy) return;
+    $("idleMinutesInput").value = policy.idle_minutes;
+    const btn = $("keepAliveBtn");
+    const on = Boolean(policy.keep_alive);
+    btn.classList.toggle("is-on", on);
+    btn.setAttribute("aria-pressed", String(on));
+    btn.textContent = on ? "持续在线：开" : `空闲 ${policy.idle_minutes}m 释放`;
+    $("idleMinutesInput").disabled = on;
+  }
+
+  function renderGpuPills(gpuOptions, preferredGpu) {
+    const wrap = $("gpuPills");
+    wrap.innerHTML = "";
+    if (!gpuOptions || gpuOptions.length === 0) {
+      wrap.innerHTML = `<span class="muted small">暂无可选卡型</span>`;
+      $("launchWorkerBtn").disabled = true;
+      $("huntWorkerBtn").disabled = true;
+      $("gpuHint").textContent = "";
+      return;
+    }
+    $("launchWorkerBtn").disabled = false;
+    $("huntWorkerBtn").disabled = false;
+    const validNames = gpuOptions.filter((g) => g.selectable).map((g) => g.name);
+    if (!validNames.includes(state.selectedGpu)) {
+      state.selectedGpu = validNames.includes(preferredGpu) ? preferredGpu : validNames[0] || gpuOptions[0].name;
+    }
+
+    for (const g of gpuOptions) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className =
+        "gpu-pill" +
+        (g.name === state.selectedGpu ? " active" : "") +
+        (g.fit === "warning" ? " warn-pill" : "");
+      b.disabled = !g.selectable;
+      b.innerHTML = `<span>${g.name}</span><span class="vram-sub">${g.vram}</span>`;
+      b.addEventListener("click", () => {
+        state.selectedGpu = g.name;
+        renderGpuPills(gpuOptions, preferredGpu);
+      });
+      wrap.appendChild(b);
+    }
+
+    const chosen = gpuOptions.find((g) => g.name === state.selectedGpu);
+    const hint = $("gpuHint");
+    if (chosen) {
+      hint.className = chosen.fit === "warning" ? "launch-hint warn" : "launch-hint";
+      hint.textContent = chosen.note;
+    }
+  }
+
+  function renderTelemetryStrip(w) {
+    if (w.phase !== "ready") return "";
+    const t = w.telemetry;
+    const usedGb = t && t.vram_used_mb != null ? (t.vram_used_mb / 1024).toFixed(1) : null;
+    const totalGb = t && t.vram_total_mb != null ? (t.vram_total_mb / 1024).toFixed(1) : null;
+    const pct =
+      t && t.vram_used_mb != null && t.vram_total_mb > 0
+        ? Math.min(100, Math.round((t.vram_used_mb / t.vram_total_mb) * 100))
+        : 0;
+    const fillCls = pct >= 92 ? "crit" : pct >= 80 ? "high" : "";
+
+    const utilText = t && t.gpu_util_pct != null ? `${t.gpu_util_pct}%` : "—";
+    const tempText = t && t.temp_c != null ? `${t.temp_c}°C` : "—";
+    const healthHtml =
+      t == null
+        ? `<span class="muted">待采集</span>`
+        : t.model_ready
+        ? `<span class="pill pill-ok">推理服务正常</span>`
+        : `<span class="pill pill-err">服务异常</span>`;
+
+    let idleText = w.keep_alive ? "持续在线（防断连）" : `空闲 ${w.idle_minutes}m 释放`;
+    if (t && t.idle_status) {
+      if (t.idle_status.keep_alive) {
+        idleText = "持续在线（已同步）";
+      } else if (t.idle_status.remaining_seconds != null) {
+        idleText = `剩余空闲 ${fmtDuration(t.idle_status.remaining_seconds)}`;
+      }
+    }
+
+    const vramLabel = usedGb && totalGb ? `${usedGb} / ${totalGb} GB (${pct}%)` : "待采集";
+    const latency = w.avg_latency_ms != null ? `${(w.avg_latency_ms / 1000).toFixed(1)}s` : "—";
+
+    return `
+      <div class="monitor-strip">
+        <div class="mon-cell">
+          <div class="mon-label"><span>显存 VRAM</span><strong>${vramLabel}</strong></div>
+          <div class="vram-bar"><div class="vram-fill ${fillCls}" style="width:${pct}%"></div></div>
+        </div>
+        <div class="mon-cell">
+          <div class="mon-label"><span>GPU 负载 / 温度</span></div>
+          <div class="mon-val">${utilText} · ${tempText}</div>
+        </div>
+        <div class="mon-cell">
+          <div class="mon-label"><span>并发 / 处理 / 均耗</span></div>
+          <div class="mon-val">${w.in_flight}/${w.max_concurrency} · ${w.served_requests}次 · ${latency}</div>
+        </div>
+        <div class="mon-cell">
+          <div class="mon-label"><span>健康 / 释放策略</span></div>
+          <div class="mon-val">${healthHtml} <span class="muted small">${idleText}</span></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWorkers() {
+    const container = $("workersContainer");
+    const filtered =
+      state.workerFilter === "all"
+        ? state.workers
+        : state.workers.filter((w) => w.account_id === state.selectedAccountId);
+
+    $("filterAllBtn").classList.toggle("active", state.workerFilter === "all");
+    $("filterCurrentBtn").classList.toggle("active", state.workerFilter === "current");
+
+    const hasStoppable = state.workers.some((w) => w.hunting || w.phase === "ready");
+    $("stopAllBtn").classList.toggle("hidden", !hasStoppable);
+
+    container.innerHTML = "";
+    if (filtered.length === 0) {
+      container.innerHTML = `<div class="empty-state">暂无受管 GPU 实例，点击上方「+ 启动 GPU」即可开始。</div>`;
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const w of filtered) {
+      const [phaseLabel, phaseCls] = phaseMeta(w.phase, w);
+      const card = document.createElement("div");
+      card.className =
+        "worker-card" +
+        (w.phase === "ready" ? " is-ready" : "") +
+        (w.phase === "failed" || w.phase === "offline" ? " is-error" : "");
+
+      const logOpen = state.expandedLogs.has(w.id) || w.busy || w.phase === "failed";
+      const canRestart = !w.busy && ["stopped", "failed", "offline", "idle"].includes(w.phase);
+      const canStop = !w.busy && ["ready", "offline"].includes(w.phase);
+      const canCancelHunt = Boolean(w.hunting);
+      const canMonitor = !w.busy && w.phase === "ready" && !state.monitoringBusy.has(w.id);
+      const canRemove = !w.busy && w.phase !== "ready";
+      const uptime = w.allocated_at && w.phase === "ready" ? `运行 ${fmtDuration(nowSec - w.allocated_at)}` : "";
+      const transportBadge =
+        w.phase === "ready"
+          ? w.transport === "direct_ws"
+            ? `<span class="pill pill-direct" title="直连 WebSocket 隧道">${
+                w.tunnel_rtt_ms != null ? `直连 ${Math.round(w.tunnel_rtt_ms)}ms` : "直连"
+              }</span>`
+            : `<span class="pill pill-muted" title="标准 CLI 转发">标准链路</span>`
+          : "";
+
+      card.innerHTML = `
+        <div class="worker-head">
+          <div class="worker-id-group">
+            <span class="worker-gpu-tag">${w.requested_gpu}${w.high_mem ? " HM" : ""}</span>
+            <span class="pill ${phaseCls}">${phaseLabel}</span>
+            ${transportBadge}
+            <span class="worker-code">${w.id}</span>
+            <span class="pill pill-muted">${w.account_label}</span>
+            ${uptime ? `<span class="muted small">${uptime}</span>` : ""}
+          </div>
+          <div class="worker-btns">
+            <button class="btn btn-xs btn-pool ${w.in_pool ? "is-on" : ""}" data-act="pool" type="button">
+              ${w.in_pool ? "池内" : "池外"}
+            </button>
+            <button class="btn btn-xs btn-keepalive ${w.keep_alive ? "is-on" : ""}" data-act="keepalive" type="button">
+              ${w.keep_alive ? "持续在线" : `空闲 ${w.idle_minutes}m`}
+            </button>
+            ${canCancelHunt ? `<button class="btn btn-xs btn-danger" data-act="cancel-hunt" type="button">取消抢卡</button>` : ""}
+            ${w.phase === "ready" ? `<button class="btn btn-xs btn-secondary" data-act="monitor" type="button" ${canMonitor ? "" : "disabled"}>${state.monitoringBusy.has(w.id) ? "采集中…" : "刷新监控"}</button>` : ""}
+            ${canRestart ? `<button class="btn btn-xs btn-primary" data-act="restart" type="button">重连/启动</button>` : ""}
+            ${canStop ? `<button class="btn btn-xs btn-danger" data-act="stop" type="button">停止</button>` : ""}
+            <button class="btn btn-xs btn-ghost" data-act="logs" type="button">${logOpen ? "收起日志" : "日志"}</button>
+            ${canRemove ? `<button class="btn btn-xs btn-ghost" data-act="remove" type="button">移除</button>` : ""}
+          </div>
+        </div>
+        ${renderTelemetryStrip(w)}
+        <div class="worker-sub">
+          <span>硬件：<strong>${w.phase === "ready" || w.busy ? (w.actual_gpu || "待分配") : "已释放"}</strong></span>
+          <span>状态：<strong>${w.message || "—"}</strong></span>
+          ${w.phase === "ready" && w.telemetry_at ? `<span>监控更新：${fmtTime(w.telemetry_at)}</span>` : ""}
+        </div>
+        ${w.reply_preview ? `<div class="worker-reply">自检回答：${w.reply_preview}</div>` : ""}
+        ${logOpen ? `<pre class="log-box">${(w.logs && w.logs.length ? w.logs.join("\n") : "暂无日志").replace(/</g, "&lt;")}</pre>` : ""}
+      `;
+
+      card.querySelector('[data-act="pool"]').addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/workers/${encodeURIComponent(w.id)}/policy`, {
+            method: "PUT",
+            body: JSON.stringify({ in_pool: !w.in_pool }),
+          });
+          state.workers = res.workers;
+          state.pool = res.pool;
+          renderPoolStrip();
+          renderWorkers();
+          showToast(w.in_pool ? `${w.id} 已移出并发池` : `${w.id} 已加入并发池`);
+        } catch (err) {
+          showAlert("err", err.message);
+        }
+      });
+
+      card.querySelector('[data-act="keepalive"]').addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/workers/${encodeURIComponent(w.id)}/policy`, {
+            method: "PUT",
+            body: JSON.stringify({ keep_alive: !w.keep_alive }),
+          });
+          state.workers = res.workers;
+          state.pool = res.pool;
+          renderPoolStrip();
+          renderWorkers();
+          showToast(res.message);
+        } catch (err) {
+          showAlert("err", err.message);
+        }
+      });
+
+      const cancelHuntBtn = card.querySelector('[data-act="cancel-hunt"]');
+      if (cancelHuntBtn) {
+        cancelHuntBtn.addEventListener("click", async () => {
+          try {
+            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/cancel-hunt`, { method: "POST" });
+            state.workers = res.workers;
+            state.pool = res.pool;
+            state.accounts = res.accounts;
+            renderAll();
+            showToast(`已请求取消抢卡 ${w.id}`);
+          } catch (err) {
+            showAlert("err", err.message);
+          }
+        });
+      }
+
+      const monBtn = card.querySelector('[data-act="monitor"]');
+      if (monBtn) {
+        monBtn.addEventListener("click", () => probeWorkerMonitor(w.id));
+      }
+
+      const restartBtn = card.querySelector('[data-act="restart"]');
+      if (restartBtn) {
+        restartBtn.addEventListener("click", async () => {
+          try {
+            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/restart`, { method: "POST" });
+            state.workers = res.workers;
+            state.pool = res.pool;
+            state.accounts = res.accounts;
+            state.expandedLogs.add(w.id);
+            renderAll();
+            showToast(`已重新启动 ${w.id}`);
+          } catch (err) {
+            showAlert("err", err.message);
+          }
+        });
+      }
+
+      const stopBtn = card.querySelector('[data-act="stop"]');
+      if (stopBtn) {
+        stopBtn.addEventListener("click", async () => {
+          if (!confirm(`确定停止并释放 ${w.id}（${w.session_name}）吗？`)) return;
+          try {
+            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/stop`, { method: "POST" });
+            state.workers = res.workers;
+            state.pool = res.pool;
+            state.accounts = res.accounts;
+            renderAll();
+            showToast(`已请求释放 ${w.id}`);
+          } catch (err) {
+            showAlert("err", err.message);
+          }
+        });
+      }
+
+      card.querySelector('[data-act="logs"]').addEventListener("click", () => {
+        if (state.expandedLogs.has(w.id)) state.expandedLogs.delete(w.id);
+        else state.expandedLogs.add(w.id);
+        renderWorkers();
+      });
+
+      const rmBtn = card.querySelector('[data-act="remove"]');
+      if (rmBtn) {
+        rmBtn.addEventListener("click", async () => {
+          try {
+            const res = await api(`/api/workers/${encodeURIComponent(w.id)}`, { method: "DELETE" });
+            state.workers = res.workers;
+            state.pool = res.pool;
+            state.accounts = res.accounts;
+            state.expandedLogs.delete(w.id);
+            renderAll();
+            showToast(`已移除 ${w.id}`);
+          } catch (err) {
+            showAlert("err", err.message);
+          }
+        });
+      }
+
+      container.appendChild(card);
+    }
+  }
+
+  async function probeWorkerMonitor(workerId) {
+    state.monitoringBusy.add(workerId);
+    renderWorkers();
+    try {
+      const res = await api(`/api/workers/${encodeURIComponent(workerId)}/monitor`, { method: "POST" });
+      state.workers = res.workers;
+      state.pool = res.pool;
+      showToast(`已刷新 ${workerId} 监控数据`);
+    } catch (err) {
+      showAlert("err", err.message);
+    } finally {
+      state.monitoringBusy.delete(workerId);
+      renderPoolStrip();
+      renderWorkers();
+    }
+  }
+
+  function renderTabs() {
+    const instCount = state.snapshot?.instances?.length || 0;
+    const sampleCount = state.snapshot?.samples?.length || 0;
+    $("tabInstancesBtn").textContent = `Google 实时实例 (${instCount})`;
+    $("tabSamplesBtn").textContent = `近期积分采样 (${sampleCount})`;
+    $("tabInstancesBtn").classList.toggle("active", state.activeTab === "instances");
+    $("tabSamplesBtn").classList.toggle("active", state.activeTab === "samples");
+    $("tabInstancesPanel").classList.toggle("hidden", state.activeTab !== "instances");
+    $("tabSamplesPanel").classList.toggle("hidden", state.activeTab !== "samples");
+  }
+
+  function renderInstances() {
+    const snap = state.snapshot;
+    const tbody = $("instancesBody");
+    tbody.innerHTML = "";
+    if (!snap || !snap.instances || snap.instances.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-cell">当前账号无活动实例</td></tr>`;
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const inst of snap.instances) {
+      const tr = document.createElement("tr");
+      const elapsed = Math.max(0, nowSec - inst.started_at);
+      const badge = inst.is_dedicated_session
+        ? `<span class="pill pill-ok">${inst.session_name || "本项目受管"}</span>`
+        : `<span class="pill pill-muted">外部实例</span>`;
+      const timePrefix = inst.time_source === "created" ? "已运行" : "已观测";
+      tr.innerHTML = `
+        <td><strong>${inst.accelerator}</strong></td>
+        <td>${inst.machine_shape}</td>
+        <td>${badge}</td>
+        <td>${timePrefix} ${fmtDuration(elapsed)}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderSamples(samples) {
+    const tbody = $("samplesBody");
+    tbody.innerHTML = "";
+    if (!samples || samples.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无采样记录</td></tr>`;
+      return;
+    }
+    for (const s of samples) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${fmtTime(s.at)}</td>
+        <td>${Number(s.balance).toFixed(2)}</td>
+        <td>${Number(s.rate).toFixed(2)}</td>
+        <td>${s.count}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderSnapshot() {
+    const snap = state.snapshot;
+    if (!snap) return;
+
+    const accObj = state.accounts.find((a) => a.id === snap.account_id);
+    $("currentAccountTitle").textContent = (accObj && accObj.display_name) || snap.account_label || snap.account_id;
+    if (snap.ok) {
+      $("sampleMeta").textContent = `采样于 ${fmtTime(snap.sampled_at)}`;
+      showAlert(null, "");
+    } else {
+      const cachedTime = snap.sampled_at ? `缓存于 ${fmtTime(snap.sampled_at)}` : "无缓存";
+      $("sampleMeta").textContent = `采样失败 · ${cachedTime}`;
+      showAlert("warn", snap.error);
+    }
+
+    $("kpiBalance").textContent = snap.balance != null ? Number(snap.balance).toFixed(2) : "—";
+    $("kpiBalanceSub").textContent = snap.stale ? "缓存数据" : "Google 实时余额";
+    $("kpiRate").textContent = snap.rate != null ? Number(snap.rate).toFixed(2) : "—";
+    $("kpiRateSub").textContent = snap.rate > 0 ? "计费中" : "当前未消耗 CU";
+
+    if (snap.estimated_hours_remaining != null) {
+      $("kpiHours").textContent = `${snap.estimated_hours_remaining} h`;
+      $("kpiBudgetSub").textContent = `2,000 CU 约 ${snap.budget_2000_hours} h`;
+    } else {
+      $("kpiHours").textContent = "待测算";
+      $("kpiBudgetSub").textContent = "启动 GPU 获取费率后估算";
+    }
+
+    $("kpiCount").textContent = snap.assignments_count != null ? String(snap.assignments_count) : "—";
+    const readyCount = state.workers.filter((w) => w.account_id === snap.account_id && w.phase === "ready").length;
+    $("kpiDedicatedSub").textContent = `受管就绪 ${readyCount} 台`;
+
+    renderPolicy(snap.policy);
+    renderGpuPills(snap.gpu_options, snap.policy?.preferred_gpu);
+    renderInstances();
+    renderSamples(snap.samples);
+    renderTabs();
+  }
+
+  function renderNotify() {
+    const n = state.notify;
+    if (!n) return;
+    $("barkStatusText").textContent = n.configured
+      ? `已配置 (${n.url_masked})`
+      : "未配置";
+  }
+
+  function renderAll() {
+    renderAccounts();
+    renderPoolStrip();
+    renderCluster();
+    renderChannel();
+    renderNotify();
+    renderWorkers();
+  }
+
+  async function pollWorkers() {
+    try {
+      const res = await api("/api/workers");
+      const hadBusy = state.workers.some((w) => w.busy);
+      state.workers = res.workers;
+      state.pool = res.pool;
+      if (res.cluster) state.cluster = res.cluster;
+      state.accounts = res.accounts;
+      if (res.summary) state.summary = res.summary;
+      renderAccounts();
+      renderPoolStrip();
+      renderCluster();
+      renderWorkers();
+      if (hadBusy && !state.workers.some((w) => w.busy)) {
+        await refreshSnapshot(true);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  async function refreshSnapshot(silent = false) {
+    const accountId = state.selectedAccountId;
+    if (!accountId) return;
+    if (!silent) $("refreshBtn").disabled = true;
+    try {
+      const snap = await api(`/api/accounts/${encodeURIComponent(accountId)}/snapshot`);
+      state.snapshotCache[accountId] = snap;
+      const idx = state.accounts.findIndex((a) => a.id === accountId);
+      if (idx >= 0) {
+        if (snap.account_label) state.accounts[idx].label = snap.account_label;
+        if (snap.balance != null) state.accounts[idx].last_balance = Number(snap.balance);
+        if (snap.rate != null) state.accounts[idx].last_rate = Number(snap.rate);
+        if (snap.assignments_count != null) state.accounts[idx].last_count = Number(snap.assignments_count);
+        if (snap.sampled_at) state.accounts[idx].last_sampled_at = snap.sampled_at;
+        // Recompute sidebar summary immediately
+        state.summary = {
+          total_accounts: state.accounts.length,
+          total_balance_cu: state.accounts.reduce((s, a) => s + (a.last_balance != null ? Number(a.last_balance) : 0), 0),
+          total_rate_hourly: state.accounts.reduce((s, a) => s + (a.last_rate != null ? Number(a.last_rate) : 0), 0),
+          total_active_instances: state.accounts.reduce((s, a) => s + (a.last_count != null ? Number(a.last_count) : 0), 0),
+        };
+        renderAccounts();
+      }
+      if (state.selectedAccountId !== accountId) return;
+      state.snapshot = snap;
+      if (snap.pool) state.pool = snap.pool;
+      renderPoolStrip();
+      renderSnapshot();
+    } catch (err) {
+      if (!silent) showAlert("err", err.message);
+    } finally {
+      if (!silent) $("refreshBtn").disabled = false;
+    }
+  }
+
+  async function refreshAllAccounts() {
+    const btn = $("refreshAllBtn");
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+    try {
+      const res = await api("/api/accounts/refresh-all", { method: "POST" });
+      state.accounts = res.accounts;
+      state.summary = res.summary;
+      state.workers = res.workers;
+      state.pool = res.pool;
+      for (const [aid, snap] of Object.entries(res.snapshots || {})) {
+        state.snapshotCache[aid] = snap;
+      }
+      renderAll();
+      if (state.selectedAccountId && state.snapshotCache[state.selectedAccountId]) {
+        state.snapshot = state.snapshotCache[state.selectedAccountId];
+        renderSnapshot();
+      }
+      showToast(`已并发刷新全部 ${state.accounts.length} 个账号`);
+    } catch (err) {
+      showAlert("err", err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "全刷";
+    }
+  }
+
+  function showAuthGate(errMsg = "") {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    $("authGate").classList.remove("hidden");
+    const errEl = $("authError");
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+    setTimeout(() => $("authKeyInput").focus(), 50);
+  }
+
+  function hideAuthGate() {
+    $("authGate").classList.add("hidden");
+    $("authKeyInput").value = "";
+    $("authError").classList.add("hidden");
+  }
+
+  async function bootstrapApp() {
+    const auth = await api("/api/auth/status");
+    $("logoutBtn").classList.toggle("hidden", !auth.auth_required);
+    if (auth.auth_required && !auth.authenticated) {
+      showAuthGate();
+      return;
+    }
+    hideAuthGate();
+    await loadInitialState();
+  }
+
+  async function loadInitialState() {
+    const data = await api("/api/state");
+    state.accounts = data.accounts;
+    state.summary = data.summary || null;
+    state.workers = data.workers || [];
+    state.pool = data.pool;
+    state.cluster = data.cluster || null;
+    state.channel = data.channel;
+    state.notify = data.notify || null;
+    $("logoutBtn").classList.toggle("hidden", !data.auth_required);
+    if (!state.accounts.some((a) => a.id === state.selectedAccountId)) {
+      state.selectedAccountId = state.accounts[0]?.id || "";
+    }
+    renderAll();
+    if (state.selectedAccountId) {
+      await refreshAllAccounts();
+    } else {
+      $("currentAccountTitle").textContent = "尚未添加账号";
+      $("sampleMeta").textContent = "请点击左侧「+ 添加」授权 Google 账号";
+    }
+    if (!state.pollTimer) {
+      state.pollTimer = setInterval(pollWorkers, 2500);
+    }
+  }
+
+  async function saveAccountPolicy(patch) {
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(state.selectedAccountId)}/policy`, {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      if (state.snapshot) {
+        state.snapshot.policy = {
+          idle_minutes: res.idle_minutes,
+          keep_alive: res.keep_alive,
+          preferred_gpu: res.preferred_gpu,
+        };
+      }
+      renderPolicy(state.snapshot.policy);
+      showToast(res.message);
+    } catch (err) {
+      showAlert("err", err.message);
+    }
+  }
+
+  function setOauthFeedback(kind, msg) {
+    const el = $("oauthFeedback");
+    if (!msg) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.className = `alert alert-${kind}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function openOauthModal() {
+    state.oauthSession = null;
+    $("authUrlBox").value = "";
+    $("callbackUrlInput").value = "";
+    $("copyAuthUrlBtn").disabled = true;
+    $("submitCallbackBtn").disabled = true;
+    $("addNextAccountBtn").classList.add("hidden");
+    $("openAuthUrlLink").href = "#";
+    $("openAuthUrlLink").classList.add("disabled-link");
+    $("oauthExpiryText").textContent = "";
+    setOauthFeedback(null, "");
+    $("oauthModal").classList.remove("hidden");
+  }
+
+  function closeOauthModal() {
+    $("oauthModal").classList.add("hidden");
+  }
+
+  function bindEvents() {
+    $("authForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const key = $("authKeyInput").value.trim();
+      if (!key) return;
+      $("authSubmitBtn").disabled = true;
+      $("authError").classList.add("hidden");
+      try {
+        await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ access_key: key }),
+        });
+        hideAuthGate();
+        $("logoutBtn").classList.remove("hidden");
+        await loadInitialState();
+        showToast("鉴权通过");
+      } catch (err) {
+        $("authError").textContent = err.message;
+        $("authError").classList.remove("hidden");
+      } finally {
+        $("authSubmitBtn").disabled = false;
+      }
+    });
+
+    $("logoutBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/auth/logout", { method: "POST" });
+      } finally {
+        showAuthGate("已退出登录，请重新输入访问密钥。");
+      }
+    });
+
+    $("refreshBtn").addEventListener("click", () => refreshSnapshot(false));
+    $("refreshAllBtn").addEventListener("click", refreshAllAccounts);
+    $("accountSearchInput").addEventListener("input", (ev) => {
+      state.accountSearch = ev.target.value;
+      renderAccounts();
+    });
+
+    $("toggleClusterBarBtn").addEventListener("click", () => {
+      state.clusterBarOpen = !state.clusterBarOpen;
+      renderCluster();
+    });
+
+    function collectClusterPayload(enabledOverride = null) {
+      const target = Math.max(1, Math.min(16, Number($("clusterTargetInput").value) || 8));
+      const maxPerAcc = Math.max(1, Math.min(5, Number($("clusterMaxPerAccInput").value) || 2));
+      const maxConc = Math.max(1, Math.min(8, Number($("clusterConcInput").value) || 1));
+      const gpuPriority = $("clusterGpuSelect").value.split(",").filter(Boolean);
+      const idleMinutes = Number($("idleMinutesInput").value) || 10;
+      const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);
+      const payload = {
+        target_replicas: target,
+        max_per_account: maxPerAcc,
+        max_concurrency: maxConc,
+        gpu_priority: gpuPriority,
+        idle_minutes: idleMinutes,
+        keep_alive: keepAlive,
+      };
+      if (enabledOverride !== null) payload.enabled = enabledOverride;
+      return payload;
+    }
+
+    $("clusterSaveBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/cluster", {
+          method: "PUT",
+          body: JSON.stringify(collectClusterPayload(null)),
+        });
+        state.cluster = res.cluster;
+        state.workers = res.workers;
+        state.pool = res.pool;
+        state.accounts = res.accounts;
+        state.summary = res.summary;
+        renderAll();
+        showToast("已保存集群配置");
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("clusterToggleBtn").addEventListener("click", async () => {
+      const active = Boolean(state.cluster?.enabled);
+      try {
+        if (active) {
+          const res = await api("/api/cluster/stop", {
+            method: "POST",
+            body: JSON.stringify({ cancel_hunts: true, stop_workers: false }),
+          });
+          state.cluster = res.cluster;
+          state.workers = res.workers;
+          state.pool = res.pool;
+          state.accounts = res.accounts;
+          state.summary = res.summary;
+          renderAll();
+          showToast("已关闭集群自动补位");
+        } else {
+          const res = await api("/api/cluster", {
+            method: "PUT",
+            body: JSON.stringify(collectClusterPayload(true)),
+          });
+          state.cluster = res.cluster;
+          state.workers = res.workers;
+          state.pool = res.pool;
+          state.accounts = res.accounts;
+          state.summary = res.summary;
+          state.clusterBarOpen = true;
+          renderAll();
+          showToast(`已开启集群编排（目标 ${res.cluster.target_replicas} 卡）`);
+        }
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("stopAllBtn").addEventListener("click", async () => {
+      if (!confirm("确定立即停止所有账号运行中的 GPU 实例并取消全部抢卡任务吗？")) return;
+      try {
+        const res = await api("/api/workers/stop-all", { method: "POST" });
+        state.workers = res.workers;
+        state.pool = res.pool;
+        if (res.cluster) state.cluster = res.cluster;
+        state.accounts = res.accounts;
+        state.summary = res.summary;
+        renderAll();
+        showToast(`已取消 ${res.cancelled_hunts} 个抢卡、请求停止 ${res.stopping_workers} 台 GPU`);
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      const tag = (ev.target && ev.target.tagName) || "";
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+      if (ev.altKey && ev.key >= "1" && ev.key <= "9") {
+        const idx = Number(ev.key) - 1;
+        if (state.accounts[idx]) {
+          ev.preventDefault();
+          selectAccount(state.accounts[idx].id);
+        }
+      } else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === "r") {
+        refreshSnapshot(false);
+      } else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === "R") {
+        refreshAllAccounts();
+      }
+    });
+
+    $("toggleAdvBtn").addEventListener("click", () => {
+      const panel = $("advPanel");
+      const open = panel.classList.toggle("hidden");
+      $("toggleAdvBtn").textContent = open ? "高级 ▾" : "高级 ▴";
+      $("toggleAdvBtn").setAttribute("aria-expanded", String(!open));
+    });
+
+    $("filterAllBtn").addEventListener("click", () => {
+      state.workerFilter = "all";
+      renderWorkers();
+    });
+    $("filterCurrentBtn").addEventListener("click", () => {
+      state.workerFilter = "current";
+      renderWorkers();
+    });
+
+    $("tabInstancesBtn").addEventListener("click", () => {
+      state.activeTab = "instances";
+      renderTabs();
+    });
+    $("tabSamplesBtn").addEventListener("click", () => {
+      state.activeTab = "samples";
+      renderTabs();
+    });
+
+    $("monitorAllBtn").addEventListener("click", async () => {
+      const ready = state.workers.filter((w) => w.phase === "ready" && !w.busy);
+      if (ready.length === 0) {
+        showToast("当前没有已就绪的 GPU 实例");
+        return;
+      }
+      await Promise.all(ready.map((w) => probeWorkerMonitor(w.id)));
+    });
+
+    $("saveIdleBtn").addEventListener("click", () => {
+      const val = Number($("idleMinutesInput").value);
+      if (!Number.isInteger(val) || val < 1 || val > 1440) {
+        showAlert("err", "空闲分钟数须在 1~1440 之间。");
+        return;
+      }
+      saveAccountPolicy({ idle_minutes: val });
+    });
+
+    $("keepAliveBtn").addEventListener("click", () => {
+      const current = Boolean(state.snapshot?.policy?.keep_alive);
+      saveAccountPolicy({ keep_alive: !current });
+    });
+
+    $("huntWorkerBtn").addEventListener("click", async () => {
+      const gpu = state.selectedGpu;
+      if (!gpu) return;
+      const idleMinutes = Number($("idleMinutesInput").value) || 10;
+      const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);
+      const highMem = $("highMemCheck").checked;
+      const maxConcurrency = Number($("maxConcInput").value) || 1;
+      const inPool = $("inPoolCheck").checked;
+      const intervalSeconds = Number($("huntIntervalInput").value) || 30;
+      const rawMax = $("huntMaxInput").value.trim();
+      const maxAttempts = rawMax === "" ? 0 : Number(rawMax);
+      try {
+        const res = await api(`/api/accounts/${encodeURIComponent(state.selectedAccountId)}/hunt`, {
+          method: "POST",
+          body: JSON.stringify({
+            gpu,
+            interval_seconds: intervalSeconds,
+            max_attempts: Number.isFinite(maxAttempts) && maxAttempts >= 0 ? maxAttempts : 0,
+            idle_minutes: idleMinutes,
+            keep_alive: keepAlive,
+            high_mem: highMem,
+            max_concurrency: maxConcurrency,
+            in_pool: inPool,
+          }),
+        });
+        state.workers = res.workers;
+        state.pool = res.pool;
+        state.accounts = res.accounts;
+        state.expandedLogs.add(res.worker.id);
+        renderAll();
+        showToast(`已开始抢卡 ${res.worker.id}（${gpu}）`);
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("saveBarkBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/notify", {
+          method: "PUT",
+          body: JSON.stringify({ bark_url: $("barkUrlInput").value.trim() }),
+        });
+        state.notify = res;
+        $("barkUrlInput").value = "";
+        renderNotify();
+        showToast(res.configured ? "Bark 通知地址已保存" : "已清除 Bark 通知");
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("testBarkBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/notify/test", { method: "POST" });
+        showToast(res.message);
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    $("launchWorkerBtn").addEventListener("click", async () => {
+      const gpu = state.selectedGpu;
+      if (!gpu) return;
+      const idleMinutes = Number($("idleMinutesInput").value) || 10;
+      const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);
+      const highMem = $("highMemCheck").checked;
+      const maxConcurrency = Number($("maxConcInput").value) || 1;
+      const inPool = $("inPoolCheck").checked;
+      try {
+        const res = await api(`/api/accounts/${encodeURIComponent(state.selectedAccountId)}/workers`, {
+          method: "POST",
+          body: JSON.stringify({
+            gpu,
+            idle_minutes: idleMinutes,
+            keep_alive: keepAlive,
+            high_mem: highMem,
+            max_concurrency: maxConcurrency,
+            in_pool: inPool,
+          }),
+        });
+        state.workers = res.workers;
+        state.pool = res.pool;
+        state.accounts = res.accounts;
+        state.expandedLogs.add(res.worker.id);
+        renderAll();
+        showToast(`已启动 ${res.worker.id}（${gpu}）`);
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+
+    async function setRouting(mode, accountId = null) {
+      try {
+        const body = { routing_mode: mode };
+        if (accountId) body.account_id = accountId;
+        const res = await api("/api/channel/routing", { method: "PUT", body: JSON.stringify(body) });
+        state.channel = res.channel;
+        state.accounts = res.accounts;
+        state.workers = res.workers;
+        state.pool = res.pool;
+        renderAll();
+        showToast(mode === "pool" ? "已切至多卡并发池" : "已切至单账号模式");
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    }
+
+    $("modePoolBtn").addEventListener("click", () => setRouting("pool"));
+    $("modeSingleBtn").addEventListener("click", () => setRouting("single_account", $("channelAccountSelect").value));
+    $("channelAccountSelect").addEventListener("change", (ev) => setRouting("single_account", ev.target.value));
+
+    $("toggleChannelBtn").addEventListener("click", async () => {
+      const isOpen = state.channel && state.channel.state === "open";
+      const btn = $("toggleChannelBtn");
+      btn.disabled = true;
+      try {
+        const res = await api(isOpen ? "/api/channel/close" : "/api/channel/open", { method: "POST" });
+        state.channel = res;
+        renderChannel();
+        showToast(isOpen ? "已关闭公网渠道" : "公网渠道已开启");
+      } catch (err) {
+        showAlert("err", err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("copyUrlBtn").addEventListener("click", () => {
+      if (state.channel?.public_url) copyText(state.channel.public_url, "上游地址");
+    });
+    $("copyKeyBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/channel/key/reveal", { method: "POST" });
+        await copyText(res.key, "渠道 Key");
+      } catch (err) {
+        showAlert("err", err.message);
+      }
+    });
+    $("copyModelBtn").addEventListener("click", () => {
+      copyText($("channelModelText").textContent, "模型名");
+    });
+
+    // OAuth modal
+    $("openAddAccountBtn").addEventListener("click", openOauthModal);
+    $("closeOauthModalBtn").addEventListener("click", closeOauthModal);
+    $("oauthModal").addEventListener("click", (ev) => {
+      if (ev.target === $("oauthModal")) closeOauthModal();
+    });
+    async function generateAuthLink() {
+      setOauthFeedback(null, "");
+      $("addNextAccountBtn").classList.add("hidden");
+      try {
+        const sess = await api("/api/oauth/start", { method: "POST" });
+        state.oauthSession = sess;
+        $("authUrlBox").value = sess.auth_url;
+        $("callbackUrlInput").value = "";
+        $("copyAuthUrlBtn").disabled = false;
+        $("submitCallbackBtn").disabled = false;
+        $("openAuthUrlLink").href = sess.auth_url;
+        $("openAuthUrlLink").classList.remove("disabled-link");
+        $("oauthExpiryText").textContent = `有效期至 ${fmtTime(sess.expires_at)}`;
+      } catch (err) {
+        setOauthFeedback("err", err.message);
+      }
+    }
+
+    $("genAuthUrlBtn").addEventListener("click", generateAuthLink);
+    $("addNextAccountBtn").addEventListener("click", generateAuthLink);
+    $("copyAuthUrlBtn").addEventListener("click", () => {
+      if (state.oauthSession?.auth_url) copyText(state.oauthSession.auth_url, "授权链接");
+    });
+    $("submitCallbackBtn").addEventListener("click", async () => {
+      const callbackUrl = $("callbackUrlInput").value.trim();
+      if (!callbackUrl) {
+        setOauthFeedback("err", "请粘贴完整回调网址。");
+        return;
+      }
+      $("submitCallbackBtn").disabled = true;
+      setOauthFeedback(null, "");
+      try {
+        const res = await api("/api/oauth/complete", {
+          method: "POST",
+          body: JSON.stringify({ callback_url: callbackUrl, expected_state: state.oauthSession?.state || null }),
+        });
+        state.accounts = res.accounts;
+        state.selectedAccountId = res.account.id;
+        renderAll();
+        setOauthFeedback("ok", res.message);
+        $("callbackUrlInput").value = "";
+        $("addNextAccountBtn").classList.remove("hidden");
+        showToast(res.message);
+        await refreshSnapshot(true);
+      } catch (err) {
+        setOauthFeedback("err", err.message);
+        $("submitCallbackBtn").disabled = false;
+      }
+    });
+
+    state.clockTimer = setInterval(() => {
+      if (state.snapshot?.instances?.length) renderInstances();
+      if (state.workers.some((w) => w.phase === "ready")) renderWorkers();
+    }, 1000);
+  }
+
+  bindEvents();
+  bootstrapApp().catch((err) => showAlert("err", err.message));
+})();
