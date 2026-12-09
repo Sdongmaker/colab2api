@@ -182,9 +182,9 @@ class WorkerPoolDispatcher:
             try:
                 while True:
                     ready_pool = self.runtime.get_ready_pool_workers(model=model, engine=engine)
-                    if not ready_pool and engine == "laya" and model == "laya":
-                        # Allow generic "laya" model name to route to any ready Laya worker (e.g. laya-multilingual).
-                        ready_pool = self.runtime.get_ready_pool_workers(engine="laya")
+                    if not ready_pool and engine in ("laya", "tts", "flashhead"):
+                        # Allow generic engine requests (or default alias like "voxcpm2"/"flashhead") to hit any ready worker of that engine.
+                        ready_pool = self.runtime.get_ready_pool_workers(engine=engine)
                     candidates = [w for w in ready_pool if w.id not in excluded]
                     if not candidates:
                         target_desc = f" {model}" if model else (f" {engine}" if engine else "")
@@ -614,21 +614,71 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if not self._check_auth():
             return
-        if path not in ("/v1/chat/completions", "/v1/systemone"):
+        if path not in ("/v1/chat/completions", "/v1/systemone", "/v1/audio/speech", "/v1/avatar/prepare", "/v1/avatar/render"):
             self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
             return
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 16_000_000:
-                self._send_json(413, _error_body("A JSON body of up to 16 MB is required.", "invalid_request_error"))
+            max_len = 32_000_000 if path.startswith("/v1/avatar/") else 16_000_000
+            if not 0 < length <= max_len:
+                self._send_json(413, _error_body(f"Payload up to {max_len // 1_000_000} MB is required.", "invalid_request_error"))
                 return
-            body = json.loads(self.rfile.read(length))
+            raw_body = self.rfile.read(length)
+        except (ValueError, OSError):
+            self._send_json(400, _error_body("Invalid request payload.", "invalid_request_error"))
+            return
+
+        if path == "/v1/avatar/render":
+            meta: dict[str, Any] = {}
+            meta_b64 = self.headers.get("X-Avatar-Meta", "").strip()
+            if meta_b64:
+                try:
+                    meta = json.loads(base64.b64decode(meta_b64).decode("utf-8"))
+                except Exception:
+                    self._send_json(400, _error_body("Invalid X-Avatar-Meta header.", "invalid_request_error"))
+                    return
+            elif self.headers.get("Content-Type", "").startswith("application/json"):
+                try:
+                    jbody = json.loads(raw_body)
+                    if not isinstance(jbody, dict) or not jbody.get("audio_b64"):
+                        raise ValueError("audio_b64 required")
+                    raw_body = base64.b64decode(jbody.pop("audio_b64"))
+                    meta = jbody
+                except Exception:
+                    self._send_json(400, _error_body("Invalid JSON avatar render payload.", "invalid_request_error"))
+                    return
+            meta["action"] = "render"
+            session_key = self.headers.get("X-Session-Key", "").strip() or str(meta.get("session_key") or meta.get("avatar_id") or "")
+            self._dispatch_avatar_with_failover(meta, audio_bytes=raw_body, session_key=session_key or None)
+            return
+
+        try:
+            body = json.loads(raw_body)
             if not isinstance(body, dict):
                 self._send_json(400, _error_body("JSON object body is required.", "invalid_request_error"))
                 return
         except (ValueError, UnicodeError):
             self._send_json(400, _error_body("Invalid JSON body.", "invalid_request_error"))
+            return
+
+        if path == "/v1/audio/speech":
+            text = str(body.get("input") or body.get("text") or "").strip()
+            if not text:
+                self._send_json(400, _error_body("Field 'input' is required.", "invalid_request_error"))
+                return
+            target_model = str(body.get("model") or "").strip() or None
+            session_key = self.headers.get("X-Session-Key", "").strip() or str(body.get("voice_id") or "")
+            self._dispatch_tts_with_failover(body, target_model=target_model, session_key=session_key or None)
+            return
+
+        if path == "/v1/avatar/prepare":
+            if not body.get("image_b64"):
+                self._send_json(400, _error_body("Field 'image_b64' is required.", "invalid_request_error"))
+                return
+            body["action"] = "prepare"
+            session_key = self.headers.get("X-Session-Key", "").strip() or str(body.get("avatar_id") or "")
+            self._dispatch_avatar_with_failover(body, audio_bytes=b"", session_key=session_key or None)
             return
 
         if path == "/v1/systemone":
@@ -889,6 +939,185 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             if proc.stdout is not None:
                 proc.stdout.close()
         return resp_bytes is not None, upstream_status, resp_bytes, unavailable_msg, resp_bytes is None
+
+    def _stream_binary_tunnel_call(
+        self,
+        worker: WorkerRecord,
+        iterator: Any,
+        *,
+        default_content_type: str,
+    ) -> tuple[bool, int, str | None, bool]:
+        wrote = False
+        upstream_status = 502
+        resp_headers: dict[str, str] = {}
+        unavailable_msg: str | None = None
+        disconnected = False
+
+        def _ensure_headers_sent() -> None:
+            nonlocal wrote
+            if wrote:
+                return
+            self.send_response(upstream_status)
+            ctype = resp_headers.get("Content-Type") or default_content_type
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            for hk, hv in resp_headers.items():
+                if hk.lower() not in ("content-type", "content-length", "transfer-encoding", "connection"):
+                    self.send_header(hk, str(hv))
+            self.end_headers()
+            self.close_connection = True
+            wrote = True
+
+        try:
+            for kind, value in iterator:
+                if kind == "headers":
+                    try:
+                        resp_headers = json.loads(value.decode("utf-8"))
+                    except Exception:
+                        resp_headers = {}
+                elif kind == "status":
+                    upstream_status = int(value)
+                elif kind == "unavailable":
+                    unavailable_msg = value.decode("utf-8", errors="replace")
+                elif kind == "chunk":
+                    _ensure_headers_sent()
+                    if value:
+                        self.wfile.write(value)
+                        self.wfile.flush()
+                elif kind == "body":
+                    self._send_bytes(
+                        upstream_status,
+                        value,
+                        content_type=resp_headers.get("Content-Type") or default_content_type,
+                    )
+                    wrote = True
+            if not wrote and 200 <= upstream_status < 300 and unavailable_msg is None:
+                _ensure_headers_sent()
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            disconnected = True
+            unavailable_msg = str(exc)
+        return wrote, upstream_status, unavailable_msg, disconnected
+
+    def _dispatch_tts_with_failover(
+        self,
+        body: dict[str, Any],
+        *,
+        target_model: str | None = None,
+        session_key: str | None = None,
+    ) -> None:
+        excluded: set[str] = set()
+        last_unavailable_msg: str | None = None
+        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="tts"))
+        max_attempts = max(2, min(ready_count, 4))
+        affinity = f"tts:{session_key}" if session_key else None
+
+        for _attempt in range(max_attempts):
+            try:
+                worker = self.server.dispatcher.acquire(
+                    exclude_ids=excluded,
+                    prefix_key=affinity,
+                    model=target_model,
+                    engine="tts",
+                )
+            except NoReadyWorkerError as exc:
+                self.server.dispatcher.record_rejected(503)
+                self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
+                return
+            except PoolBusyError as exc:
+                self.server.dispatcher.record_rejected(429)
+                self._send_json(429, _error_body(str(exc), "rate_limit_error"))
+                return
+
+            hub = self.server.tunnel_hub
+            if hub is None or not hub.is_connected(worker.id):
+                self.server.dispatcher.release(worker.id, ok=False, status_code=503, latency_ms=0.0)
+                last_unavailable_msg = f"TTS 实例 {worker.id} 直连隧道未连接"
+                excluded.add(worker.id)
+                continue
+
+            started = time.monotonic()
+            wrote, status_code, unavailable_msg, disconnected = self._stream_binary_tunnel_call(
+                worker,
+                hub.stream_tts(worker.id, body, timeout_seconds=180.0),
+                default_content_type="audio/pcm",
+            )
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.server.dispatcher.release(
+                worker.id,
+                ok=wrote and 200 <= status_code < 500,
+                status_code=status_code if wrote else 503,
+                latency_ms=elapsed_ms,
+            )
+            if wrote:
+                return
+            last_unavailable_msg = unavailable_msg or f"TTS 会话 {worker.session_name} 无响应"
+            if not disconnected:
+                self.server.runtime.mark_worker_offline(worker.id, last_unavailable_msg)
+            excluded.add(worker.id)
+
+        self._send_json(503, _error_body(last_unavailable_msg or "所有 TTS 实例均不可用。", "service_unavailable"))
+
+    def _dispatch_avatar_with_failover(
+        self,
+        meta: dict[str, Any],
+        *,
+        audio_bytes: bytes = b"",
+        session_key: str | None = None,
+    ) -> None:
+        excluded: set[str] = set()
+        last_unavailable_msg: str | None = None
+        target_model = str(meta.get("model") or "").strip() or None
+        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="flashhead"))
+        max_attempts = max(2, min(ready_count, 4))
+        affinity = f"avatar:{session_key}" if session_key else None
+        is_prepare = meta.get("action") == "prepare"
+
+        for _attempt in range(max_attempts):
+            try:
+                worker = self.server.dispatcher.acquire(
+                    exclude_ids=excluded,
+                    prefix_key=affinity,
+                    model=target_model,
+                    engine="flashhead",
+                )
+            except NoReadyWorkerError as exc:
+                self.server.dispatcher.record_rejected(503)
+                self._send_json(503, _error_body(last_unavailable_msg or str(exc), "service_unavailable"))
+                return
+            except PoolBusyError as exc:
+                self.server.dispatcher.record_rejected(429)
+                self._send_json(429, _error_body(str(exc), "rate_limit_error"))
+                return
+
+            hub = self.server.tunnel_hub
+            if hub is None or not hub.is_connected(worker.id):
+                self.server.dispatcher.release(worker.id, ok=False, status_code=503, latency_ms=0.0)
+                last_unavailable_msg = f"口型渲染实例 {worker.id} 直连隧道未连接"
+                excluded.add(worker.id)
+                continue
+
+            started = time.monotonic()
+            wrote, status_code, unavailable_msg, disconnected = self._stream_binary_tunnel_call(
+                worker,
+                hub.stream_avatar(worker.id, meta, audio_bytes=audio_bytes, timeout_seconds=240.0),
+                default_content_type="application/json" if is_prepare else "video/mp4",
+            )
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.server.dispatcher.release(
+                worker.id,
+                ok=wrote and 200 <= status_code < 500,
+                status_code=status_code if wrote else 503,
+                latency_ms=elapsed_ms,
+            )
+            if wrote:
+                return
+            last_unavailable_msg = unavailable_msg or f"口型渲染会话 {worker.session_name} 无响应"
+            if not disconnected:
+                self.server.runtime.mark_worker_offline(worker.id, last_unavailable_msg)
+            excluded.add(worker.id)
+
+        self._send_json(503, _error_body(last_unavailable_msg or "所有口型渲染实例均不可用。", "service_unavailable"))
 
     def _run_on_worker(self, worker: WorkerRecord, body: dict[str, Any]) -> tuple[bool, int, str | None, bool]:
         outgoing = {k: body[k] for k in ALLOWED_OPENAI_FIELDS if k in body}

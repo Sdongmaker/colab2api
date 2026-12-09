@@ -1662,6 +1662,204 @@ def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path:
                 svc.gateway.stop()
 
 
+def test_binary_tunnel_tts_and_flashhead_avatar_streaming_gateway(tmp_path: Path) -> None:
+    import base64
+
+    import httpx
+
+    from colab_panel.model_config import ModelConfigStore
+    from colab_panel.notebook import build_remote_bootstrap_script
+
+    _write_fake_oauth_files(tmp_path)
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="mm-pool-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    vault = CredentialVault(tmp_path, store=MemorySecretStore())
+    acc_id = "8" * 24
+    db.upsert_account(acc_id, "multimodal@example.com", acc_id)
+    vault.save_grant(acc_id, b'{"token":"fake"}')
+
+    # 1. Compile-check both new Colab bootstrap scripts (VoxCPM2 TTS & SoulX-FlashHead Pro/Lite)
+    mstore = ModelConfigStore(db)
+    tts_prof = mstore.resolve_profile_for_launch(model_preset="voxcpm2-2b", gpu="L4")
+    fh_pro_prof = mstore.resolve_profile_for_launch(model_preset="flashhead-pro", gpu="H100")
+    fh_lite_prof = mstore.resolve_profile_for_launch(model_preset="flashhead-lite", gpu="H100")
+    assert tts_prof.engine == "tts" and fh_pro_prof.engine == "flashhead" and fh_lite_prof.engine == "flashhead"
+
+    for prof, gpu in ((tts_prof, "L4"), (fh_pro_prof, "H100"), (fh_lite_prof, "H100")):
+        code = build_remote_bootstrap_script(
+            requested_gpu=gpu,
+            idle_minutes=10,
+            keep_alive=False,
+            max_concurrency=2,
+            tunnel_url="ws://203.0.113.10:38542/api/internal/worker-tunnel/w_mm",
+            tunnel_token="9999999999.deadbeef",
+            model_profile=prof,
+        )
+        compile(code, f"<boot-{prof.preset_id}>", "exec")
+    assert 'env["FLASHHEAD_LOSSY_ACCEL"] = "1"' in build_remote_bootstrap_script(
+        requested_gpu="H100", idle_minutes=10, keep_alive=False, model_profile=fh_pro_prof
+    )
+
+    # 2. Spin up 1 TTS worker + 1 FlashHead H100 worker and stream pure binary opcode 0x2 frames end-to-end
+    db.create_worker(
+        worker_id="w_tts1",
+        account_id=acc_id,
+        session_name="tts-l4-tts1",
+        requested_gpu="L4",
+        max_concurrency=4,
+        in_pool=True,
+        engine="tts",
+        model_alias="voxcpm2",
+    )
+    db.create_worker(
+        worker_id="w_fh1",
+        account_id=acc_id,
+        session_name="avatar-h100-fh1",
+        requested_gpu="H100",
+        max_concurrency=2,
+        in_pool=True,
+        engine="flashhead",
+        model_alias="flashhead-pro",
+    )
+    svc = PanelServices(cfg, db=db, vault=vault)
+    svc.runtime.mark_worker_ready_for_test("w_tts1")
+    svc.runtime.mark_worker_ready_for_test("w_fh1")
+    app = create_app(svc)
+
+    received_avatar_audio: list[bytes] = []
+
+    with TestClient(app) as client:
+        tok_tts = svc.tunnel_hub.issue_token("w_tts1")
+        tok_fh = svc.tunnel_hub.issue_token("w_fh1")
+        stop_ev = threading.Event()
+
+        with (
+            client.websocket_connect(f"/api/internal/worker-tunnel/w_tts1?token={tok_tts}") as ws_tts,
+            client.websocket_connect(f"/api/internal/worker-tunnel/w_fh1?token={tok_fh}") as ws_fh,
+        ):
+            ws_tts.send_json({"type": "hello", "gpu": "NVIDIA L4", "parallel": 4})
+            ws_fh.send_json({"type": "hello", "gpu": "NVIDIA H100 80GB HBM3", "parallel": 2})
+            for _ in range(40):
+                if svc.tunnel_hub.is_connected("w_tts1") and svc.tunnel_hub.is_connected("w_fh1"):
+                    break
+                time.sleep(0.02)
+
+            def loop_tts() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        msg = ws_tts.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") == "tts":
+                        rid = msg["id"]
+                        hdr16 = rid.encode("ascii")[:16].ljust(16, b" ")
+                        ws_tts.send_json({
+                            "type": "status",
+                            "id": rid,
+                            "code": 200,
+                            "headers": {"Content-Type": "audio/pcm", "X-Sample-Rate": "16000"},
+                        })
+                        ws_tts.send_bytes(hdr16 + b"\x01" + b"\x01\x02\x03\x04")
+                        ws_tts.send_bytes(hdr16 + b"\x01" + b"\x05\x06\x07\x08")
+                        ws_tts.send_json({"type": "done", "id": rid})
+
+            def loop_fh() -> None:
+                pending_meta: dict[str, dict[str, Any]] = {}
+                while not stop_ev.is_set():
+                    try:
+                        ev = ws_fh.receive()
+                    except Exception:
+                        break
+                    if ev.get("type") == "websocket.disconnect":
+                        break
+                    if ev.get("bytes") is not None:
+                        raw = ev["bytes"]
+                        rid = raw[:16].decode("ascii").strip()
+                        audio = raw[17:]
+                        received_avatar_audio.append(audio)
+                        _meta = pending_meta.pop(rid, {})
+                        hdr16 = rid.encode("ascii")[:16].ljust(16, b" ")
+                        ws_fh.send_json({
+                            "type": "status",
+                            "id": rid,
+                            "code": 200,
+                            "headers": {"Content-Type": "video/mp4", "X-Avatar-FPS": "25", "X-Render-FPS": "29.4"},
+                        })
+                        ws_fh.send_bytes(hdr16 + b"\x01" + b"FAKE_FMP4_HEAD_")
+                        ws_fh.send_bytes(hdr16 + b"\x01" + f"AVATAR={_meta.get('avatar_id')}".encode())
+                        ws_fh.send_json({"type": "done", "id": rid})
+                    elif ev.get("text") is not None:
+                        msg = json.loads(ev["text"])
+                        if msg.get("type") == "avatar":
+                            rid = msg["id"]
+                            if msg.get("has_binary"):
+                                pending_meta[rid] = msg.get("body") or {}
+                            else:
+                                hdr16 = rid.encode("ascii")[:16].ljust(16, b" ")
+                                ws_fh.send_json({"type": "status", "id": rid, "code": 200})
+                                resp_b = json.dumps({"ok": True, "avatar_id": (msg.get("body") or {}).get("avatar_id")}).encode()
+                                ws_fh.send_bytes(hdr16 + b"\x02" + resp_b)
+                                ws_fh.send_json({"type": "done", "id": rid})
+
+            threading.Thread(target=loop_tts, daemon=True).start()
+            threading.Thread(target=loop_fh, daemon=True).start()
+
+            svc.gateway.start()
+            try:
+                gw = f"http://127.0.0.1:{svc.gateway.bound_port}"
+                hdr = {"Authorization": f"Bearer {vault.get_or_create_channel_key()}"}
+
+                # A) Streaming binary TTS (/v1/audio/speech)
+                r_tts = httpx.post(
+                    f"{gw}/v1/audio/speech",
+                    headers=hdr,
+                    json={"model": "voxcpm2", "input": "晚上好，欢迎来到直播间！", "sample_rate": 16000},
+                    timeout=10,
+                )
+                assert r_tts.status_code == 200
+                assert r_tts.headers.get("x-sample-rate") == "16000"
+                assert r_tts.content == b"\x01\x02\x03\x04\x05\x06\x07\x08"
+
+                # B) Avatar portrait prepare (/v1/avatar/prepare)
+                r_prep = httpx.post(
+                    f"{gw}/v1/avatar/prepare",
+                    headers={**hdr, "X-Session-Key": "room_douyin"},
+                    json={"avatar_id": "kimono_01", "image_b64": base64.b64encode(b"PNG_BYTES").decode()},
+                    timeout=10,
+                )
+                assert r_prep.status_code == 200
+                assert r_prep.json()["avatar_id"] == "kimono_01"
+
+                # C) Zero-copy binary audio -> streaming video (/v1/avatar/render)
+                meta_hdr = base64.b64encode(json.dumps({"avatar_id": "kimono_01", "fps": 25}).encode()).decode()
+                r_av = httpx.post(
+                    f"{gw}/v1/avatar/render",
+                    headers={**hdr, "Content-Type": "application/octet-stream", "X-Avatar-Meta": meta_hdr, "X-Session-Key": "room_douyin"},
+                    content=r_tts.content,
+                    timeout=10,
+                )
+                assert r_av.status_code == 200
+                assert r_av.headers.get("x-render-fps") == "29.4"
+                assert r_av.content == b"FAKE_FMP4_HEAD_AVATAR=kimono_01"
+                assert received_avatar_audio == [b"\x01\x02\x03\x04\x05\x06\x07\x08"]
+
+                # D) Verify panel-port /v1/* pass-through works identically for remote clients with Channel Key
+                rp_health = client.get("/v1/health")
+                assert rp_health.status_code == 200
+                assert rp_health.json()["ready_workers"] == 2
+                rp_tts = client.post(
+                    "/v1/audio/speech",
+                    headers=hdr,
+                    json={"model": "voxcpm2", "input": "直连面板端口代理测试", "sample_rate": 16000},
+                )
+                assert rp_tts.status_code == 200
+                assert rp_tts.content == b"\x01\x02\x03\x04\x05\x06\x07\x08"
+            finally:
+                stop_ev.set()
+                svc.gateway.stop()
+
+
+
 
 
 

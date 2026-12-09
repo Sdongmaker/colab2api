@@ -40,6 +40,10 @@ class _TunnelConn:
         async with self.send_lock:
             await self.websocket.send_text(json.dumps(payload, ensure_ascii=False))
 
+    async def send_bytes_locked(self, payload: bytes) -> None:
+        async with self.send_lock:
+            await self.websocket.send_bytes(payload)
+
     def register_pending(self, req_id: str) -> queue.Queue[dict[str, Any]]:
         q: queue.Queue[dict[str, Any]] = queue.Queue()
         with self.pending_lock:
@@ -173,8 +177,25 @@ class WorkerTunnelHub:
         ping_task = asyncio.create_task(self._ping_loop(conn))
         try:
             while True:
-                raw = await websocket.receive_text()
+                ws_ev = await websocket.receive()
+                if ws_ev.get("type") == "websocket.disconnect":
+                    break
                 conn.last_seen = time.monotonic()
+                bin_payload = ws_ev.get("bytes")
+                if isinstance(bin_payload, (bytes, bytearray)) and len(bin_payload) >= 17:
+                    # Binary tunnel frame: [16-byte ASCII req_id][1-byte kind: 1=chunk, 2=body][raw bytes]
+                    req_id = bytes(bin_payload[:16]).decode("ascii", errors="ignore").strip()
+                    kind_byte = bin_payload[16]
+                    raw_data = bytes(bin_payload[17:])
+                    if req_id:
+                        conn.deliver(
+                            req_id,
+                            {"type": "bin_chunk" if kind_byte == 1 else "bin_body", "id": req_id, "raw": raw_data},
+                        )
+                    continue
+                raw = ws_ev.get("text")
+                if not isinstance(raw, str):
+                    continue
                 try:
                     msg = json.loads(raw)
                 except ValueError:
@@ -266,26 +287,62 @@ class WorkerTunnelHub:
         """Send a Laya /v1/systemone decision request over direct WebSocket & yield (kind, payload_bytes)."""
         yield from self._stream_request(worker_id, "systemone", body, timeout_seconds=timeout_seconds)
 
+    def stream_tts(
+        self,
+        worker_id: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 180.0,
+    ) -> Iterator[tuple[str, bytes]]:
+        """Stream binary TTS audio chunks over direct WebSocket & yield (kind, payload_bytes)."""
+        yield from self._stream_request(worker_id, "tts", body, timeout_seconds=timeout_seconds)
+
+    def stream_avatar(
+        self,
+        worker_id: str,
+        meta: dict[str, Any],
+        audio_bytes: bytes = b"",
+        *,
+        timeout_seconds: float = 240.0,
+    ) -> Iterator[tuple[str, bytes]]:
+        """Send an avatar lip-sync render/prepare request (with zero-copy binary audio) & yield streaming video chunks."""
+        yield from self._stream_request(
+            worker_id,
+            "avatar",
+            meta,
+            binary_payload=audio_bytes if audio_bytes else None,
+            timeout_seconds=timeout_seconds,
+        )
+
     def _stream_request(
         self,
         worker_id: str,
         msg_type: str,
         body: dict[str, Any],
         *,
+        binary_payload: bytes | None = None,
         timeout_seconds: float = 200.0,
     ) -> Iterator[tuple[str, bytes]]:
         conn = self._get_conn(worker_id)
         if conn is None:
             raise ConnectionError(f"Worker {worker_id} direct tunnel is not connected.")
 
-        req_id = secrets.token_hex(8)
+        req_id = secrets.token_hex(8)  # exact 16 ASCII hex chars
         q = conn.register_pending(req_id)
         try:
+            has_bin = binary_payload is not None and len(binary_payload) > 0
             fut = asyncio.run_coroutine_threadsafe(
-                conn.send_json_locked({"type": msg_type, "id": req_id, "body": body}),
+                conn.send_json_locked({"type": msg_type, "id": req_id, "body": body, "has_binary": has_bin}),
                 conn.loop,
             )
             fut.result(timeout=10.0)
+            if has_bin and binary_payload is not None:
+                header = req_id.encode("ascii")[:16].ljust(16, b" ") + b"\x02"
+                fut_bin = asyncio.run_coroutine_threadsafe(
+                    conn.send_bytes_locked(header + binary_payload),
+                    conn.loop,
+                )
+                fut_bin.result(timeout=20.0)
 
             deadline = time.monotonic() + timeout_seconds
             while True:
@@ -309,7 +366,14 @@ class WorkerTunnelHub:
                     yield ("unavailable", err_text.encode("utf-8"))
                     return
                 if mtype == "status":
+                    meta_hdrs = msg.get("headers")
+                    if isinstance(meta_hdrs, dict) and meta_hdrs:
+                        yield ("headers", json.dumps(meta_hdrs, ensure_ascii=False).encode("utf-8"))
                     yield ("status", str(msg.get("code", 502)).encode("ascii"))
+                elif mtype == "bin_chunk":
+                    yield ("chunk", msg.get("raw", b""))
+                elif mtype == "bin_body":
+                    yield ("body", msg.get("raw", b""))
                 elif mtype == "event":
                     b64 = msg.get("b64")
                     if isinstance(b64, str):

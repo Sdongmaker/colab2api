@@ -14,7 +14,7 @@ SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$")
 SAFE_REPO_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
 SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._/-]+\.gguf$")
 SAFE_REV_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,80}$")
-ALLOWED_ENGINES = ("llama_cpp", "laya")
+ALLOWED_ENGINES = ("llama_cpp", "laya", "tts", "flashhead")
 ALLOWED_REASONING = ("on", "off")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off")
 SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/-]{0,120}$")
@@ -37,9 +37,9 @@ class ModelProfile:
 
     @property
     def cache_marker(self) -> str:
-        if self.engine == "laya":
-            raw = f"laya:{self.alias}:{self.laya_models}".encode()
-            return f"prepared-laya-{hashlib.sha256(raw).hexdigest()[:12]}"
+        if self.engine in ("laya", "tts", "flashhead"):
+            raw = f"{self.engine}:{self.alias}:{self.repo}:{self.laya_models}".encode()
+            return f"prepared-{self.engine}-{hashlib.sha256(raw).hexdigest()[:12]}"
         raw = f"{self.repo}:{self.revision}:{self.filename}".encode()
         return f"prepared-7f6ead10-{hashlib.sha256(raw).hexdigest()[:12]}"
 
@@ -116,6 +116,57 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "recommended_gpus": ["T4", "L4"],
         "note": "mmBERT-base 322M 多语言 + 结构化决策，显存 <2 GB，极速冷启动",
     },
+    {
+        "preset_id": "voxcpm2-2b",
+        "engine": "tts",
+        "name": "VoxCPM2 2B 多语种声音克隆 TTS (L4/A100/H100)",
+        "alias": "voxcpm2",
+        "repo": "openbmb/VoxCPM2",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "",
+        "recommended_gpus": ["L4", "A100", "H100"],
+        "note": "OpenBMB VoxCPM2 2B（48kHz 流式语音合成 + 中/日/英零样本声音克隆，显存 ~8 GB）",
+    },
+    {
+        "preset_id": "flashhead-pro",
+        "engine": "flashhead",
+        "name": "SoulX-FlashHead Pro 实时口型渲染 (H100 专属)",
+        "alias": "flashhead-pro",
+        "repo": "Soul-AILab/SoulX-FlashHead-1_3B",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "pro",
+        "recommended_gpus": ["H100"],
+        "note": "SoulX-FlashHead 1.3B Pro（Wan 2.1 VAE 高画质 + LOSSY_ACCEL 加速，H100 实时流式输出）",
+    },
+    {
+        "preset_id": "flashhead-lite",
+        "engine": "flashhead",
+        "name": "SoulX-FlashHead Lite 极速口型渲染 (L4/A100/H100)",
+        "alias": "flashhead-lite",
+        "repo": "Soul-AILab/SoulX-FlashHead-1_3B",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "lite",
+        "recommended_gpus": ["L4", "A100", "H100"],
+        "note": "SoulX-FlashHead 1.3B Lite（LTX VAE 蒸馏版，90+ FPS 超低延迟，单卡可驱动多路直播流）",
+    },
 )
 
 
@@ -128,8 +179,13 @@ def default_preset_for_gpu(gpu: str) -> str | None:
 
 def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
     """Return empirically tuned default per-GPU concurrency slots for each GPU & engine."""
-    if str(engine or "").lower() == "laya":
+    eng = str(engine or "").lower()
+    if eng == "laya":
         return 6
+    if eng == "tts":
+        return 4
+    if eng == "flashhead":
+        return 2 if str(gpu or "").upper() == "H100" else 1
     g = str(gpu or "").upper()
     if g == "H100":
         return 6
@@ -150,12 +206,12 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
     size_bytes = int(data.get("size_bytes") or 0)
     sha256 = str(data.get("sha256") or "").strip().lower()
     offload_pattern = str(data.get("offload_pattern") or "").strip()
-    reasoning = str(data.get("reasoning") or ("off" if engine == "laya" else "on")).strip().lower()
-    reasoning_effort = str(data.get("reasoning_effort") or ("off" if engine == "laya" else "low")).strip().lower()
+    reasoning = str(data.get("reasoning") or ("off" if engine != "llama_cpp" else "on")).strip().lower()
+    reasoning_effort = str(data.get("reasoning_effort") or ("off" if engine != "llama_cpp" else "low")).strip().lower()
     laya_models = str(data.get("laya_models") or "").strip()
 
     if engine not in ALLOWED_ENGINES:
-        raise ValueError("引擎仅支持 llama_cpp 或 laya。")
+        raise ValueError(f"引擎仅支持 {', '.join(ALLOWED_ENGINES)}。")
     if not SAFE_ALIAS_RE.fullmatch(alias):
         raise ValueError("模型别名格式无效（仅支持字母、数字及 . _ : / -，最长 80 字符）。")
     if engine == "llama_cpp":

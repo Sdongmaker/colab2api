@@ -736,7 +736,7 @@ class RuntimeManager:
             if alias and alias not in aliases:
                 aliases.append(alias)
         for rec in self.db.list_workers():
-            if rec.engine == "laya" and rec.model_alias and rec.model_alias not in aliases:
+            if rec.engine != "llama_cpp" and rec.model_alias and rec.model_alias not in aliases:
                 aliases.append(rec.model_alias)
         return aliases
 
@@ -838,7 +838,8 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix = "laya" if profile.engine == "laya" else "qwen4"
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar"}
+        prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
 
         rec = self.db.create_worker(
@@ -903,7 +904,8 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix = "laya" if profile.engine == "laya" else "qwen4"
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar"}
+        prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
         rec = self.db.create_worker(
             worker_id=worker_id,
@@ -1275,11 +1277,12 @@ class RuntimeManager:
                         with self._lock:
                             if stage == "preparing":
                                 st.phase = "preparing"
-                                st.message = (
-                                    "正在安装并初始化 Laya 决策引擎…"
-                                    if worker_profile.engine == "laya"
-                                    else "正在编译 llama.cpp 并下载/校验模型权重…"
-                                )
+                                stage_msgs = {
+                                    "laya": "正在安装并初始化 Laya 决策引擎…",
+                                    "tts": "正在安装并初始化 VoxCPM2 语音克隆引擎…",
+                                    "flashhead": "正在拉取并初始化 SoulX-FlashHead 实时口型渲染引擎…",
+                                }
+                                st.message = stage_msgs.get(worker_profile.engine, "正在编译 llama.cpp 并下载/校验模型权重…")
                                 st.append_log(st.message)
                             elif stage == "loading":
                                 st.phase = "loading"

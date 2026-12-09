@@ -1,8 +1,10 @@
 """FastAPI application for the multi-account, multi-GPU concurrent Colab Web Control Panel."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import http.client
 import os
 import threading
 import time
@@ -15,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -1198,5 +1200,66 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
     def close_channel() -> dict[str, Any]:
         svc.tunnel.close_channel()
         return _serialize_channel()
+
+    # --- Channel-Key Authenticated /v1/* Pass-Through for Remote Clients (e.g. Local Live Streamer) ---
+
+    @app.api_route("/v1/{subpath:path}", methods=["GET", "POST"])
+    async def proxy_gateway_v1(subpath: str, request: Request) -> Response:
+        if not svc.gateway.is_running or svc.gateway.bound_port is None:
+            svc.gateway.start()
+        gw_port = svc.gateway.bound_port
+        if gw_port is None:
+            raise HTTPException(status_code=503, detail="Inference gateway is not running.")
+
+        target_path = "/health" if subpath == "health" else f"/v1/{subpath}"
+        if request.url.query:
+            target_path = f"{target_path}?{request.url.query}"
+        body = await request.body()
+        fwd_headers: dict[str, str] = {}
+        for hname in ("Authorization", "Content-Type", "X-Avatar-Meta", "X-Session-Key"):
+            hval = request.headers.get(hname)
+            if hval:
+                fwd_headers[hname] = hval
+
+        method = request.method
+
+        def _open_upstream():
+            c = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=330)
+            try:
+                c.request(method, target_path, body=body if body else None, headers=fwd_headers)
+                r = c.getresponse()
+                return c, r
+            except Exception:
+                c.close()
+                raise
+
+        try:
+            conn, resp = await asyncio.to_thread(_open_upstream)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gateway proxy error: {exc}") from exc
+
+        status_code = resp.status
+        out_headers: dict[str, str] = {"Cache-Control": "no-store"}
+        content_type = resp.getheader("Content-Type") or "application/json"
+        for hk, hv in resp.getheaders():
+            if hk.lower().startswith("x-"):
+                out_headers[hk] = hv
+
+        async def _iter_upstream():
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(resp.read, 16384)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                conn.close()
+
+        return StreamingResponse(
+            _iter_upstream(),
+            status_code=status_code,
+            media_type=content_type,
+            headers=out_headers,
+        )
 
     return app

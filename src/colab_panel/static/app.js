@@ -610,8 +610,16 @@
             : `<span class="pill pill-muted" title="标准 CLI 转发">标准链路</span>`
           : "";
 
+      const badgeClass =
+        w.engine === "flashhead"
+          ? "pill-ok"
+          : w.engine === "tts"
+          ? "pill-warn"
+          : w.engine === "laya"
+          ? "pill-hunt"
+          : "pill-muted";
       const modelBadge = w.model_alias
-        ? `<span class="pill ${w.engine === "laya" ? "pill-hunt" : "pill-muted"}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
+        ? `<span class="pill ${badgeClass}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
         : "";
 
       card.innerHTML = `
@@ -885,8 +893,10 @@
   }
 
   function recommendedConcurrencyFor(gpu, modelPreset) {
-    const isLaya = (modelPreset || "").startsWith("laya");
-    if (isLaya) return 6;
+    const p = modelPreset || "";
+    if (p.startsWith("laya")) return 6;
+    if (p.startsWith("voxcpm")) return 4;
+    if (p.startsWith("flashhead")) return gpu === "H100" ? 2 : 1;
     if (gpu === "H100") return 6;
     if (gpu === "A100") return 4;
     if (gpu === "G4") return 2;

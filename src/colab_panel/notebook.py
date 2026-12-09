@@ -738,8 +738,13 @@ class _MiniWSClient:
     def send_json(self, obj):
         self.send_frame(0x1, _tjson.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
-    def recv_text(self):
+    def send_binary(self, req_id, kind_byte, payload_bytes):
+        hdr = str(req_id).encode("ascii", errors="ignore")[:16].ljust(16, b" ") + bytes([int(kind_byte) & 0xFF])
+        self.send_frame(0x2, hdr + payload_bytes)
+
+    def recv_message(self):
         chunks = []
+        msg_opcode = None
         while True:
             b1, b2 = self._recv_exact(2)
             fin = (b1 & 0x80) != 0
@@ -761,9 +766,20 @@ class _MiniWSClient:
                 continue
             if opcode == 0xA:
                 continue
+            if msg_opcode is None and opcode in (0x1, 0x2):
+                msg_opcode = opcode
             chunks.append(payload)
             if fin:
-                return b"".join(chunks).decode("utf-8", errors="replace")
+                raw_bytes = b"".join(chunks)
+                if msg_opcode == 0x2:
+                    return 0x2, raw_bytes
+                return 0x1, raw_bytes.decode("utf-8", errors="replace")
+
+    def recv_text(self):
+        op, data = self.recv_message()
+        if op == 0x2:
+            return data.decode("utf-8", errors="replace")
+        return data
 
     def close(self):
         self.closed = True
@@ -854,6 +870,81 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
             except Exception:
                 pass
 
+    def _handle_tts(ws, req_id, body):
+        try:
+            with qwen_idle.activity():
+                with local_sess.post(
+                    local_base + "/v1/audio/speech",
+                    json=body,
+                    headers=_auth_headers(),
+                    stream=True,
+                    timeout=(5, 180),
+                ) as resp:
+                    resp_hdrs = {
+                        "Content-Type": resp.headers.get("Content-Type", "audio/pcm"),
+                        "X-Sample-Rate": resp.headers.get("X-Sample-Rate", "48000"),
+                    }
+                    ws.send_json({"type": "status", "id": req_id, "code": resp.status_code, "headers": resp_hdrs})
+                    if resp.ok:
+                        for chunk in resp.iter_content(chunk_size=16384):
+                            if chunk:
+                                ws.send_binary(req_id, 1, chunk)
+                    else:
+                        ws.send_binary(req_id, 2, resp.content)
+                    ws.send_json({"type": "done", "id": req_id})
+        except Exception as exc:
+            try:
+                ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+
+    def _handle_avatar(ws, req_id, meta, audio_bytes=b""):
+        try:
+            with qwen_idle.activity():
+                action = str((meta or {}).get("action") or "render")
+                if action == "prepare":
+                    with local_sess.post(
+                        local_base + "/v1/avatar/prepare",
+                        json=meta,
+                        headers=_auth_headers(),
+                        timeout=(5, 180),
+                    ) as resp:
+                        ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
+                        ws.send_binary(req_id, 2, resp.content)
+                        ws.send_json({"type": "done", "id": req_id})
+                    return
+
+                hdrs = {
+                    **_auth_headers(),
+                    "Content-Type": "application/octet-stream",
+                    "X-Avatar-Meta": _tb64.b64encode(_tjson.dumps(meta or {}, ensure_ascii=False).encode("utf-8")).decode("ascii"),
+                }
+                with local_sess.post(
+                    local_base + "/v1/avatar/render",
+                    data=audio_bytes,
+                    headers=hdrs,
+                    stream=True,
+                    timeout=(5, 240),
+                ) as resp:
+                    resp_hdrs = {
+                        "Content-Type": resp.headers.get("Content-Type", "application/octet-stream"),
+                        "X-Avatar-FPS": resp.headers.get("X-Avatar-FPS", "25"),
+                        "X-Avatar-Format": resp.headers.get("X-Avatar-Format", "mp4"),
+                    }
+                    ws.send_json({"type": "status", "id": req_id, "code": resp.status_code, "headers": resp_hdrs})
+                    if resp.ok:
+                        for chunk in resp.iter_content(chunk_size=32768):
+                            if chunk:
+                                ws.send_binary(req_id, 1, chunk)
+                    else:
+                        ws.send_binary(req_id, 2, resp.content)
+                    ws.send_json({"type": "done", "id": req_id})
+        except Exception as exc:
+            try:
+                ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+
     def _handle_rpc(ws, msg):
         req_id = msg.get("id", "")
         mtype = msg.get("type")
@@ -883,19 +974,36 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
                 ws.send_json({"type": "hello", "gpu": gpu_name, "parallel": int(parallel), "version": 1})
                 ready_ev.set()
                 backoff = 1.5
+                pending_bin = {}
                 while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
                     try:
-                        raw = ws.recv_text()
+                        op, raw = ws.recv_message()
                     except _tsocket.timeout:
+                        continue
+                    if op == 0x2:
+                        if len(raw) >= 17:
+                            rid = raw[:16].decode("ascii", errors="ignore").strip()
+                            bdata = raw[17:]
+                            pmsg = pending_bin.pop(rid, None)
+                            if pmsg is not None and pmsg.get("type") == "avatar":
+                                pool.submit(_handle_avatar, ws, rid, pmsg.get("body") or {}, bdata)
                         continue
                     msg = _tjson.loads(raw)
                     mtype = msg.get("type")
+                    rid = msg.get("id", "")
                     if mtype == "ping":
                         ws.send_json({"type": "pong", "ts": msg.get("ts")})
                     elif mtype == "chat":
-                        pool.submit(_handle_chat, ws, msg.get("id", ""), msg.get("body") or {})
+                        pool.submit(_handle_chat, ws, rid, msg.get("body") or {})
                     elif mtype == "systemone":
-                        pool.submit(_handle_systemone, ws, msg.get("id", ""), msg.get("body") or {})
+                        pool.submit(_handle_systemone, ws, rid, msg.get("body") or {})
+                    elif mtype == "tts":
+                        pool.submit(_handle_tts, ws, rid, msg.get("body") or {})
+                    elif mtype == "avatar":
+                        if msg.get("has_binary"):
+                            pending_bin[rid] = msg
+                        else:
+                            pool.submit(_handle_avatar, ws, rid, msg.get("body") or {}, b"")
                     elif mtype in ("monitor", "policy"):
                         pool.submit(_handle_rpc, ws, msg)
             except Exception:
@@ -1164,6 +1272,642 @@ print("COLABPANEL_STAGE ready", flush=True)
 """).lstrip()
 
 
+def build_tts_bootstrap_script(
+    *,
+    requested_gpu: str,
+    idle_minutes: int,
+    keep_alive: bool,
+    max_concurrency: int = 4,
+    tunnel_url: str = "",
+    tunnel_token: str = "",
+    model_profile: ModelProfile | None = None,
+) -> str:
+    """Build Colab GPU bootstrap script for OpenBMB VoxCPM2 streaming multilingual voice-cloning TTS."""
+    profile = model_profile or ModelProfile(preset_id="voxcpm2-2b", engine="tts", alias="voxcpm2", repo="openbmb/VoxCPM2")
+    parallel = max(1, int(max_concurrency))
+    repo_id = profile.repo or "openbmb/VoxCPM2"
+    monitor_inline = build_monitor_script()
+
+    tts_server_py = dedent(f"""
+import base64
+import hashlib
+import io
+import os
+import threading
+from pathlib import Path
+import numpy as np
+import soundfile as sf
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+KEY = os.environ["QWEN_API_KEY"]
+REPO_ID = {repo_id!r}
+VOICES_DIR = Path(os.environ["QWEN_DIR"]) / "voices"
+VOICES_DIR.mkdir(parents=True, exist_ok=True)
+
+from voxcpm import VoxCPM
+
+_model_lock = threading.Lock()
+model = VoxCPM.from_pretrained(REPO_ID, load_denoiser=False)
+NATIVE_SR = int(getattr(getattr(model, "tts_model", None), "sample_rate", 48000) or 48000)
+
+app = FastAPI(title="Colab2API VoxCPM2 TTS Worker")
+
+
+def _check_key(req: Request) -> None:
+    auth = req.headers.get("Authorization", "")
+    if auth != f"Bearer {{KEY}}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _resample_f32(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    if target_sr <= 0 or target_sr == orig_sr or wav.size == 0:
+        return wav
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+        g = gcd(orig_sr, target_sr)
+        return resample_poly(wav, target_sr // g, orig_sr // g).astype(np.float32)
+    except Exception:
+        new_len = max(1, int(round(wav.shape[0] * (target_sr / float(orig_sr)))))
+        x_old = np.linspace(0.0, 1.0, num=wav.shape[0], endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+        return np.interp(x_new, x_old, wav).astype(np.float32)
+
+
+def _resolve_ref_wav(body: dict) -> tuple[str | None, str | None]:
+    prompt_text = (body.get("prompt_text") or "").strip() or None
+    ref_b64 = body.get("reference_audio_b64")
+    voice_id = (body.get("voice_id") or "").strip()
+    if isinstance(ref_b64, str) and ref_b64.strip():
+        raw = base64.b64decode(ref_b64)
+        vid = voice_id or hashlib.sha256(raw).hexdigest()[:16]
+        vpath = VOICES_DIR / f"{{vid}}.wav"
+        if not vpath.exists():
+            vpath.write_bytes(raw)
+        return str(vpath), prompt_text
+    if voice_id:
+        vpath = VOICES_DIR / f"{{voice_id}}.wav"
+        if vpath.exists():
+            return str(vpath), prompt_text
+    return None, None
+
+
+@app.get("/health")
+def health():
+    return {{"status": "ok", "model": REPO_ID, "sample_rate": NATIVE_SR}}
+
+
+@app.post("/v1/audio/speech")
+async def speech(req: Request):
+    _check_key(req)
+    body = await req.json()
+    text = str(body.get("input") or body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Missing 'input' text.")
+    fmt = str(body.get("response_format") or "pcm").lower()
+    target_sr = int(body.get("sample_rate") or NATIVE_SR)
+    cfg_val = float(body.get("cfg_value") or 2.0)
+    steps = int(body.get("inference_timesteps") or 10)
+    ref_path, prompt_text = _resolve_ref_wav(body)
+
+    gen_kwargs = {{"text": text, "cfg_value": cfg_val, "inference_timesteps": steps}}
+    if ref_path:
+        gen_kwargs["reference_wav_path"] = ref_path
+        if prompt_text:
+            gen_kwargs["prompt_wav_path"] = ref_path
+            gen_kwargs["prompt_text"] = prompt_text
+
+    if fmt == "wav":
+        with _model_lock:
+            pieces = [np.asarray(c, dtype=np.float32).reshape(-1) for c in model.generate_streaming(**gen_kwargs)]
+        full = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+        full = _resample_f32(full, NATIVE_SR, target_sr)
+        buf = io.BytesIO()
+        sf.write(buf, full, target_sr, format="WAV", subtype="PCM_16")
+        return Response(
+            content=buf.getvalue(),
+            media_type="audio/wav",
+            headers={{"X-Sample-Rate": str(target_sr)}},
+        )
+
+    def _iter_pcm():
+        with _model_lock:
+            for chunk in model.generate_streaming(**gen_kwargs):
+                arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                arr = _resample_f32(arr, NATIVE_SR, target_sr)
+                pcm16 = np.clip(arr * 32767.0, -32768, 32767).astype("<i2")
+                yield pcm16.tobytes()
+
+    return StreamingResponse(
+        _iter_pcm(),
+        media_type="audio/pcm",
+        headers={{"X-Sample-Rate": str(target_sr)}},
+    )
+""").lstrip()
+
+    server_literal = json.dumps(tts_server_py)
+    return dedent(f"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import requests
+
+requested_gpu = {requested_gpu!r}
+idle_minutes = {int(idle_minutes)!r}
+keep_alive_enabled = {bool(keep_alive)!r}
+
+{IDLE_GUARD_PY}
+
+if globals().get("qwen_idle") is None:
+    qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
+else:
+    qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
+
+root = Path("/content/voxcpm2-serve")
+root.mkdir(exist_ok=True, parents=True)
+if not shutil.which("nvidia-smi"):
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 GPU 后启动。")
+hardware = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True).strip()
+print("COLABPANEL_HARDWARE " + hardware, flush=True)
+
+key_file = root / "upstream.key"
+if not key_file.exists() or not key_file.read_text(encoding="utf-8").strip():
+    key_file.write_text(secrets.token_urlsafe(24) + "\\n", encoding="utf-8")
+local_key = key_file.read_text(encoding="utf-8").strip().splitlines()[0]
+local_base = "http://127.0.0.1:18080"
+log_path = root / "server.log"
+server_py_path = root / "tts_server.py"
+server_py_path.write_text({server_literal}, encoding="utf-8")
+
+env = {{
+    **os.environ,
+    "QWEN_DIR": str(root),
+    "QWEN_KEY_FILE": str(key_file),
+    "QWEN_API_KEY": local_key,
+}}
+
+
+def model_is_ready(headers=None):
+    try:
+        return requests.get(local_base + "/health", headers=headers or {{}}, timeout=3).ok
+    except requests.RequestException:
+        return False
+
+
+def ensure_tts_server():
+    global qwen_process
+    headers = {{"Authorization": "Bearer " + local_key}}
+    if model_is_ready(headers):
+        return headers
+    print("COLABPANEL_STAGE preparing", flush=True)
+    if importlib.util.find_spec("voxcpm") is None:
+        print("正在安装 voxcpm 流式语音克隆引擎…", flush=True)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "-U", "voxcpm", "soundfile", "scipy", "fastapi", "uvicorn"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print((proc.stdout or "")[-2500:], flush=True)
+            raise RuntimeError("voxcpm 安装失败，请查看上方日志。")
+
+    _prev = globals().get("qwen_process")
+    if _prev is not None and _prev.poll() is None:
+        _prev.terminate()
+        try:
+            _prev.wait(timeout=8)
+        except Exception:
+            _prev.kill()
+    subprocess.run(["pkill", "-f", "tts_server:app"], check=False)
+    time.sleep(0.5)
+
+    print("COLABPANEL_STAGE loading", flush=True)
+    with socket.socket() as sock:
+        if sock.connect_ex(("127.0.0.1", 18080)) == 0:
+            raise RuntimeError("18080 端口已被占用，请检查 server.log。")
+
+    cmd = [sys.executable, "-m", "uvicorn", "tts_server:app", "--app-dir", str(root), "--host", "127.0.0.1", "--port", "18080"]
+    with log_path.open("wb") as log:
+        qwen_process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        if qwen_process.poll() is not None:
+            print(log_path.read_text(errors="replace")[-3500:].replace(local_key, "[已隐藏]"), flush=True)
+            raise RuntimeError("服务启动失败，请查看上方日志。")
+        if model_is_ready(headers):
+            return headers
+        time.sleep(1.0)
+    raise TimeoutError("VoxCPM2 加载超过 15 分钟。")
+
+
+{DIRECT_TUNNEL_AGENT_PY}
+
+print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+with qwen_idle.activity():
+    _hdrs = ensure_tts_server()
+    _r = requests.post(
+        local_base + "/v1/audio/speech",
+        headers=_hdrs,
+        json={{"input": "你好，语音服务已就绪。", "response_format": "pcm", "sample_rate": 16000}},
+        timeout=(5, 120),
+    )
+    _r.raise_for_status()
+    print("COLABPANEL_REPLY " + json.dumps({{"reply": f"VoxCPM2 自检通过（生成 {{len(_r.content)}} 字节 PCM 音频）"}}, ensure_ascii=False), flush=True)
+
+if {tunnel_url!r} and {tunnel_token!r}:
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
+print("COLABPANEL_STAGE ready", flush=True)
+{monitor_inline}
+""").lstrip()
+
+
+def build_flashhead_bootstrap_script(
+    *,
+    requested_gpu: str,
+    idle_minutes: int,
+    keep_alive: bool,
+    max_concurrency: int = 1,
+    tunnel_url: str = "",
+    tunnel_token: str = "",
+    model_profile: ModelProfile | None = None,
+) -> str:
+    """Build Colab H100/A100/L4 bootstrap script for SoulX-FlashHead (Pro/Lite) real-time talking-head rendering."""
+    profile = model_profile or ModelProfile(
+        preset_id="flashhead-pro",
+        engine="flashhead",
+        alias="flashhead-pro",
+        repo="Soul-AILab/SoulX-FlashHead-1_3B",
+        laya_models="pro",
+    )
+    model_type = "lite" if str(profile.laya_models or "").lower() == "lite" else "pro"
+    parallel = max(1, int(max_concurrency))
+    ckpt_repo = profile.repo or "Soul-AILab/SoulX-FlashHead-1_3B"
+    monitor_inline = build_monitor_script()
+
+    avatar_server_py = dedent(f"""
+import base64
+import hashlib
+import inspect
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+import cv2
+import numpy as np
+import soundfile as sf
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+
+ROOT = Path(os.environ["QWEN_DIR"])
+REPO_DIR = ROOT / "SoulX-FlashHead"
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+KEY = os.environ["QWEN_API_KEY"]
+MODEL_TYPE = {model_type!r}
+CKPT_DIR = str(ROOT / "models" / "SoulX-FlashHead-1_3B")
+WAV2VEC_DIR = str(ROOT / "models" / "wav2vec2-base-960h")
+AVATARS_DIR = ROOT / "avatars"
+AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+
+from flash_head.inference import (
+    get_audio_embedding,
+    get_base_data,
+    get_infer_params,
+    get_pipeline,
+    run_pipeline,
+)
+
+_pipe_lock = threading.Lock()
+pipeline = get_pipeline(world_size=1, ckpt_dir=CKPT_DIR, model_type=MODEL_TYPE, wav2vec_dir=WAV2VEC_DIR)
+_avatar_cache: dict[str, dict] = {{}}
+
+app = FastAPI(title="Colab2API SoulX-FlashHead Worker")
+
+
+def _check_key(req: Request) -> None:
+    if req.headers.get("Authorization", "") != f"Bearer {{KEY}}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _call_compat(fn, **candidates):
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = {{k: v for k, v in candidates.items() if accepts_var_kw or k in params}}
+    return fn(**filtered)
+
+
+def _prepare_avatar_entry(avatar_id: str, img_bytes: bytes, use_face_crop: bool = False) -> Path:
+    img_path = AVATARS_DIR / f"{{avatar_id}}.png"
+    img_path.write_bytes(img_bytes)
+    with _pipe_lock:
+        base_data = _call_compat(
+            get_base_data,
+            pipeline=pipeline,
+            cond_image=str(img_path),
+            image_path=str(img_path),
+            use_face_crop=use_face_crop,
+            seed=42,
+        )
+    _avatar_cache[avatar_id] = {{"path": img_path, "base_data": base_data}}
+    return img_path
+
+
+@app.get("/health")
+def health():
+    return {{"status": "ok", "model_type": MODEL_TYPE, "cached_avatars": list(_avatar_cache.keys())}}
+
+
+@app.post("/v1/avatar/prepare")
+async def prepare_avatar(req: Request):
+    _check_key(req)
+    body = await req.json()
+    img_b64 = body.get("image_b64") or ""
+    if not img_b64:
+        raise HTTPException(status_code=400, detail="Missing image_b64")
+    raw = base64.b64decode(img_b64)
+    aid = str(body.get("avatar_id") or hashlib.sha256(raw).hexdigest()[:16])
+    use_crop = bool(body.get("use_face_crop", False))
+    p = _prepare_avatar_entry(aid, raw, use_face_crop=use_crop)
+    return {{"ok": True, "avatar_id": aid, "path": str(p), "model_type": MODEL_TYPE}}
+
+
+def _decode_audio_to_16k_f32(raw_audio: bytes, input_sr: int = 16000) -> np.ndarray:
+    if raw_audio[:4] == b"RIFF":
+        arr, sr = sf.read(io.BytesIO(raw_audio), dtype="float32")
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+    else:
+        arr = np.frombuffer(raw_audio, dtype="<i2").astype(np.float32) / 32768.0
+        sr = input_sr
+    if sr != 16000 and arr.size > 0:
+        import librosa
+        arr = librosa.resample(arr, orig_sr=sr, target_sr=16000)
+    return arr.astype(np.float32)
+
+
+def _encode_frames_to_mp4(frames_rgb: list[np.ndarray], audio_16k: np.ndarray, fps: int) -> bytes:
+    if not frames_rgb:
+        return b""
+    h, w = frames_rgb[0].shape[:2]
+    # Ensure even dimensions for H.264
+    h2, w2 = (h // 2) * 2, (w // 2) * 2
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        wav_p = td_p / "a.wav"
+        out_p = td_p / "out.mp4"
+        sf.write(str(wav_p), audio_16k, 16000, format="WAV", subtype="PCM_16")
+        # Prefer NVENC hardware encoding on H100/A100/L4, fallback to libx264 ultrafast
+        for vcodec in (["-c:v", "h264_nvenc", "-preset", "p1", "-b:v", "3M"], ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]):
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{{w2}}x{{h2}}", "-r", str(fps), "-i", "pipe:0",
+                "-i", str(wav_p),
+                *vcodec, "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                str(out_p),
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            try:
+                for fr in frames_rgb:
+                    arr = np.asarray(fr, dtype=np.uint8)
+                    if arr.shape[0] != h2 or arr.shape[1] != w2:
+                        arr = arr[:h2, :w2]
+                    proc.stdin.write(arr.tobytes())
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            if proc.wait() == 0 and out_p.exists() and out_p.stat().st_size > 0:
+                return out_p.read_bytes()
+    return b""
+
+
+@app.post("/v1/avatar/render")
+async def render_avatar(req: Request):
+    _check_key(req)
+    meta_b64 = req.headers.get("X-Avatar-Meta", "")
+    meta = json.loads(base64.b64decode(meta_b64).decode("utf-8")) if meta_b64 else {{}}
+    raw_audio = await req.body()
+    if not raw_audio:
+        raise HTTPException(status_code=400, detail="Empty audio payload")
+
+    avatar_id = str(meta.get("avatar_id") or "default")
+    if avatar_id not in _avatar_cache:
+        img_b64 = meta.get("image_b64")
+        if not img_b64:
+            raise HTTPException(status_code=404, detail=f"Avatar '{{avatar_id}}' not prepared; call /v1/avatar/prepare or pass image_b64.")
+        _prepare_avatar_entry(avatar_id, base64.b64decode(img_b64), use_face_crop=bool(meta.get("use_face_crop", False)))
+
+    entry = _avatar_cache[avatar_id]
+    fps = int(meta.get("fps") or 25)
+    input_sr = int(meta.get("sample_rate") or 16000)
+    out_fmt = str(meta.get("output_format") or "mp4").lower()
+    audio_16k = _decode_audio_to_16k_f32(raw_audio, input_sr=input_sr)
+
+    t0 = time.monotonic()
+    with _pipe_lock:
+        infer_params = _call_compat(get_infer_params, pipeline=pipeline, model_type=MODEL_TYPE)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            sf.write(tf.name, audio_16k, 16000)
+            tmp_wav = tf.name
+        try:
+            audio_emb = _call_compat(
+                get_audio_embedding,
+                pipeline=pipeline,
+                audio_path=tmp_wav,
+                speech_array=audio_16k,
+                infer_params=infer_params,
+            )
+            raw_out = _call_compat(
+                run_pipeline,
+                pipeline=pipeline,
+                base_data=entry["base_data"],
+                infer_params=infer_params,
+                audio_embedding=audio_emb,
+                cond_image=str(entry["path"]),
+                audio_path=tmp_wav,
+                seed=int(meta.get("seed") or 42),
+            )
+        finally:
+            try:
+                os.unlink(tmp_wav)
+            except OSError:
+                pass
+
+    frames_np = list(raw_out) if not isinstance(raw_out, np.ndarray) else [raw_out[i] for i in range(raw_out.shape[0])]
+    elapsed = max(0.001, time.monotonic() - t0)
+    eff_fps = round(len(frames_np) / elapsed, 1)
+
+    if out_fmt == "frame_stream":
+        def _iter_jpegs():
+            for idx, fr in enumerate(frames_np):
+                bgr = cv2.cvtColor(np.asarray(fr, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+                ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                if ok:
+                    jb = enc.tobytes()
+                    yield len(jb).to_bytes(4, "big") + idx.to_bytes(4, "big") + jb
+
+        return StreamingResponse(
+            _iter_jpegs(),
+            media_type="application/x-flashhead-frames",
+            headers={{"X-Avatar-FPS": str(fps), "X-Render-FPS": str(eff_fps), "X-Avatar-Format": "frame_stream"}},
+        )
+
+    mp4_bytes = _encode_frames_to_mp4(frames_np, audio_16k, fps=fps)
+    return Response(
+        content=mp4_bytes,
+        media_type="video/mp4",
+        headers={{"X-Avatar-FPS": str(fps), "X-Render-FPS": str(eff_fps), "X-Avatar-Format": "mp4"}},
+    )
+""").lstrip()
+
+    server_literal = json.dumps(avatar_server_py)
+    return dedent(f"""
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import requests
+
+requested_gpu = {requested_gpu!r}
+idle_minutes = {int(idle_minutes)!r}
+keep_alive_enabled = {bool(keep_alive)!r}
+
+{IDLE_GUARD_PY}
+
+if globals().get("qwen_idle") is None:
+    qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
+else:
+    qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
+
+root = Path("/content/flashhead-serve")
+root.mkdir(exist_ok=True, parents=True)
+if not shutil.which("nvidia-smi"):
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 GPU 后启动。")
+hardware = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True).strip()
+print("COLABPANEL_HARDWARE " + hardware, flush=True)
+
+key_file = root / "upstream.key"
+if not key_file.exists() or not key_file.read_text(encoding="utf-8").strip():
+    key_file.write_text(secrets.token_urlsafe(24) + "\\n", encoding="utf-8")
+local_key = key_file.read_text(encoding="utf-8").strip().splitlines()[0]
+local_base = "http://127.0.0.1:18080"
+log_path = root / "server.log"
+(root / "avatar_server.py").write_text({server_literal}, encoding="utf-8")
+
+env = {{
+    **os.environ,
+    "QWEN_DIR": str(root),
+    "QWEN_KEY_FILE": str(key_file),
+    "QWEN_API_KEY": local_key,
+    "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor_cache"),
+}}
+if {model_type!r} == "pro":
+    env["FLASHHEAD_LOSSY_ACCEL"] = "1"
+
+
+def model_is_ready(headers=None):
+    try:
+        return requests.get(local_base + "/health", headers=headers or {{}}, timeout=3).ok
+    except requests.RequestException:
+        return False
+
+
+def ensure_flashhead_server():
+    global qwen_process
+    headers = {{"Authorization": "Bearer " + local_key}}
+    if model_is_ready(headers):
+        return headers
+
+    print("COLABPANEL_STAGE preparing", flush=True)
+    repo_dir = root / "SoulX-FlashHead"
+    if not (repo_dir / "flash_head").exists():
+        print("正在拉取 SoulX-FlashHead 源码并安装实时口型渲染依赖…", flush=True)
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Soul-AILab/SoulX-FlashHead.git", str(repo_dir)], check=True)
+        req_file = repo_dir / "requirements.txt"
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub", "fastapi", "uvicorn", "soundfile", "librosa", "einops", "easydict", "ftfy", "opencv-python-headless"], check=True)
+        if req_file.exists():
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)], check=False)
+
+    ckpt_dir = root / "models" / "SoulX-FlashHead-1_3B"
+    w2v_dir = root / "models" / "wav2vec2-base-960h"
+    if not ckpt_dir.exists() or not any(ckpt_dir.iterdir()):
+        print(f"正在下载 {ckpt_repo} 与 wav2vec2 权重…", flush=True)
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id={ckpt_repo!r}, local_dir=str(ckpt_dir))
+        snapshot_download(repo_id="facebook/wav2vec2-base-960h", local_dir=str(w2v_dir))
+
+    _prev = globals().get("qwen_process")
+    if _prev is not None and _prev.poll() is None:
+        _prev.terminate()
+        try:
+            _prev.wait(timeout=8)
+        except Exception:
+            _prev.kill()
+    subprocess.run(["pkill", "-f", "avatar_server:app"], check=False)
+    time.sleep(0.5)
+
+    print("COLABPANEL_STAGE loading", flush=True)
+    with socket.socket() as sock:
+        if sock.connect_ex(("127.0.0.1", 18080)) == 0:
+            raise RuntimeError("18080 端口已被占用，请检查 server.log。")
+
+    cmd = [sys.executable, "-m", "uvicorn", "avatar_server:app", "--app-dir", str(root), "--host", "127.0.0.1", "--port", "18080"]
+    with log_path.open("wb") as log:
+        qwen_process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    deadline = time.monotonic() + 1200
+    while time.monotonic() < deadline:
+        if qwen_process.poll() is not None:
+            print(log_path.read_text(errors="replace")[-3500:].replace(local_key, "[已隐藏]"), flush=True)
+            raise RuntimeError("FlashHead 服务启动失败，请查看上方日志。")
+        if model_is_ready(headers):
+            return headers
+        time.sleep(1.5)
+    raise TimeoutError("FlashHead 加载超过 20 分钟。")
+
+
+{DIRECT_TUNNEL_AGENT_PY}
+
+print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+with qwen_idle.activity():
+    _hdrs = ensure_flashhead_server()
+    _h = requests.get(local_base + "/health", headers=_hdrs, timeout=10).json()
+    print("COLABPANEL_REPLY " + json.dumps({{"reply": f"SoulX-FlashHead ({{_h.get('model_type')}}) 渲染服务就绪"}}, ensure_ascii=False), flush=True)
+
+if {tunnel_url!r} and {tunnel_token!r}:
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
+print("COLABPANEL_STAGE ready", flush=True)
+{monitor_inline}
+""").lstrip()
+
+
 def build_remote_bootstrap_script(
     *,
     requested_gpu: str,
@@ -1182,6 +1926,26 @@ def build_remote_bootstrap_script(
     profile = model_profile or ModelProfile()
     if profile.engine == "laya":
         return build_laya_bootstrap_script(
+            requested_gpu=requested_gpu,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            max_concurrency=max_concurrency,
+            tunnel_url=tunnel_url,
+            tunnel_token=tunnel_token,
+            model_profile=profile,
+        )
+    if profile.engine == "tts":
+        return build_tts_bootstrap_script(
+            requested_gpu=requested_gpu,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            max_concurrency=max_concurrency,
+            tunnel_url=tunnel_url,
+            tunnel_token=tunnel_token,
+            model_profile=profile,
+        )
+    if profile.engine == "flashhead":
+        return build_flashhead_bootstrap_script(
             requested_gpu=requested_gpu,
             idle_minutes=idle_minutes,
             keep_alive=keep_alive,
