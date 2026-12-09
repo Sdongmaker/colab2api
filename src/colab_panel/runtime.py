@@ -1756,13 +1756,22 @@ class RuntimeManager:
                     return False
                 prev_exec = st.last_kernel_exec_at or st.ready_at or st.allocated_at
                 elapsed_sec = max(0, now_start - prev_exec) if prev_exec else None
+                restore_rem: float | None = None
+                if not rec.keep_alive and isinstance(st.telemetry, dict):
+                    idle_st = st.telemetry.get("idle_status")
+                    if isinstance(idle_st, dict) and idle_st.get("remaining_seconds") is not None:
+                        try:
+                            tel_age = max(0, now_start - int(st.telemetry_at or now_start))
+                            restore_rem = max(15.0, float(idle_st["remaining_seconds"]) - tel_age)
+                        except (TypeError, ValueError):
+                            restore_rem = None
 
             cli, cli_env = self._cli_command_and_env(rec.account_id, assign_retries=1, request_timeout=25)
             res = subprocess.run(
                 [*cli, "exec", "-s", rec.session_name, "--timeout", "25"],
                 check=False,
                 env=cli_env,
-                input=build_heartbeat_script(),
+                input=build_heartbeat_script(restore_remaining_seconds=restore_rem),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

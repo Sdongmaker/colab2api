@@ -404,11 +404,17 @@ class IdleRelease:
             self.active += 1
             self.lock.notify_all()
 
-    def begin_cell(self, *args, **kwargs):
+    def begin_cell(self, info=None, *args, **kwargs):
         with self.lock:
             if self.releasing or self.closed:
                 raise RuntimeError("该会话正在释放。请重新连接后再提问。")
-            self._silent_cell = False
+            raw = getattr(info, "raw_cell", "") or ""
+            self._silent_cell = (
+                "os.chdir('/content')" in raw
+                or 'os.chdir("/content")' in raw
+                or "COLABPANEL_HEARTBEAT" in raw
+                or "COLABPANEL_MONITOR" in raw
+            )
             self.active += 1
             self.lock.notify_all()
 
@@ -1000,9 +1006,6 @@ keep_alive_enabled = {bool(keep_alive)!r}
 
 if globals().get("qwen_idle") is None:
     qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
-    _events = get_ipython().events
-    _events.register("pre_run_cell", qwen_idle.begin_cell)
-    _events.register("post_run_cell", qwen_idle.end_cell)
 else:
     qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
 
@@ -1130,8 +1133,8 @@ def ensure_laya_server():
 {DIRECT_TUNNEL_AGENT_PY}
 
 print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
-_hdrs = ensure_laya_server()
 with qwen_idle.activity():
+    _hdrs = ensure_laya_server()
     _probe_resp = requests.post(
         local_base + "/v1/systemone",
         headers=_hdrs,
@@ -1207,9 +1210,6 @@ keep_alive_enabled = {bool(keep_alive)!r}
 
 if globals().get("qwen_idle") is None:
     qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
-    _events = get_ipython().events
-    _events.register("pre_run_cell", qwen_idle.begin_cell)
-    _events.register("post_run_cell", qwen_idle.end_cell)
 else:
     qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
 
@@ -1313,16 +1313,40 @@ else:
 """).lstrip()
 
 
-def build_heartbeat_script() -> str:
+def build_heartbeat_script(*, restore_remaining_seconds: float | None = None) -> str:
     """Silent Jupyter kernel heartbeat to prevent Google Colab's ~20m headless idle kill without resetting IdleRelease."""
-    return dedent("""
+    restore_val = None if restore_remaining_seconds is None else round(max(0.0, float(restore_remaining_seconds)), 1)
+    return dedent(f"""
 import json as _json
 import time as _time
 from pathlib import Path as _Path
-_hb_meta = {"ready": False, "keep_alive": None, "deadline_in": None}
+_hb_meta = {{"ready": False, "keep_alive": None, "deadline_in": None, "unhooked_legacy": False}}
 if "qwen_idle" in globals():
     if hasattr(qwen_idle, "mark_silent_cell"):
         qwen_idle.mark_silent_cell()
+    # Self-heal legacy kernels: detach IPython cell hooks so colab-cli's hidden os.chdir('/content') preamble never resets IdleRelease.
+    try:
+        _ip = get_ipython()
+        _cbs = getattr(getattr(_ip, "events", None), "callbacks", {{}})
+        _removed = False
+        for _ev_name in ("pre_run_cell", "post_run_cell"):
+            _lst = _cbs.get(_ev_name)
+            if isinstance(_lst, list):
+                _before = len(_lst)
+                _lst[:] = [fn for fn in _lst if getattr(fn, "__self__", None) is not qwen_idle]
+                if len(_lst) < _before:
+                    _removed = True
+        if _removed:
+            _hb_meta["unhooked_legacy"] = True
+            with qwen_idle.lock:
+                # Undo active increment from pre_run_cell of this very cell since post_run_cell was just detached.
+                qwen_idle.active = max(0, qwen_idle.active - 1)
+                _restore_rem = {restore_val!r}
+                if (not qwen_idle.keep_alive) and _restore_rem is not None:
+                    qwen_idle.deadline = min(qwen_idle.deadline, _time.monotonic() + float(_restore_rem))
+                qwen_idle.lock.notify_all()
+    except Exception:
+        pass
     try:
         with qwen_idle.lock:
             _hb_meta["keep_alive"] = bool(qwen_idle.keep_alive)
@@ -1333,7 +1357,7 @@ if "qwen_idle" in globals():
 if "model_is_ready" in globals() and "env" in globals():
     try:
         _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-        _hb_meta["ready"] = bool(model_is_ready({"Authorization": "Bearer " + _key}))
+        _hb_meta["ready"] = bool(model_is_ready({{"Authorization": "Bearer " + _key}}))
     except Exception:
         _hb_meta["ready"] = False
 print("COLABPANEL_HEARTBEAT " + _json.dumps(_hb_meta, ensure_ascii=False), flush=True)

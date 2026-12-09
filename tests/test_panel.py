@@ -1388,6 +1388,31 @@ def test_idle_release_silent_cell_does_not_reset_deadline_even_with_concurrent_a
         time.sleep(0.05)
         guard.end_cell()  # silent cell finishes -> must NOT move deadline further forward
         assert abs(guard.deadline - dl_after_inf) < 0.01
+
+        # 3. colab-cli hidden os.chdir('/content') preamble cell must auto-mark silent and NOT reset deadline
+        preamble_dl = time.monotonic() + 180.0
+        with guard.lock:
+            guard.deadline = preamble_dl
+        guard.begin_cell(types.SimpleNamespace(raw_cell="import os, warnings; os.makedirs('/content', exist_ok=True); os.chdir('/content')"))
+        guard.end_cell()
+        assert abs(guard.deadline - preamble_dl) < 0.05
+
+        # 4. Self-healing heartbeat script detaches legacy IPython cell hooks, restores active=0 & clamps deadline
+        from colab_panel.notebook import build_heartbeat_script
+
+        fake_events = types.SimpleNamespace(callbacks={"pre_run_cell": [guard.begin_cell], "post_run_cell": [guard.end_cell]})
+        hb_ns = {"qwen_idle": guard, "get_ipython": lambda: types.SimpleNamespace(events=fake_events)}
+        # Simulate colab-cli preamble having just bumped deadline to +600s and pre_run_cell having incremented active to 1
+        with guard.lock:
+            guard.deadline = time.monotonic() + 599.9
+            guard.active = 1
+        hb_code = build_heartbeat_script(restore_remaining_seconds=215.0)
+        exec(compile(hb_code, "<hb-self-heal>", "exec"), hb_ns)
+        assert fake_events.callbacks["pre_run_cell"] == []
+        assert fake_events.callbacks["post_run_cell"] == []
+        assert guard.active == 0
+        rem_after = guard.deadline - time.monotonic()
+        assert 210.0 <= rem_after <= 216.0
     finally:
         with guard.lock:
             guard.keep_alive = True
