@@ -1746,43 +1746,104 @@ def _decode_audio(raw_audio: bytes, input_sr: int = 16000) -> tuple[np.ndarray, 
     return orig_arr, int(sr), arr_16k
 
 
+_CACHED_VCODEC: list[str] | None = None
+
+
+def _pick_vcodec() -> list[str]:
+    global _CACHED_VCODEC
+    if _CACHED_VCODEC is not None:
+        return _CACHED_VCODEC
+    # Probe h264_nvenc once on startup; avoid wasting ~0.5s failing on every single render in containers without libnvidia-encode.
+    try:
+        probe = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=6,
+        )
+        if probe.returncode == 0:
+            _CACHED_VCODEC = ["-c:v", "h264_nvenc", "-preset", "p1", "-b:v", "4M"]
+            return _CACHED_VCODEC
+    except Exception:
+        pass
+    _CACHED_VCODEC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    return _CACHED_VCODEC
+
+
 def _encode_frames_to_mp4(frames_rgb: list[np.ndarray], audio_arr: np.ndarray, audio_sr: int, fps: int) -> bytes:
     if not frames_rgb:
         return b""
     h, w = frames_rgb[0].shape[:2]
     h2, w2 = (h // 2) * 2, (w // 2) * 2
+    vcodec = _pick_vcodec()
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         wav_p = td_p / "a.wav"
         out_p = td_p / "out.mp4"
         sf.write(str(wav_p), audio_arr, audio_sr, format="WAV", subtype="PCM_16")
-        for vcodec in (
-            ["-c:v", "h264_nvenc", "-preset", "p1", "-b:v", "3M"],
-            ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
-        ):
-            cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{{w2}}x{{h2}}", "-r", str(fps), "-i", "pipe:0",
-                "-i", str(wav_p),
-                *vcodec, "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k",
-                "-shortest", "-movflags", "+faststart",
-                str(out_p),
-            ]
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            assert proc.stdin is not None
-            try:
-                for fr in frames_rgb:
-                    arr = np.asarray(fr, dtype=np.uint8)
-                    if arr.shape[0] != h2 or arr.shape[1] != w2:
-                        arr = arr[:h2, :w2]
-                    proc.stdin.write(arr.tobytes())
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
-            if proc.wait() == 0 and out_p.exists() and out_p.stat().st_size > 0:
-                return out_p.read_bytes()
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{{w2}}x{{h2}}", "-r", str(fps), "-i", "pipe:0",
+            "-i", str(wav_p),
+            *vcodec, "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-shortest", "-movflags", "+faststart",
+            str(out_p),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        try:
+            for fr in frames_rgb:
+                arr = np.asarray(fr, dtype=np.uint8)
+                if arr.shape[0] != h2 or arr.shape[1] != w2:
+                    arr = arr[:h2, :w2]
+                proc.stdin.write(arr.tobytes())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        if proc.wait() == 0 and out_p.exists() and out_p.stat().st_size > 0:
+            return out_p.read_bytes()
     return b""
+
+
+@app.post("/v1/audio/speech")
+async def proxy_sidecar_tts(req: Request):
+    \"\"\"Proxy /v1/audio/speech to co-located high-speed VoxCPM2 sidecar on 127.0.0.1:18081 when running on H100.\"\"\"
+    _check_key(req)
+    body = await req.body()
+    import requests as _rq
+    try:
+        upstream = _rq.post(
+            "http://127.0.0.1:18081/v1/audio/speech",
+            data=body,
+            headers={{"Authorization": f"Bearer {{KEY}}", "Content-Type": "application/json"}},
+            stream=True,
+            timeout=(5, 120),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Co-located TTS sidecar unavailable: {{exc}}")
+    if not upstream.ok:
+        content = upstream.content
+        upstream.close()
+        return Response(content=content, status_code=upstream.status_code, media_type="application/json")
+    resp_hdrs = {{
+        "X-Sample-Rate": upstream.headers.get("X-Sample-Rate", "48000"),
+    }}
+    ct = upstream.headers.get("Content-Type", "audio/pcm")
+
+    def _stream():
+        try:
+            for ch in upstream.iter_content(chunk_size=16384):
+                if ch:
+                    yield ch
+        finally:
+            upstream.close()
+
+    return StreamingResponse(_stream(), media_type=ct, headers=resp_hdrs)
 
 
 @app.post("/v1/avatar/render")

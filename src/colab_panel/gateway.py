@@ -185,6 +185,13 @@ class WorkerPoolDispatcher:
                     if not ready_pool and engine in ("laya", "tts", "flashhead"):
                         # Allow generic engine requests (or default alias like "voxcpm2"/"flashhead") to hit any ready worker of that engine.
                         ready_pool = self.runtime.get_ready_pool_workers(engine=engine)
+                    if not ready_pool and engine == "tts":
+                        # Fallback to H100 flashhead workers running a co-located high-speed VoxCPM2 sidecar on HBM3!
+                        ready_pool = [
+                            w
+                            for w in self.runtime.get_ready_pool_workers(engine="flashhead")
+                            if "H100" in (w.actual_gpu or w.requested_gpu or "").upper()
+                        ]
                     candidates = [w for w in ready_pool if w.id not in excluded]
                     if not candidates:
                         target_desc = f" {model}" if model else (f" {engine}" if engine else "")
