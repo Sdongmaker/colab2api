@@ -358,6 +358,67 @@
     </div>
   </div>
 
+  <!-- One-Click Exclusive Lease Modal -->
+  <div id="leaseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="leaseModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="leaseModalTitle">一键分配独占 GPU</h2>
+        <button id="closeLeaseModalBtn" class="btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="leaseFormStep">
+          <div id="leaseTargetSummary" class="muted small" style="margin-bottom:10px;"></div>
+          <div class="oauth-step">
+            <div class="step-title">成员备注</div>
+            <input id="leaseAssigneeInput" class="input-sm" style="width:100%;" type="text" maxlength="60" placeholder="例如：组员A" value="组员A" />
+          </div>
+          <div class="oauth-step" style="margin-top:10px;">
+            <div class="step-title">租约时长（到期自动停卡防烧 CU）</div>
+            <div id="leaseDurPills" class="inline-row" style="gap:6px;flex-wrap:wrap;">
+              <button class="gpu-pill" data-hours="2" type="button">2 小时</button>
+              <button class="gpu-pill active" data-hours="3" type="button">3 小时</button>
+              <button class="gpu-pill" data-hours="6" type="button">6 小时</button>
+              <button class="gpu-pill" data-hours="24" type="button">24 小时</button>
+              <button class="gpu-pill" data-hours="0" type="button">长期有效</button>
+            </div>
+          </div>
+          <div id="leaseSshPubkeyWrap" class="oauth-step hidden" style="margin-top:10px;">
+            <div class="step-title">SSH 公钥（可选 · 留空自动生成一次性强密码）</div>
+            <textarea id="leasePubkeyInput" class="textarea-mono" rows="2" placeholder="ssh-ed25519 AAAA...（留空则自动生成随机密码）"></textarea>
+          </div>
+          <div class="inline-row" style="margin-top:10px;gap:14px;flex-wrap:wrap;font-size:12.5px;">
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input id="leaseExclusiveChk" type="checkbox" checked /> 移出公共池（独占）
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input id="leaseAutoStopChk" type="checkbox" checked /> 到期自动停卡
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input id="leaseAllowStopChk" type="checkbox" checked /> 允许成员自助停卡
+            </label>
+          </div>
+          <div id="leaseErrorBox" class="alert alert-err hidden" style="margin-top:10px;"></div>
+          <div class="modal-footer" style="margin-top:14px;">
+            <button id="cancelLeaseBtn" class="btn btn-sm btn-secondary" type="button">取消</button>
+            <button id="confirmLeaseBtn" class="btn btn-sm btn-primary" type="button">一键分配并复制交付信息</button>
+          </div>
+        </div>
+
+        <div id="leaseResultStep" class="hidden">
+          <div class="alert" style="background:#d1fae5;color:#065f46;border-color:#a7f3d0;margin-bottom:10px;">
+            已分配完成并自动复制到剪贴板，直接发给成员即可使用（密码/Key 仅此一次展示）：
+          </div>
+          <textarea id="leaseDeliveryBox" class="textarea-mono" rows="6" readonly></textarea>
+          <div class="modal-footer" style="margin-top:12px;">
+            <a id="leaseOpenShareLink" class="btn btn-sm btn-secondary" href="#" target="_blank" rel="noopener">预览专属状态页 ↗</a>
+            <button id="leaseCopyAgainBtn" class="btn btn-sm btn-primary" type="button">复制全部交付信息</button>
+            <button id="leaseDoneBtn" class="btn btn-sm btn-secondary" type="button">完成</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Access Key Login Overlay (shown when COLAB_PANEL_ACCESS_KEY is configured) -->
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
     <form id="authForm" class="auth-card">

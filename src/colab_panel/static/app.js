@@ -669,60 +669,7 @@
 
       const leaseBtn = card.querySelector('[data-act="lease"]');
       if (leaseBtn) {
-        leaseBtn.addEventListener("click", async () => {
-          const assignee = window.prompt("请输入成员备注（例如：组员A）：", "组员A");
-          if (!assignee || !assignee.trim()) return;
-          const hoursRaw = window.prompt("租约时长（小时，填 0 表示长期有效，到期将自动停卡）：", "4");
-          if (hoursRaw === null) return;
-          const hours = Math.max(0, Number(hoursRaw) || 0);
-          const isSsh = w.engine === "ssh";
-          let pubkey = "";
-          if (isSsh) {
-            const pk = window.prompt("可选：粘贴组员的 SSH 公钥（留空则自动生成一次性随机密码）：", "");
-            if (pk === null) return;
-            pubkey = pk.trim();
-          }
-          try {
-            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/lease`, {
-              method: "POST",
-              body: JSON.stringify({
-                assignee_name: assignee.trim(),
-                lease_type: isSsh ? "ssh" : "api",
-                duration_hours: hours,
-                exclusive: true,
-                allow_stop: true,
-                auto_stop_on_expire: hours > 0,
-                ssh_pubkey: pubkey,
-              }),
-            });
-            const c = res.credentials || {};
-            const lines = isSsh
-              ? [
-                  `【专属 SSH 开发机 · ${assignee.trim()}】`,
-                  `连接命令：${c.ssh_command}`,
-                  c.ssh_password ? `一次性密码：${c.ssh_password}` : "认证方式：已写入您提供的 SSH 公钥",
-                  `专属状态页：${c.share_url}`,
-                ]
-              : [
-                  `【专属 GPU API · ${assignee.trim()}】`,
-                  `Base URL：${c.api_base_url}`,
-                  `API Key：${c.api_key}`,
-                  `Model：${c.model_alias}`,
-                  `专属状态页：${c.share_url}`,
-                ];
-            const delivery = lines.join("\n");
-            try {
-              await navigator.clipboard.writeText(delivery);
-              showToast("租约已创建并已复制交付信息到剪贴板");
-            } catch {
-              showToast("租约已创建，请复制弹窗中的交付信息");
-            }
-            window.prompt("请复制以下专属交付信息发给成员（关闭后密码/Key 不再明文展示）：", delivery);
-            await refreshState();
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        });
+        leaseBtn.addEventListener("click", () => openLeaseModal(w));
       }
 
       const revokeBtn = card.querySelector('[data-act="revoke-lease"]');
@@ -1715,6 +1662,118 @@
       } catch (err) {
         setOauthFeedback("err", err.message);
         $("submitCallbackBtn").disabled = false;
+      }
+    });
+
+    let leaseTargetWorker = null;
+    let leaseDurationHours = 3;
+
+    function closeLeaseModal() {
+      $("leaseModal").classList.add("hidden");
+      leaseTargetWorker = null;
+    }
+
+    window.openLeaseModal = function openLeaseModal(w) {
+      leaseTargetWorker = w;
+      const isSsh = w.engine === "ssh";
+      $("leaseModalTitle").textContent = isSsh ? "一键分配 SSH 独立开发机" : "一键分配独占推理 API";
+      $("leaseTargetSummary").textContent = `目标实例：${w.actual_gpu || w.requested_gpu} · ${w.id} · ${w.model_alias || w.engine}`;
+      $("leaseSshPubkeyWrap").classList.toggle("hidden", !isSsh);
+      $("leasePubkeyInput").value = "";
+      $("leaseErrorBox").classList.add("hidden");
+      $("leaseFormStep").classList.remove("hidden");
+      $("leaseResultStep").classList.add("hidden");
+      $("confirmLeaseBtn").disabled = false;
+      $("leaseModal").classList.remove("hidden");
+      $("leaseAssigneeInput").focus();
+      $("leaseAssigneeInput").select();
+    };
+
+    $("leaseDurPills").querySelectorAll("[data-hours]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        leaseDurationHours = Number(btn.getAttribute("data-hours") || 0);
+        $("leaseDurPills").querySelectorAll("[data-hours]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        $("leaseAutoStopChk").checked = leaseDurationHours > 0;
+      });
+    });
+
+    $("closeLeaseModalBtn").addEventListener("click", closeLeaseModal);
+    $("cancelLeaseBtn").addEventListener("click", closeLeaseModal);
+    $("leaseDoneBtn").addEventListener("click", closeLeaseModal);
+    $("leaseModal").addEventListener("click", (ev) => {
+      if (ev.target === $("leaseModal")) closeLeaseModal();
+    });
+
+    $("leaseCopyAgainBtn").addEventListener("click", async () => {
+      const txt = $("leaseDeliveryBox").value;
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("已复制到剪贴板，可直接发给成员");
+      } catch {
+        $("leaseDeliveryBox").select();
+        document.execCommand("copy");
+        showToast("已复制交付信息");
+      }
+    });
+
+    $("confirmLeaseBtn").addEventListener("click", async () => {
+      if (!leaseTargetWorker) return;
+      const w = leaseTargetWorker;
+      const assignee = $("leaseAssigneeInput").value.trim() || "组员A";
+      const isSsh = w.engine === "ssh";
+      const pubkey = isSsh ? $("leasePubkeyInput").value.trim() : "";
+      $("confirmLeaseBtn").disabled = true;
+      $("leaseErrorBox").classList.add("hidden");
+      try {
+        const res = await api(`/api/workers/${encodeURIComponent(w.id)}/lease`, {
+          method: "POST",
+          body: JSON.stringify({
+            assignee_name: assignee,
+            lease_type: isSsh ? "ssh" : "api",
+            duration_hours: leaseDurationHours,
+            exclusive: $("leaseExclusiveChk").checked,
+            allow_stop: $("leaseAllowStopChk").checked,
+            auto_stop_on_expire: leaseDurationHours > 0 && $("leaseAutoStopChk").checked,
+            ssh_pubkey: pubkey,
+          }),
+        });
+        const c = res.credentials || {};
+        const durText = leaseDurationHours > 0 ? `${leaseDurationHours} 小时独占` : "长期有效";
+        const lines = isSsh
+          ? [
+              `【专属 GPU 开发机 · ${w.actual_gpu || w.requested_gpu}（${durText}）】`,
+              `成员：${assignee}`,
+              `SSH 连接：${c.ssh_command}`,
+              `用户名：${c.ssh_user || "dev"}`,
+              c.ssh_password ? `一次性密码：${c.ssh_password}` : "认证方式：已写入您提供的 SSH 公钥",
+              `专属状态页：${c.share_url}`,
+            ]
+          : [
+              `【专属 GPU API · ${w.actual_gpu || w.requested_gpu}（${durText}）】`,
+              `成员：${assignee}`,
+              `Base URL：${c.api_base_url}`,
+              `API Key：${c.api_key}`,
+              `Model：${c.model_alias}`,
+              `专属状态页：${c.share_url}`,
+            ];
+        const delivery = lines.join("\n");
+        $("leaseDeliveryBox").value = delivery;
+        $("leaseOpenShareLink").href = c.share_url || "#";
+        $("leaseFormStep").classList.add("hidden");
+        $("leaseResultStep").classList.remove("hidden");
+        try {
+          await navigator.clipboard.writeText(delivery);
+          showToast("已一键分配并复制交付信息到剪贴板");
+        } catch {
+          showToast("已一键分配，请点击下方按钮复制交付信息");
+        }
+        await refreshState();
+      } catch (err) {
+        $("leaseErrorBox").textContent = err.message || "分配失败";
+        $("leaseErrorBox").classList.remove("hidden");
+        $("confirmLeaseBtn").disabled = false;
       }
     });
 
