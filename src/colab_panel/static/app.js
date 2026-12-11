@@ -529,7 +529,7 @@
       t == null
         ? `<span class="muted">待采集</span>`
         : t.model_ready
-        ? `<span class="pill pill-ok">推理服务正常</span>`
+        ? `<span class="pill pill-ok">${w.engine === "ssh" ? "SSH 服务正常" : "推理服务正常"}</span>`
         : `<span class="pill pill-err">服务异常</span>`;
 
     let idleText = w.keep_alive ? "持续在线（防断连）" : `空闲 ${w.idle_minutes}m 释放`;

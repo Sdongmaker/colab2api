@@ -633,8 +633,9 @@ def _collect_local_monitor():
         except Exception:
             pass
     try:
-        k = _TPath(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-        info["model_ready"] = bool(model_is_ready({"Authorization": "Bearer " + k}))
+        kf = _TPath(env["QWEN_KEY_FILE"])
+        hdrs = {"Authorization": "Bearer " + kf.read_text().strip().splitlines()[0]} if kf.is_file() else {}
+        info["model_ready"] = bool(model_is_ready(hdrs))
     except Exception:
         info["model_ready"] = False
     try:
@@ -1185,8 +1186,9 @@ if _shutil.which("nvidia-smi"):
 
 if "model_is_ready" in globals() and "env" in globals():
     try:
-        _key = _Path(env["QWEN_KEY_FILE"]).read_text().strip().splitlines()[0]
-        _info["model_ready"] = bool(model_is_ready({"Authorization": "Bearer " + _key}))
+        _kf = _Path(env["QWEN_KEY_FILE"])
+        _hdrs = {"Authorization": "Bearer " + _kf.read_text().strip().splitlines()[0]} if _kf.is_file() else {}
+        _info["model_ready"] = bool(model_is_ready(_hdrs))
     except Exception:
         _info["model_ready"] = False
 
@@ -2333,6 +2335,15 @@ root.mkdir(parents=True, exist_ok=True)
 local_base = "http://127.0.0.1:18080"
 env = {{**os.environ, "QWEN_DIR": str(root), "QWEN_KEY_FILE": str(root / "unused.key")}}
 
+
+def model_is_ready(_headers=None):
+    try:
+        with socket.socket() as _s:
+            _s.settimeout(2.0)
+            return _s.connect_ex(("127.0.0.1", 22222)) == 0
+    except Exception:
+        return False
+
 def ensure_sshd():
     print("COLABPANEL_STAGE preparing", flush=True)
     if not shutil.which("sshd"):
@@ -2395,7 +2406,7 @@ def ensure_sshd():
 print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
 with qwen_idle.activity():
     ensure_sshd()
-    print('COLABPANEL_REPLY ' + json.dumps({{"reply": "SSH 独立开发机已就绪（127.0.0.1:2222），请在面板点击「分配」发放专属端口与凭据。"}}, ensure_ascii=False), flush=True)
+    print('COLABPANEL_REPLY ' + json.dumps({{"reply": "SSH 独立开发机已就绪（127.0.0.1:22222），请在面板点击「分配成员」发放专属端口与凭据。"}}, ensure_ascii=False), flush=True)
 
 if {tunnel_url!r} and {tunnel_token!r}:
     _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel=4, gpu_name=hardware)
