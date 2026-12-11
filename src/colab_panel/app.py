@@ -1135,14 +1135,29 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         workers, pool = _serialize_workers()
         return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
 
+    def _notify_bark_async(title: str, body: str) -> None:
+        if not svc.notifier.get_base_url():
+            return
+
+        def _send() -> None:
+            try:
+                svc.notifier.send(title, body)
+            except Exception:
+                pass
+
+        threading.Thread(target=_send, name="bark-notify", daemon=True).start()
+
     @app.post("/api/workers/{worker_id}/stop")
     def stop_worker(worker_id: str) -> dict[str, Any]:
+        rec_before = svc.db.get_worker(worker_id)
         try:
             worker = svc.runtime.stop_worker(worker_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        gpu_label = (rec_before.actual_gpu or rec_before.requested_gpu) if rec_before else worker_id
+        _notify_bark_async("GPU 实例已停止", f"已停止 {gpu_label}（{worker_id}）")
         workers, pool = _serialize_workers()
         return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
 
@@ -1338,6 +1353,12 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         share_url = f"{base_origin}/s/{view_token}"
         api_base_url = f"{base_origin}/v1"
         ssh_command = f"ssh -p {ssh_port} {ssh_user}@{pub_host}" if lease_type == "ssh" else ""
+        exp_desc = f"{payload.duration_hours:g} 小时" if payload.duration_hours > 0 else "长期有效"
+        mode_desc = f"SSH 开发机 (:{ssh_port})" if lease_type == "ssh" else f"API 独占 ({rec.model_alias or 'default'})"
+        _notify_bark_async(
+            "GPU 独占租约已分配",
+            f"已将 {rec.actual_gpu or rec.requested_gpu}（{worker_id} · {mode_desc}）分配给「{payload.assignee_name.strip()}」，有效期 {exp_desc}。",
+        )
         return {
             "ok": True,
             "lease": _serialize_lease(lease),
@@ -1373,6 +1394,11 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
                 pass
         elif return_to_pool and svc.db.get_worker(lease.worker_id) is not None:
             svc.db.update_worker(lease.worker_id, in_pool=True)
+        extra_act = "并已停止释放 GPU" if stop_worker else ("并已收回公共池" if return_to_pool else "")
+        _notify_bark_async(
+            "GPU 独占租约已收回",
+            f"已收回「{lease.assignee_name}」的 {lease.lease_type.upper()} 租约（{lease.worker_id}）{extra_act}。",
+        )
         return {"ok": True, "lease": _serialize_lease(revoked) if revoked else None}
 
     # --- Public Zero-Leakage Assignee Endpoints (/api/share/{token}) ---
@@ -1423,6 +1449,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         svc.db.revoke_lease(lease.id)
         if lease.lease_type == "ssh":
             svc.tunnel_hub.close_ssh_forwarder(lease.worker_id)
+        _notify_bark_async(
+            "成员自助释放 GPU",
+            f"「{lease.assignee_name}」已通过专属页面停止并释放实例 {lease.worker_id}。",
+        )
         return {"ok": True}
 
     # --- Channel-Key Authenticated /v1/* Pass-Through for Remote Clients (e.g. Local Live Streamer) ---

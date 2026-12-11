@@ -1938,6 +1938,15 @@ class RuntimeManager:
                     self.stop_worker(lease.worker_id)
                 except Exception:
                     pass
+            if self.notifier is not None and self.notifier.get_base_url():
+                try:
+                    stop_hint = "并已自动停卡释放 CU" if lease.auto_stop_on_expire else "（卡保留运行）"
+                    self.notifier.send(
+                        "GPU 租约到期自动回收",
+                        f"「{lease.assignee_name}」的 {lease.lease_type.upper()} 租约（{lease.worker_id}）已到期{stop_hint}。",
+                    )
+                except Exception:
+                    pass
         return reaped
 
     def _heartbeat_loop(self) -> None:
