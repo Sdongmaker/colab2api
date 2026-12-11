@@ -2345,6 +2345,17 @@ def ensure_sshd():
         subprocess.run(["useradd", "-m", "-s", "/bin/bash", "dev"], check=True)
         subprocess.run(["usermod", "-aG", "sudo", "dev"], check=True)
         Path("/etc/sudoers.d/dev").write_text("dev ALL=(ALL) NOPASSWD:ALL\\n", encoding="utf-8")
+    # Expose Colab NVIDIA driver & CUDA libraries globally so non-root SSH shells can run nvidia-smi & CUDA
+    Path("/etc/ld.so.conf.d/colab-nvidia.conf").write_text(
+        "/usr/lib64-nvidia\\n/usr/local/nvidia/lib\\n/usr/local/nvidia/lib64\\n/usr/local/cuda/lib64\\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["ldconfig"], check=False)
+    Path("/etc/profile.d/colab-gpu.sh").write_text(
+        "export PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:$PATH\\n"
+        "export LD_LIBRARY_PATH=/usr/lib64-nvidia:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:${{LD_LIBRARY_PATH:-}}\\n",
+        encoding="utf-8",
+    )
     # Lock with a random password until admin creates an SSH lease via ssh_set_cred RPC
     _init_pw = secrets.token_urlsafe(24)
     subprocess.run(["chpasswd"], input=f"dev:{{_init_pw}}\\n", text=True, check=True)
