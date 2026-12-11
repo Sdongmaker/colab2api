@@ -2097,7 +2097,9 @@ def test_exclusive_worker_leases_api_isolation_zero_leakage_and_ssh_tcp_tunnel(t
                         ws_s.send_bytes(sid.encode("ascii").ljust(16, b" ") + b"\x03ECHO:" + raw[17:])
                     elif ev.get("text"):
                         msg = json.loads(ev["text"])
-                        if msg.get("type") == "ssh_set_cred":
+                        if msg.get("type") == "tcp_open":
+                            ws_s.send_json({"type": "tcp_opened", "id": msg["id"]})
+                        elif msg.get("type") == "ssh_set_cred":
                             cred_rpcs.append(msg)
                             ws_s.send_json({"type": "rpc_result", "id": msg["id"], "ok": True, "data": {"ok": True}})
 

@@ -1059,6 +1059,7 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                         qwen_idle.begin()
                         with tcp_lock:
                             tcp_streams[sid] = sock
+                        ws_ref.send_json({"type": "tcp_opened", "id": sid})
                         while not stop_ev.is_set():
                             data = sock.recv(16384)
                             if not data:
@@ -1115,7 +1116,7 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     elif mtype == "tcp_open":
                         _tthreading.Thread(
                             target=_open_tcp_stream,
-                            args=(ws, rid, msg.get("host") or "127.0.0.1", int(msg.get("port") or 2222)),
+                            args=(ws, rid, msg.get("host") or "127.0.0.1", int(msg.get("port") or 22222)),
                             daemon=True,
                         ).start()
                     elif mtype == "tcp_close":
@@ -2350,8 +2351,9 @@ def ensure_sshd():
     subprocess.run(["ssh-keygen", "-A"], check=True)
     cfg = Path("/etc/ssh/colab_dev_sshd_config")
     cfg.write_text(
-        "Port 2222\\n"
+        "Port 22222\\n"
         "ListenAddress 127.0.0.1\\n"
+        "PidFile /run/colab_dev_sshd.pid\\n"
         "HostKey /etc/ssh/ssh_host_ed25519_key\\n"
         "HostKey /etc/ssh/ssh_host_rsa_key\\n"
         "PermitRootLogin no\\n"
@@ -2365,16 +2367,17 @@ def ensure_sshd():
         encoding="utf-8",
     )
     subprocess.run(["pkill", "-f", "colab_dev_sshd_config"], check=False)
+    time.sleep(0.2)
     _sshd_res = subprocess.run(["/usr/sbin/sshd", "-f", str(cfg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if _sshd_res.returncode != 0:
         raise RuntimeError(f"sshd 启动失败 (rc={{_sshd_res.returncode}}): {{_sshd_res.stdout}}")
     print("COLABPANEL_STAGE loading", flush=True)
     for _ in range(20):
         with socket.socket() as s:
-            if s.connect_ex(("127.0.0.1", 2222)) == 0:
+            if s.connect_ex(("127.0.0.1", 22222)) == 0:
                 return
         time.sleep(0.3)
-    raise RuntimeError("sshd 未能在 127.0.0.1:2222 启动。")
+    raise RuntimeError("sshd 未能在 127.0.0.1:22222 启动。")
 
 {DIRECT_TUNNEL_AGENT_PY}
 

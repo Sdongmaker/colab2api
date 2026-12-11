@@ -467,7 +467,7 @@ class WorkerTunnelHub:
         *,
         listen_port: int = 0,
         listen_host: str = "0.0.0.0",
-        target_port: int = 2222,
+        target_port: int = 22222,
     ) -> int:
         """Bind a dedicated TCP port on the panel host and proxy raw SSH traffic over the worker WebSocket."""
         with self._lock:
@@ -519,6 +519,7 @@ class WorkerTunnelHub:
                     conn.loop,
                 )
                 fut.result(timeout=8.0)
+                opened_ev = threading.Event()
 
                 def _ws_to_tcp() -> None:
                     try:
@@ -530,7 +531,10 @@ class WorkerTunnelHub:
                                     break
                                 continue
                             mtype = msg.get("type")
-                            if mtype == "tcp_data":
+                            if mtype == "tcp_opened":
+                                opened_ev.set()
+                            elif mtype == "tcp_data":
+                                opened_ev.set()
                                 raw = msg.get("raw")
                                 if isinstance(raw, (bytes, bytearray)) and raw:
                                     client_sock.sendall(raw)
@@ -539,6 +543,7 @@ class WorkerTunnelHub:
                     except OSError:
                         pass
                     finally:
+                        opened_ev.set()
                         done.set()
                         try:
                             client_sock.shutdown(socket.SHUT_RDWR)
@@ -547,6 +552,8 @@ class WorkerTunnelHub:
 
                 writer_t = threading.Thread(target=_ws_to_tcp, name=f"ssh-w2t-{stream_id[:6]}", daemon=True)
                 writer_t.start()
+                # Wait briefly for Colab side to connect to 127.0.0.1:22222 so initial SSH packets are never dropped.
+                opened_ev.wait(timeout=3.0)
                 client_sock.settimeout(1.0)
                 hdr = stream_id.encode("ascii")[:16].ljust(16, b" ") + b"\x03"
                 while not stop_ev.is_set() and not done.is_set() and not conn.closed:
