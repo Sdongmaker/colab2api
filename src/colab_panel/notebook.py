@@ -2347,21 +2347,27 @@ def ensure_sshd():
     # Lock with a random password until admin creates an SSH lease via ssh_set_cred RPC
     _init_pw = secrets.token_urlsafe(24)
     subprocess.run(["chpasswd"], input=f"dev:{{_init_pw}}\\n", text=True, check=True)
-    cfg = Path("/etc/ssh/sshd_config.d/99-colab-dev.conf")
-    cfg.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ssh-keygen", "-A"], check=True)
+    cfg = Path("/etc/ssh/colab_dev_sshd_config")
     cfg.write_text(
         "Port 2222\\n"
         "ListenAddress 127.0.0.1\\n"
+        "HostKey /etc/ssh/ssh_host_ed25519_key\\n"
+        "HostKey /etc/ssh/ssh_host_rsa_key\\n"
         "PermitRootLogin no\\n"
         "AllowUsers dev\\n"
         "PasswordAuthentication yes\\n"
         "PubkeyAuthentication yes\\n"
+        "UsePAM no\\n"
         "ClientAliveInterval 30\\n"
-        "ClientAliveCountMax 6\\n",
+        "ClientAliveCountMax 6\\n"
+        "Subsystem sftp /usr/lib/openssh/sftp-server\\n",
         encoding="utf-8",
     )
-    subprocess.run(["pkill", "-f", "sshd.*99-colab-dev"], check=False)
-    subprocess.run(["/usr/sbin/sshd", "-f", "/etc/ssh/sshd_config", "-o", "Include=/etc/ssh/sshd_config.d/*.conf"], check=True)
+    subprocess.run(["pkill", "-f", "colab_dev_sshd_config"], check=False)
+    _sshd_res = subprocess.run(["/usr/sbin/sshd", "-f", str(cfg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if _sshd_res.returncode != 0:
+        raise RuntimeError(f"sshd 启动失败 (rc={{_sshd_res.returncode}}): {{_sshd_res.stdout}}")
     print("COLABPANEL_STAGE loading", flush=True)
     for _ in range(20):
         with socket.socket() as s:
