@@ -52,7 +52,7 @@ class ClusterConfig:
             target_replicas=max(1, min(16, int(data.get("target_replicas", 8)))),
             gpu_priority=deduped,
             max_per_account=max(1, min(5, int(data.get("max_per_account", 2)))),
-            max_concurrency=max(1, min(8, int(data.get("max_concurrency", 4)))),
+            max_concurrency=max(1, min(32, int(data.get("max_concurrency", 4)))),
             idle_minutes=max(1, min(1440, int(data.get("idle_minutes", 10)))),
             keep_alive=bool(data.get("keep_alive", False)),
             high_mem=bool(data.get("high_mem", False)),

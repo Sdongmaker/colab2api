@@ -145,9 +145,12 @@ class WorkerPoolDispatcher:
         self._last_request_at: int | None = None
         self._last_status_code: int | None = None
 
-    def _effective_max_queue(self, total_capacity: int) -> int:
+    def _effective_max_queue(self, total_capacity: int, *, engine: str | None = None) -> int:
         if self.max_queue_size > 0:
             return self.max_queue_size
+        if engine == "laya":
+            # Laya requests are ~50ms fast short decisions: allow deep burst queue so 96+ bursts never 429.
+            return max(128, total_capacity * 16)
         return max(32, total_capacity * 4)
 
     def _get_metric(self, worker_id: str) -> _WorkerMetrics:
@@ -234,7 +237,7 @@ class WorkerPoolDispatcher:
                         raise PoolBusyError("所有 GPU 并发槽位均已满载，排队等待超时，请稍后重试。")
 
                     if not queued_counted:
-                        queue_limit = self._effective_max_queue(total_cap)
+                        queue_limit = self._effective_max_queue(total_cap, engine=engine)
                         if self._queued >= queue_limit:
                             raise PoolBusyError("并发请求排队队列已满，请稍后重试或增加 GPU 实例。")
                         self._queued += 1

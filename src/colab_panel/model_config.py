@@ -113,8 +113,8 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "auto",
-        "recommended_gpus": ["T4", "L4"],
-        "note": "T4 16GB 满血 GPU 运行 Laya v0.5 Vega-U（中文/多模态/73K 上下文，同时支持 new-api 与 /v1/systemone）",
+        "recommended_gpus": ["T4", "L4", "A100", "H100"],
+        "note": "多卡型自适应多副本运行 Laya v0.5 Vega-U（T4×2 / L4×3 / A100×4-6 / H100×6 进程池，支持 new-api 与 /v1/systemone）",
     },
     {
         "preset_id": "laya-multilingual",
@@ -194,21 +194,56 @@ def default_preset_for_gpu(gpu: str) -> str | None:
     return None
 
 
-def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
-    """Return empirically tuned default per-GPU concurrency slots for each GPU & engine."""
-    eng = str(engine or "").lower()
-    if eng == "laya":
+MAX_WORKER_CONCURRENCY = 32
+
+
+def recommended_laya_replicas_for(gpu: str, vram_mib: int = 0) -> int:
+    """Return safe in-card laya-serve replica count tuned by actual VRAM (or GPU family)."""
+    if vram_mib >= 70000:
         return 6
-    if eng == "tts":
+    if vram_mib >= 36000:
         return 4
-    if eng == "flashhead":
-        return 2 if str(gpu or "").upper() == "H100" else 1
+    if vram_mib >= 21000:
+        return 3
+    if vram_mib >= 13000:
+        return 2
+    if vram_mib > 0:
+        return 1
     g = str(gpu or "").upper()
     if g == "H100":
         return 6
     if g == "A100":
         return 4
-    if g == "G4":
+    if g in ("L4", "G4"):
+        return 3
+    if g == "T4":
+        return 2
+    return 1
+
+
+def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
+    """Return empirically tuned default per-GPU concurrency slots for each GPU & engine."""
+    eng = str(engine or "").lower()
+    g = str(gpu or "").upper()
+    if eng == "laya":
+        if g == "H100":
+            return 32
+        if g == "A100":
+            return 24
+        if g in ("L4", "G4"):
+            return 18
+        if g == "T4":
+            return 12
+        return 6
+    if eng == "tts":
+        return 6 if g in ("A100", "H100") else 4
+    if eng == "flashhead":
+        return 2 if g == "H100" else 1
+    if g == "H100":
+        return 6
+    if g == "A100":
+        return 4
+    if g in ("L4", "G4"):
         return 2
     return 1
 

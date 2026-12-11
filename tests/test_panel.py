@@ -1504,7 +1504,7 @@ def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path:
     assert "begin_cell" in laya_boot
     assert "HTTPAdapter" in laya_boot
 
-    # 2. Verify launch_worker snapshots model profile & smart concurrency (Laya=6) onto worker at launch/hunt time
+    # 2. Verify launch_worker snapshots model profile & smart concurrency (T4 Laya 2-replica=12) onto worker at launch/hunt time
     svc = PanelServices(cfg, db=db, vault=vault)
     with patch.object(svc.runtime, "_begin_start_worker", side_effect=lambda rec, **_kw: {"id": rec.id, "engine": rec.engine, "model_alias": rec.model_alias}):
         snap_t4 = svc.runtime.hunt_worker(acc_id, gpu="T4", model_preset="auto")
@@ -1513,7 +1513,7 @@ def test_heterogeneous_qwen4_and_laya_pool_routing_and_new_api_adapter(tmp_path:
         rec_t4 = db.get_worker(snap_t4["id"])
         assert rec_t4 is not None and rec_t4.session_name.startswith("laya-t4-")
         assert rec_t4.engine == "laya" and rec_t4.model_alias == "laya"
-        assert rec_t4.max_concurrency == 6
+        assert rec_t4.max_concurrency == 12
         # Changing global LLM default later must NOT affect already-snapshotted Laya worker!
         mstore.save_profile({"preset_id": "qwen4-35b-a3b-official"})
         assert mstore.profile_from_json(rec_t4.model_profile_json).engine == "laya"
@@ -1857,6 +1857,65 @@ def test_binary_tunnel_tts_and_flashhead_avatar_streaming_gateway(tmp_path: Path
             finally:
                 stop_ev.set()
                 svc.gateway.stop()
+
+
+def test_multi_gpu_laya_defaults_multi_replica_script_and_burst_queue(tmp_path: Path) -> None:
+    from colab_panel.gateway import WorkerPoolDispatcher
+    from colab_panel.model_config import recommended_concurrency_for, recommended_laya_replicas_for
+    from colab_panel.notebook import build_laya_bootstrap_script
+
+    # 1. Per-GPU tuned defaults for Laya & LLM
+    assert recommended_laya_replicas_for("T4") == 2
+    assert recommended_laya_replicas_for("L4") == 3
+    assert recommended_laya_replicas_for("G4") == 3
+    assert recommended_laya_replicas_for("A100") == 4
+    assert recommended_laya_replicas_for("A100", vram_mib=81920) == 6
+    assert recommended_laya_replicas_for("H100") == 6
+
+    assert recommended_concurrency_for("T4", "laya") == 12
+    assert recommended_concurrency_for("L4", "laya") == 18
+    assert recommended_concurrency_for("G4", "laya") == 18
+    assert recommended_concurrency_for("A100", "laya") == 24
+    assert recommended_concurrency_for("H100", "laya") == 32
+    assert recommended_concurrency_for("L4", "llama_cpp") == 2
+
+    # 2. Generated Laya bootstrap script compiles cleanly with VRAM-adaptive multi-replica & multi-port tunnel
+    script = build_laya_bootstrap_script(
+        requested_gpu="T4",
+        idle_minutes=10,
+        keep_alive=False,
+        max_concurrency=12,
+        tunnel_url="ws://192.99.35.111:38542/api/internal/worker-tunnel/w_laya1",
+        tunnel_token="9999999999.deadbeef",
+    )
+    compile(script, "<laya-multi-replica-boot>", "exec")
+    assert "local_bases=local_bases" in script
+    assert "_pick_target()" in script
+    assert "laya_replicas = 6" in script
+    assert "laya_replicas = 2" in script
+
+    # 3. DB & gateway accept concurrency up to 32 and Laya uses deep burst queue (>=128) to avoid 96-burst 429s
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="laya-opt-key", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    acc_id = "e" * 24
+    db.upsert_account(acc_id, "laya@example.com", acc_id)
+    w = db.create_worker(
+        worker_id="w_laya_h100",
+        account_id=acc_id,
+        session_name="laya-h100-opt",
+        requested_gpu="H100",
+        max_concurrency=32,
+        in_pool=True,
+        engine="laya",
+        model_alias="laya",
+    )
+    assert w.max_concurrency == 32
+    rt = RuntimeManager(cfg, db)
+    disp = WorkerPoolDispatcher(rt)
+    assert disp._effective_max_queue(12, engine="laya") == 192
+    assert disp._effective_max_queue(6, engine="laya") == 128
+    assert disp._effective_max_queue(6, engine="llama_cpp") == 32
+
 
 
 

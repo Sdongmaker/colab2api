@@ -793,7 +793,7 @@ class _MiniWSClient:
             pass
 
 
-def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name=""):
+def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="", local_bases=None):
     prev = globals().get("qwen_tunnel_stop")
     if prev is not None:
         prev.set()
@@ -803,13 +803,42 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
     stop_ev = _tthreading.Event()
     ready_ev = _tthreading.Event()
     globals()["qwen_tunnel_stop"] = stop_ev
-    max_workers = max(6, int(parallel) + 4)
+    targets = [b.rstrip("/") for b in (local_bases or [local_base]) if b]
+    if not targets:
+        targets = [local_base]
+    max_workers = max(12, int(parallel) + 8)
     pool = _tcf.ThreadPoolExecutor(max_workers=max_workers)
     local_sess = _trequests.Session()
     _adapter = _trequests.adapters.HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
     local_sess.mount("http://", _adapter)
     local_sess.mount("https://", _adapter)
     _cached_key = [None]
+    _lb_lock = _tthreading.Lock()
+    _lb_inflight = [0] * len(targets)
+    _lb_cursor = [0]
+
+    def _pick_target():
+        if len(targets) == 1:
+            return 0, targets[0]
+        with _lb_lock:
+            n = len(targets)
+            start = _lb_cursor[0] % n
+            best_i = start
+            best_load = _lb_inflight[start]
+            for offset in range(1, n):
+                idx = (start + offset) % n
+                if _lb_inflight[idx] < best_load:
+                    best_load = _lb_inflight[idx]
+                    best_i = idx
+            _lb_inflight[best_i] += 1
+            _lb_cursor[0] = (best_i + 1) % n
+            return best_i, targets[best_i]
+
+    def _release_target(idx):
+        if len(targets) == 1:
+            return
+        with _lb_lock:
+            _lb_inflight[idx] = max(0, _lb_inflight[idx] - 1)
 
     def _auth_headers():
         if not _cached_key[0]:
@@ -849,10 +878,11 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
                 pass
 
     def _handle_systemone(ws, req_id, body):
+        t_idx, t_base = _pick_target()
         try:
             with qwen_idle.activity():
                 with local_sess.post(
-                    local_base + "/v1/systemone",
+                    t_base + "/v1/systemone",
                     json=body,
                     headers=_auth_headers(),
                     timeout=(5, 180),
@@ -869,6 +899,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="")
                 ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
             except Exception:
                 pass
+        finally:
+            _release_target(t_idx)
 
     def _handle_tts(ws, req_id, body):
         try:
@@ -1130,14 +1162,38 @@ print("COLABPANEL_HARDWARE " + hardware, flush=True)
 if requested_gpu in ("A100", "H100", "L4", "T4") and requested_gpu not in hardware:
     raise RuntimeError(f"当前运行时为 {{hardware}}，与所选 {{requested_gpu}} 不同。请检查现有会话。")
 
+vram_mib = 0
+try:
+    vram_mib = int(
+        subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip().splitlines()[0].strip()
+    )
+except Exception:
+    vram_mib = 0
+
+if vram_mib >= 70000:
+    laya_replicas = 6
+elif vram_mib >= 36000:
+    laya_replicas = 4
+elif vram_mib >= 21000:
+    laya_replicas = 3
+elif vram_mib >= 13000:
+    laya_replicas = 2
+else:
+    laya_replicas = 1
+
 free_gib = shutil.disk_usage(root).free / 2**30
-print(f"部署引擎：Laya（别名 {profile.alias}，模型配置 {profile.laya_models or 'auto'}）· 本地磁盘可用 {{free_gib:.1f}} GiB", flush=True)
+print(f"部署引擎：Laya（别名 {profile.alias}，模型配置 {profile.laya_models or 'auto'}，卡内自适应 {{laya_replicas}} 副本 · 显存 {{vram_mib}} MiB）· 本地磁盘可用 {{free_gib:.1f}} GiB", flush=True)
 
 key_file = root / "upstream.key"
 if not key_file.exists() or not key_file.read_text(encoding="utf-8").strip():
     key_file.write_text(secrets.token_urlsafe(24) + "\\n", encoding="utf-8")
 local_key = key_file.read_text(encoding="utf-8").strip().splitlines()[0]
-local_base = "http://127.0.0.1:18080"
+base_port = 18080
+local_base = f"http://127.0.0.1:{{base_port}}"
+local_bases = [f"http://127.0.0.1:{{base_port + i}}" for i in range(laya_replicas)]
 log_path = root / "server.log"
 
 env = {{
@@ -1157,20 +1213,47 @@ else:
     env.pop("LAYA_MODELS", None)
 
 
-def model_is_ready(headers=None):
+def model_is_ready(headers=None, base=None):
     try:
-        r = requests.get(local_base + "/health", headers=headers or {{}}, timeout=3)
+        r = requests.get((base or local_base) + "/health", headers=headers or {{}}, timeout=3)
         return r.ok
     except requests.RequestException:
         return False
 
 
+def _spawn_laya_replica(port, replica_idx):
+    rep_env = dict(env)
+    rep_env["LAYA_PORT"] = str(port)
+    serve_bin = shutil.which("laya-serve")
+    if serve_bin:
+        cmd = [serve_bin]
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "laya.serve:create_app",
+            "--factory",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+    rep_log = log_path if replica_idx == 0 else (root / f"server_{{port}}.log")
+    with rep_log.open("wb") as log:
+        return subprocess.Popen(cmd, env=rep_env, stdout=log, stderr=subprocess.STDOUT)
+
+
 def ensure_laya_server():
-    global qwen_process
+    global qwen_process, qwen_processes, local_bases
     headers = {{"Authorization": "Bearer " + local_key}}
     sig_file = root / "serve-config.sig"
-    want_sig = f"laya:{profile.alias}:{laya_models_cfg}"
-    if model_is_ready(headers) and sig_file.exists() and sig_file.read_text(encoding="utf-8").strip() == want_sig:
+    want_sig = f"laya:{profile.alias}:{laya_models_cfg}:r{{laya_replicas}}"
+    if (
+        sig_file.exists()
+        and sig_file.read_text(encoding="utf-8").strip() == want_sig
+        and all(model_is_ready(headers, b) for b in local_bases)
+    ):
         return headers
 
     print("COLABPANEL_STAGE preparing", flush=True)
@@ -1190,15 +1273,22 @@ def ensure_laya_server():
     try:
         import importlib.metadata as _im
         _ver = _im.version("laya")
-        print(f"Laya 运行时已就绪：v{{_ver}}（CUDA 加速）", flush=True)
+        print(f"Laya 运行时已就绪：v{{_ver}}（CUDA 加速 · 目标 {{laya_replicas}} 副本）", flush=True)
     except Exception:
         pass
 
+    for _old in list(globals().get("qwen_processes") or []):
+        if _old is not None and _old.poll() is None:
+            _old.terminate()
+            try:
+                _old.wait(timeout=5)
+            except Exception:
+                _old.kill()
     _prev = globals().get("qwen_process")
     if _prev is not None and _prev.poll() is None:
         _prev.terminate()
         try:
-            _prev.wait(timeout=8)
+            _prev.wait(timeout=5)
         except Exception:
             _prev.kill()
     subprocess.run(["pkill", "-f", "laya-serve"], check=False)
@@ -1207,36 +1297,54 @@ def ensure_laya_server():
     print("COLABPANEL_STAGE loading", flush=True)
     sig_file.write_text(want_sig, encoding="utf-8")
     with socket.socket() as sock:
-        if sock.connect_ex(("127.0.0.1", 18080)) == 0:
-            raise RuntimeError("18080 端口已被占用，请检查 server.log。")
+        if sock.connect_ex(("127.0.0.1", base_port)) == 0:
+            raise RuntimeError(f"{{base_port}} 端口已被占用，请检查 server.log。")
 
-    serve_bin = shutil.which("laya-serve")
-    if serve_bin:
-        cmd = [serve_bin]
-    else:
-        cmd = [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "laya.serve:create_app",
-            "--factory",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "18080",
-        ]
-    with log_path.open("wb") as log:
-        qwen_process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    # 1) Start primary replica first so HuggingFace weights download/cache once with zero race.
+    qwen_process = _spawn_laya_replica(base_port, 0)
+    qwen_processes = [qwen_process]
 
     deadline = time.monotonic() + 600
+    primary_ok = False
     while time.monotonic() < deadline:
         if qwen_process.poll() is not None:
             print(log_path.read_text(errors="replace")[-3500:].replace(local_key, "[已隐藏]"), flush=True)
-            raise RuntimeError("服务启动失败，请查看上方日志。")
-        if model_is_ready(headers):
-            return headers
+            raise RuntimeError("主副本启动失败，请查看上方日志。")
+        if model_is_ready(headers, local_base):
+            primary_ok = True
+            break
         time.sleep(0.8)
-    raise TimeoutError(f"Laya 加载超过 10 分钟，日志在 {{log_path}}。")
+    if not primary_ok:
+        raise TimeoutError(f"Laya 加载超过 10 分钟，日志在 {{log_path}}。")
+
+    # 2) Spawn additional VRAM-matched replicas in parallel (warm disk cache -> fast load).
+    ready_bases = [local_base]
+    if laya_replicas > 1:
+        print(f"主副本已就绪，正在并行拉起其余 {{laya_replicas - 1}} 个卡内副本（端口 {{base_port + 1}}..{{base_port + laya_replicas - 1}}）…", flush=True)
+        extra = []
+        for idx in range(1, laya_replicas):
+            p = base_port + idx
+            proc = _spawn_laya_replica(p, idx)
+            qwen_processes.append(proc)
+            extra.append((p, f"http://127.0.0.1:{{p}}", proc))
+        extra_deadline = time.monotonic() + 180
+        pending = list(extra)
+        while pending and time.monotonic() < extra_deadline:
+            still = []
+            for p, b, proc in pending:
+                if proc.poll() is not None:
+                    print(f"提示：副本端口 {{p}} 提前退出（可能显存逼近上限），已跳过并保留其余副本。", flush=True)
+                    continue
+                if model_is_ready(headers, b):
+                    ready_bases.append(b)
+                else:
+                    still.append((p, b, proc))
+            pending = still
+            if pending:
+                time.sleep(0.6)
+    local_bases = ready_bases
+    print(f"Laya 卡内多副本池就绪：{{len(local_bases)}}/{{laya_replicas}} 个实例在线（{{', '.join(local_bases)}}）", flush=True)
+    return headers
 
 
 {DIRECT_TUNNEL_AGENT_PY}
@@ -1266,7 +1374,7 @@ with qwen_idle.activity():
     print("COLABPANEL_REPLY " + json.dumps({{"reply": _preview}}, ensure_ascii=False), flush=True)
 
 if {tunnel_url!r} and {tunnel_token!r}:
-    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=local_bases)
     print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
 print("COLABPANEL_STAGE ready", flush=True)
 {monitor_inline}
@@ -1528,7 +1636,7 @@ with qwen_idle.activity():
     print("COLABPANEL_REPLY " + json.dumps({{"reply": f"VoxCPM2 自检通过（生成 {{len(_r.content)}} 字节 PCM 音频）"}}, ensure_ascii=False), flush=True)
 
 if {tunnel_url!r} and {tunnel_token!r}:
-    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=local_bases)
     print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
 print("COLABPANEL_STAGE ready", flush=True)
 {monitor_inline}
@@ -2081,7 +2189,7 @@ with qwen_idle.activity():
     print("COLABPANEL_REPLY " + json.dumps({{"reply": f"SoulX-FlashHead ({{_h.get('model_type')}}) 渲染服务就绪"}}, ensure_ascii=False), flush=True)
 
 if {tunnel_url!r} and {tunnel_token!r}:
-    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=local_bases)
     print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
 print("COLABPANEL_STAGE ready", flush=True)
 {monitor_inline}
@@ -2234,7 +2342,7 @@ installer.write_text({script_literal}, encoding="utf-8")
 print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
 ask({probe_question!r})
 if {tunnel_url!r} and {tunnel_token!r}:
-    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware)
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=local_bases)
     print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
 print("COLABPANEL_STAGE ready", flush=True)
 {monitor_inline}

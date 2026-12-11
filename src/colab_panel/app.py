@@ -131,7 +131,7 @@ class LaunchWorkerRequest(BaseModel):
     idle_minutes: int | None = Field(default=None, ge=1, le=1440)
     keep_alive: bool | None = None
     high_mem: bool = False
-    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    max_concurrency: int | None = Field(default=None, ge=1, le=32)
     in_pool: bool = True
     model_preset: str | None = Field(default=None, max_length=64)
 
@@ -159,7 +159,7 @@ class UpdateClusterRequest(BaseModel):
     target_replicas: int | None = Field(default=None, ge=1, le=16)
     gpu_priority: list[str] | None = None
     max_per_account: int | None = Field(default=None, ge=1, le=5)
-    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    max_concurrency: int | None = Field(default=None, ge=1, le=32)
     idle_minutes: int | None = Field(default=None, ge=1, le=1440)
     keep_alive: bool | None = None
     high_mem: bool | None = None
@@ -193,7 +193,7 @@ class UpdateWorkerPolicyRequest(BaseModel):
     idle_minutes: int | None = Field(default=None, ge=1, le=1440)
     keep_alive: bool | None = None
     in_pool: bool | None = None
-    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    max_concurrency: int | None = Field(default=None, ge=1, le=32)
 
 
 class UpdateAccountPolicyRequest(BaseModel):

@@ -1231,7 +1231,7 @@
     function collectClusterPayload(enabledOverride = null) {
       const target = Math.max(1, Math.min(16, Number($("clusterTargetInput").value) || 8));
       const maxPerAcc = Math.max(1, Math.min(5, Number($("clusterMaxPerAccInput").value) || 2));
-      const maxConc = Math.max(1, Math.min(8, Number($("clusterConcInput").value) || 1));
+      const maxConc = Math.max(1, Math.min(32, Number($("clusterConcInput").value) || 1));
       const gpuPriority = $("clusterGpuSelect").value.split(",").filter(Boolean);
       const idleMinutes = Number($("idleMinutesInput").value) || 10;
       const keepAlive = Boolean(state.snapshot?.policy?.keep_alive);

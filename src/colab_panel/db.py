@@ -367,8 +367,8 @@ class PanelDatabase:
             raise KeyError(f"账号 {account_id} 不存在。")
         if not 1 <= int(idle_minutes) <= 1440:
             raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
-        if not 1 <= int(max_concurrency) <= 8:
-            raise ValueError("单卡并发槽位须在 1 到 8 之间。")
+        if not 1 <= int(max_concurrency) <= 32:
+            raise ValueError("单卡并发槽位须在 1 到 32 之间。")
         ts = int(time.time()) if created_at is None else int(created_at)
         with self._lock, self._connect() as db:
             db.execute(
@@ -436,8 +436,8 @@ class PanelDatabase:
         new_pool = existing.in_pool if in_pool is None else bool(in_pool)
         if not 1 <= new_idle <= 1440:
             raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
-        if not 1 <= new_conc <= 8:
-            raise ValueError("单卡并发槽位须在 1 到 8 之间。")
+        if not 1 <= new_conc <= 32:
+            raise ValueError("单卡并发槽位须在 1 到 32 之间。")
         with self._lock, self._connect() as db:
             db.execute(
                 """
