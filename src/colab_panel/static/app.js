@@ -611,7 +611,9 @@
           : "";
 
       const badgeClass =
-        w.engine === "flashhead"
+        w.engine === "ssh"
+          ? "pill-ok"
+          : w.engine === "flashhead"
           ? "pill-ok"
           : w.engine === "tts"
           ? "pill-warn"
@@ -621,12 +623,17 @@
       const modelBadge = w.model_alias
         ? `<span class="pill ${badgeClass}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
         : "";
+      const activeLease = (w.active_leases && w.active_leases.length) ? w.active_leases[0] : null;
+      const leaseBadge = activeLease
+        ? `<span class="pill pill-warn" title="已独占分配">${activeLease.lease_type === "ssh" ? "SSH独占" : "API独占"} · ${String(activeLease.assignee_name).replace(/</g, "&lt;")}${activeLease.ssh_port ? ` :${activeLease.ssh_port}` : ""}</span>`
+        : "";
 
       card.innerHTML = `
         <div class="worker-head">
           <div class="worker-id-group">
             <span class="worker-gpu-tag">${w.requested_gpu}${w.high_mem ? " HM" : ""}</span>
             ${modelBadge}
+            ${leaseBadge}
             <span class="pill ${phaseCls}">${phaseLabel}</span>
             ${transportBadge}
             <span class="worker-code">${w.id}</span>
@@ -641,6 +648,8 @@
               ${w.keep_alive ? "持续在线" : `空闲 ${w.idle_minutes}m`}
             </button>
             ${canCancelHunt ? `<button class="btn btn-xs btn-danger" data-act="cancel-hunt" type="button">取消抢卡</button>` : ""}
+            ${w.phase === "ready" && !activeLease ? `<button class="btn btn-xs btn-secondary" data-act="lease" type="button">分配成员</button>` : ""}
+            ${activeLease ? `<button class="btn btn-xs btn-danger" data-act="revoke-lease" data-lease-id="${activeLease.id}" type="button">收回租约</button>` : ""}
             ${w.phase === "ready" ? `<button class="btn btn-xs btn-secondary" data-act="monitor" type="button" ${canMonitor ? "" : "disabled"}>${state.monitoringBusy.has(w.id) ? "采集中…" : "刷新监控"}</button>` : ""}
             ${canRestart ? `<button class="btn btn-xs btn-primary" data-act="restart" type="button">重连/启动</button>` : ""}
             ${canStop ? `<button class="btn btn-xs btn-danger" data-act="stop" type="button">停止</button>` : ""}
@@ -657,6 +666,79 @@
         ${w.reply_preview ? `<div class="worker-reply">自检回答：${w.reply_preview}</div>` : ""}
         ${logOpen ? `<pre class="log-box">${(w.logs && w.logs.length ? w.logs.join("\n") : "暂无日志").replace(/</g, "&lt;")}</pre>` : ""}
       `;
+
+      const leaseBtn = card.querySelector('[data-act="lease"]');
+      if (leaseBtn) {
+        leaseBtn.addEventListener("click", async () => {
+          const assignee = window.prompt("请输入成员备注（例如：组员A）：", "组员A");
+          if (!assignee || !assignee.trim()) return;
+          const hoursRaw = window.prompt("租约时长（小时，填 0 表示长期有效，到期将自动停卡）：", "4");
+          if (hoursRaw === null) return;
+          const hours = Math.max(0, Number(hoursRaw) || 0);
+          const isSsh = w.engine === "ssh";
+          let pubkey = "";
+          if (isSsh) {
+            const pk = window.prompt("可选：粘贴组员的 SSH 公钥（留空则自动生成一次性随机密码）：", "");
+            if (pk === null) return;
+            pubkey = pk.trim();
+          }
+          try {
+            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/lease`, {
+              method: "POST",
+              body: JSON.stringify({
+                assignee_name: assignee.trim(),
+                lease_type: isSsh ? "ssh" : "api",
+                duration_hours: hours,
+                exclusive: true,
+                allow_stop: true,
+                auto_stop_on_expire: hours > 0,
+                ssh_pubkey: pubkey,
+              }),
+            });
+            const c = res.credentials || {};
+            const lines = isSsh
+              ? [
+                  `【专属 SSH 开发机 · ${assignee.trim()}】`,
+                  `连接命令：${c.ssh_command}`,
+                  c.ssh_password ? `一次性密码：${c.ssh_password}` : "认证方式：已写入您提供的 SSH 公钥",
+                  `专属状态页：${c.share_url}`,
+                ]
+              : [
+                  `【专属 GPU API · ${assignee.trim()}】`,
+                  `Base URL：${c.api_base_url}`,
+                  `API Key：${c.api_key}`,
+                  `Model：${c.model_alias}`,
+                  `专属状态页：${c.share_url}`,
+                ];
+            const delivery = lines.join("\n");
+            try {
+              await navigator.clipboard.writeText(delivery);
+              showToast("租约已创建并已复制交付信息到剪贴板");
+            } catch {
+              showToast("租约已创建，请复制弹窗中的交付信息");
+            }
+            window.prompt("请复制以下专属交付信息发给成员（关闭后密码/Key 不再明文展示）：", delivery);
+            await refreshState();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+      }
+
+      const revokeBtn = card.querySelector('[data-act="revoke-lease"]');
+      if (revokeBtn) {
+        revokeBtn.addEventListener("click", async () => {
+          const lid = revokeBtn.getAttribute("data-lease-id");
+          if (!lid || !window.confirm("确认立即收回该成员的专属租约并失效其 Key / SSH 端口吗？")) return;
+          try {
+            await api(`/api/leases/${encodeURIComponent(lid)}?return_to_pool=true`, { method: "DELETE" });
+            showToast("已收回租约并立即切断外部访问");
+            await refreshState();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+      }
 
       card.querySelector('[data-act="pool"]').addEventListener("click", async () => {
         try {

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>专属 GPU 实例状态</title>
+  <style>
+    :root { --bg:#f4f7f8; --card:#fff; --text:#14262c; --muted:#5b737d; --teal:#0b6e61; --danger:#c4322b; --border:#d7e3e8; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:28px 16px; background:var(--bg); color:var(--text); font-family:"Microsoft YaHei",system-ui,sans-serif; }
+    .wrap { max-width:640px; margin:0 auto; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px 22px; box-shadow:0 6px 24px rgba(15,35,41,0.06); }
+    .head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+    h1 { margin:0; font-size:18px; color:var(--teal); }
+    .pill { padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#e6eff2; color:var(--muted); }
+    .pill.ready { background:#d1fae5; color:#065f46; }
+    .pill.warn { background:#fef3c7; color:#92400e; }
+    .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin:14px 0; }
+    .metric { background:#f8fbfc; border:1px solid #e6eff2; border-radius:10px; padding:10px 12px; }
+    .metric .k { font-size:12px; color:var(--muted); margin-bottom:4px; }
+    .metric .v { font-size:15px; font-weight:700; }
+    .box { background:#0f2329; color:#d8eef3; border-radius:10px; padding:12px 14px; font-family:ui-monospace,Consolas,monospace; font-size:12.5px; word-break:break-all; margin:12px 0; }
+    .row { display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:14px; flex-wrap:wrap; }
+    .btn { padding:8px 14px; border:0; border-radius:8px; font-size:13px; font-weight:600; cursor:pointer; }
+    .btn-primary { background:var(--teal); color:#fff; }
+    .btn-danger { background:var(--danger); color:#fff; }
+    .muted { font-size:12.5px; color:var(--muted); }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="head">
+        <h1 id="title">专属 GPU 实例</h1>
+        <span id="phasePill" class="pill">加载中…</span>
+      </div>
+      <div id="subInfo" class="muted">正在连接实例状态…</div>
+      <div class="grid">
+        <div class="metric"><div class="k">分配显卡</div><div id="gpuVal" class="v">—</div></div>
+        <div class="metric"><div class="k">使用模式 / 模型</div><div id="modelVal" class="v">—</div></div>
+        <div class="metric"><div class="k">显存占用</div><div id="vramVal" class="v">—</div></div>
+        <div class="metric"><div class="k">GPU 负载 / 温度</div><div id="utilVal" class="v">—</div></div>
+        <div class="metric"><div class="k">已服务请求</div><div id="servedVal" class="v">—</div></div>
+        <div class="metric"><div class="k">租约到期时间</div><div id="expVal" class="v">—</div></div>
+      </div>
+      <div id="connBox" class="box hidden"></div>
+      <div class="row">
+        <span id="tipText" class="muted">此页面仅展示分配给您的单张实例，每 5 秒自动刷新。</span>
+        <div style="display:flex;gap:8px;">
+          <button id="refreshBtn" class="btn btn-primary" type="button">立即刷新</button>
+          <button id="stopBtn" class="btn btn-danger hidden" type="button">停止并释放实例</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const token = decodeURIComponent(location.pathname.split("/").pop() || "");
+    const $ = (id) => document.getElementById(id);
+
+    async function load() {
+      try {
+        const resp = await fetch(`/api/share/${encodeURIComponent(token)}`, { cache: "no-store" });
+        if (!resp.ok) {
+          $("phasePill").textContent = "已失效";
+          $("phasePill").className = "pill warn";
+          $("subInfo").textContent = "该专属链接无效、已过期或已被管理员收回。";
+          $("connBox").classList.add("hidden");
+          $("stopBtn").classList.add("hidden");
+          return;
+        }
+        const d = await resp.json();
+        $("title").textContent = `专属 GPU · ${d.assignee_name || "成员"}`;
+        const ph = d.phase || "unknown";
+        $("phasePill").textContent = ph === "ready" ? "在线就绪" : ph;
+        $("phasePill").className = ph === "ready" ? "pill ready" : "pill warn";
+        $("subInfo").textContent = d.lease_type === "ssh"
+          ? "独立开发机模式（支持 SSH / VS Code Remote-SSH）"
+          : "独占推理 API 模式（仅路由至本卡，不与公共池混用）";
+        $("gpuVal").textContent = d.gpu || "—";
+        $("modelVal").textContent = d.lease_type === "ssh" ? "SSH 独立开发机" : (d.model_alias || "—");
+        const t = d.telemetry || {};
+        $("vramVal").textContent = t.vram_total_mb ? `${(t.vram_used_mb/1024).toFixed(1)} / ${(t.vram_total_mb/1024).toFixed(1)} GB` : "—";
+        $("utilVal").textContent = (t.gpu_util_pct != null) ? `${t.gpu_util_pct}% · ${t.temp_c ?? "—"}°C` : "—";
+        $("servedVal").textContent = d.lease_type === "ssh" ? "直连通道" : `${d.served_requests || 0} 次`;
+        $("expVal").textContent = d.expires_at ? new Date(d.expires_at * 1000).toLocaleString() : "长期有效";
+        if (d.lease_type === "ssh" && d.ssh_command) {
+          $("connBox").textContent = d.ssh_command;
+          $("connBox").classList.remove("hidden");
+        } else if (d.api_base_url) {
+          $("connBox").textContent = `API Base URL: ${d.api_base_url}\nModel: ${d.model_alias || ""}\nAPI Key: ${d.api_key_prefix || "请联系管理员获取"}`;
+          $("connBox").classList.remove("hidden");
+        }
+        $("stopBtn").classList.toggle("hidden", !d.allow_stop || ph === "stopped");
+      } catch {
+        $("subInfo").textContent = "网络波动，稍后自动重试…";
+      }
+    }
+
+    $("refreshBtn").addEventListener("click", load);
+    $("stopBtn").addEventListener("click", async () => {
+      if (!confirm("确认立即停止并释放这张专属 GPU 实例吗？释放后本地盘数据将清空。")) return;
+      const r = await fetch(`/api/share/${encodeURIComponent(token)}/stop`, { method: "POST" });
+      if (r.ok) load();
+    });
+    load();
+    setInterval(load, 5000);
+  </script>
+</body>
+</html>

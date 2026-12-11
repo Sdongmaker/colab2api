@@ -60,6 +60,25 @@ class SampleRecord:
     count: int
 
 
+@dataclass(frozen=True)
+class WorkerLeaseRecord:
+    id: str
+    worker_id: str
+    lease_type: str  # "api" | "ssh"
+    assignee_name: str
+    api_key_hash: str
+    api_key_prefix: str
+    view_token_hash: str
+    ssh_port: int
+    ssh_user: str
+    allow_stop: bool
+    auto_stop_on_expire: bool
+    expires_at: int | None
+    revoked_at: int | None
+    served_requests: int
+    created_at: int
+
+
 class PanelDatabase:
     """Thread-safe SQLite repository for accounts, GPU workers, samples, running refs & settings."""
 
@@ -123,6 +142,26 @@ class PanelDatabase:
                     value TEXT NOT NULL
                 );
                 INSERT OR IGNORE INTO settings(key, value) VALUES ('routing_mode', 'pool');
+                CREATE TABLE IF NOT EXISTS worker_leases(
+                    id TEXT PRIMARY KEY,
+                    worker_id TEXT NOT NULL,
+                    lease_type TEXT NOT NULL DEFAULT 'api',
+                    assignee_name TEXT NOT NULL,
+                    api_key_hash TEXT NOT NULL DEFAULT '',
+                    api_key_prefix TEXT NOT NULL DEFAULT '',
+                    view_token_hash TEXT NOT NULL DEFAULT '',
+                    ssh_port INTEGER NOT NULL DEFAULT 0,
+                    ssh_user TEXT NOT NULL DEFAULT 'dev',
+                    allow_stop INTEGER NOT NULL DEFAULT 0,
+                    auto_stop_on_expire INTEGER NOT NULL DEFAULT 1,
+                    expires_at INTEGER,
+                    revoked_at INTEGER,
+                    served_requests INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS worker_leases_worker ON worker_leases(worker_id);
+                CREATE INDEX IF NOT EXISTS worker_leases_keyhash ON worker_leases(api_key_hash);
+                CREATE INDEX IF NOT EXISTS worker_leases_viewhash ON worker_leases(view_token_hash);
                 """
             )
             # Idempotent schema migrations for accounts.
@@ -616,3 +655,172 @@ class PanelDatabase:
             raise ValueError("路由模式仅支持 pool（多账号并发池）或 single_account（单账号）。")
         self.set_setting("routing_mode", mode)
         return mode
+
+    # --- Worker Leases (Exclusive Single-GPU Sharing for API / SSH) ---
+
+    @staticmethod
+    def _row_to_lease(row: sqlite3.Row) -> WorkerLeaseRecord:
+        return WorkerLeaseRecord(
+            id=str(row["id"]),
+            worker_id=str(row["worker_id"]),
+            lease_type=str(row["lease_type"] or "api"),
+            assignee_name=str(row["assignee_name"]),
+            api_key_hash=str(row["api_key_hash"] or ""),
+            api_key_prefix=str(row["api_key_prefix"] or ""),
+            view_token_hash=str(row["view_token_hash"] or ""),
+            ssh_port=int(row["ssh_port"] or 0),
+            ssh_user=str(row["ssh_user"] or "dev"),
+            allow_stop=bool(row["allow_stop"]),
+            auto_stop_on_expire=bool(row["auto_stop_on_expire"]),
+            expires_at=int(row["expires_at"]) if row["expires_at"] is not None else None,
+            revoked_at=int(row["revoked_at"]) if row["revoked_at"] is not None else None,
+            served_requests=int(row["served_requests"] or 0),
+            created_at=int(row["created_at"]),
+        )
+
+    def create_lease(
+        self,
+        *,
+        lease_id: str,
+        worker_id: str,
+        lease_type: str,
+        assignee_name: str,
+        api_key_hash: str = "",
+        api_key_prefix: str = "",
+        view_token_hash: str = "",
+        ssh_port: int = 0,
+        ssh_user: str = "dev",
+        allow_stop: bool = False,
+        auto_stop_on_expire: bool = True,
+        expires_at: int | None = None,
+        created_at: int | None = None,
+    ) -> WorkerLeaseRecord:
+        if lease_type not in ("api", "ssh"):
+            raise ValueError("租约类型仅支持 api 或 ssh。")
+        ts = int(time.time()) if created_at is None else int(created_at)
+        with self._lock, self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO worker_leases(
+                    id, worker_id, lease_type, assignee_name,
+                    api_key_hash, api_key_prefix, view_token_hash,
+                    ssh_port, ssh_user, allow_stop, auto_stop_on_expire,
+                    expires_at, revoked_at, served_requests, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)
+                """,
+                (
+                    lease_id,
+                    worker_id,
+                    lease_type,
+                    assignee_name.strip()[:60] or "外部成员",
+                    api_key_hash,
+                    api_key_prefix,
+                    view_token_hash,
+                    int(ssh_port),
+                    ssh_user.strip()[:32] or "dev",
+                    int(allow_stop),
+                    int(auto_stop_on_expire),
+                    expires_at,
+                    ts,
+                ),
+            )
+        rec = self.get_lease(lease_id)
+        assert rec is not None
+        return rec
+
+    def get_lease(self, lease_id: str) -> WorkerLeaseRecord | None:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone()
+            return self._row_to_lease(row) if row is not None else None
+
+    def list_leases(
+        self,
+        *,
+        worker_id: str | None = None,
+        active_only: bool = False,
+        now: int | None = None,
+    ) -> list[WorkerLeaseRecord]:
+        ts = int(time.time()) if now is None else int(now)
+        clauses: list[str] = []
+        params: list[object] = []
+        if worker_id is not None:
+            clauses.append("worker_id = ?")
+            params.append(worker_id)
+        if active_only:
+            clauses.append("revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)")
+            params.append(ts)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                f"SELECT * FROM worker_leases {where} ORDER BY created_at DESC",
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_lease(r) for r in rows]
+
+    def find_active_lease_by_api_key_hash(self, key_hash: str, *, now: int | None = None) -> WorkerLeaseRecord | None:
+        if not key_hash:
+            return None
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as db:
+            row = db.execute(
+                """
+                SELECT * FROM worker_leases
+                WHERE api_key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+                """,
+                (key_hash, ts),
+            ).fetchone()
+            return self._row_to_lease(row) if row is not None else None
+
+    def find_active_lease_by_view_token_hash(self, token_hash: str, *, now: int | None = None) -> WorkerLeaseRecord | None:
+        if not token_hash:
+            return None
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as db:
+            row = db.execute(
+                """
+                SELECT * FROM worker_leases
+                WHERE view_token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+                """,
+                (token_hash, ts),
+            ).fetchone()
+            return self._row_to_lease(row) if row is not None else None
+
+    def increment_lease_served(self, lease_id: str) -> None:
+        with self._lock, self._connect() as db:
+            db.execute(
+                "UPDATE worker_leases SET served_requests = served_requests + 1 WHERE id = ?",
+                (lease_id,),
+            )
+
+    def revoke_lease(self, lease_id: str, *, now: int | None = None) -> WorkerLeaseRecord | None:
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as db:
+            db.execute(
+                "UPDATE worker_leases SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+                (ts, lease_id),
+            )
+        return self.get_lease(lease_id)
+
+    def revoke_leases_for_worker(self, worker_id: str, *, now: int | None = None) -> int:
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as db:
+            cur = db.execute(
+                "UPDATE worker_leases SET revoked_at = ? WHERE worker_id = ? AND revoked_at IS NULL",
+                (ts, worker_id),
+            )
+            return int(cur.rowcount or 0)
+
+    def list_expired_active_leases(self, *, now: int | None = None) -> list[WorkerLeaseRecord]:
+        ts = int(time.time()) if now is None else int(now)
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT * FROM worker_leases
+                WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?
+                """,
+                (ts,),
+            ).fetchall()
+            return [self._row_to_lease(r) for r in rows]

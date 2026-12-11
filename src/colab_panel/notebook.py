@@ -990,6 +990,36 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ka = bool(msg.get("keep_alive", False))
                 qwen_idle.configure(mins * 60.0, keep_alive=ka)
                 ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": qwen_idle.status()})
+            elif mtype == "ssh_set_cred":
+                user = str(msg.get("user") or "dev").strip() or "dev"
+                pw = str(msg.get("password") or "")
+                pubkey = str(msg.get("pubkey") or "").strip()
+                revoke = bool(msg.get("revoke", False))
+                import subprocess as _sp, pwd as _pwd
+                if revoke:
+                    _rand_pw = _tsecrets.token_urlsafe(24)
+                    _sp.run(["chpasswd"], input=f"{user}:{_rand_pw}\\n", text=True, check=False)
+                    try:
+                        _pw_rec = _pwd.getpwnam(user)
+                        _ak = _TPath(_pw_rec.pw_dir) / ".ssh" / "authorized_keys"
+                        if _ak.exists():
+                            _ak.write_text("", encoding="utf-8")
+                    except Exception:
+                        pass
+                    ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": {"revoked": True}})
+                else:
+                    if pw:
+                        _sp.run(["chpasswd"], input=f"{user}:{pw}\\n", text=True, check=True)
+                    if pubkey:
+                        _pw_rec = _pwd.getpwnam(user)
+                        _ssh_dir = _TPath(_pw_rec.pw_dir) / ".ssh"
+                        _ssh_dir.mkdir(parents=True, exist_ok=True)
+                        _ak = _ssh_dir / "authorized_keys"
+                        _ak.write_text(pubkey + "\\n", encoding="utf-8")
+                        _sp.run(["chown", "-R", f"{user}:{user}", str(_ssh_dir)], check=False)
+                        _sp.run(["chmod", "700", str(_ssh_dir)], check=False)
+                        _sp.run(["chmod", "600", str(_ak)], check=False)
+                    ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": {"user": user, "ok": True}})
             else:
                 ws.send_json({"type": "rpc_result", "id": req_id, "ok": False, "error": f"unknown rpc {mtype}"})
         except Exception as exc:
@@ -1008,6 +1038,41 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ready_ev.set()
                 backoff = 1.5
                 pending_bin = {}
+                tcp_streams = {}
+                tcp_lock = _tthreading.Lock()
+
+                def _close_tcp_stream(sid):
+                    with tcp_lock:
+                        sock = tcp_streams.pop(sid, None)
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        qwen_idle.end()
+
+                def _open_tcp_stream(ws_ref, sid, host, port):
+                    sock = None
+                    try:
+                        sock = _tsocket.create_connection((host, int(port)), timeout=5.0)
+                        sock.settimeout(None)
+                        qwen_idle.begin()
+                        with tcp_lock:
+                            tcp_streams[sid] = sock
+                        while not stop_ev.is_set():
+                            data = sock.recv(16384)
+                            if not data:
+                                break
+                            ws_ref.send_binary(sid, 3, data)
+                    except Exception:
+                        pass
+                    finally:
+                        _close_tcp_stream(sid)
+                        try:
+                            ws_ref.send_json({"type": "tcp_close", "id": sid})
+                        except Exception:
+                            pass
+
                 while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
                     try:
                         op, raw = ws.recv_message()
@@ -1016,7 +1081,17 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     if op == 0x2:
                         if len(raw) >= 17:
                             rid = raw[:16].decode("ascii", errors="ignore").strip()
+                            kind_b = raw[16]
                             bdata = raw[17:]
+                            if kind_b == 3:
+                                with tcp_lock:
+                                    tsock = tcp_streams.get(rid)
+                                if tsock is not None:
+                                    try:
+                                        tsock.sendall(bdata)
+                                    except Exception:
+                                        _close_tcp_stream(rid)
+                                continue
                             pmsg = pending_bin.pop(rid, None)
                             if pmsg is not None and pmsg.get("type") == "avatar":
                                 pool.submit(_handle_avatar, ws, rid, pmsg.get("body") or {}, bdata)
@@ -1037,11 +1112,24 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                             pending_bin[rid] = msg
                         else:
                             pool.submit(_handle_avatar, ws, rid, msg.get("body") or {}, b"")
-                    elif mtype in ("monitor", "policy"):
+                    elif mtype == "tcp_open":
+                        _tthreading.Thread(
+                            target=_open_tcp_stream,
+                            args=(ws, rid, msg.get("host") or "127.0.0.1", int(msg.get("port") or 2222)),
+                            daemon=True,
+                        ).start()
+                    elif mtype == "tcp_close":
+                        _close_tcp_stream(rid)
+                    elif mtype in ("monitor", "policy", "ssh_set_cred"):
                         pool.submit(_handle_rpc, ws, msg)
             except Exception:
                 pass
             finally:
+                try:
+                    for _sid in list(tcp_streams.keys()):
+                        _close_tcp_stream(_sid)
+                except Exception:
+                    pass
                 if ws is not None:
                     ws.close()
             if stop_ev.wait(backoff):
@@ -2196,6 +2284,107 @@ print("COLABPANEL_STAGE ready", flush=True)
 """).lstrip()
 
 
+def build_ssh_bootstrap_script(
+    *,
+    requested_gpu: str,
+    idle_minutes: int,
+    keep_alive: bool,
+    max_concurrency: int = 1,
+    tunnel_url: str = "",
+    tunnel_token: str = "",
+    model_profile: ModelProfile | None = None,
+) -> str:
+    """Build a clean, isolated Ubuntu + GPU + OpenSSH dev-box bootstrap script (zero panel/Google secrets inside VM)."""
+    monitor_inline = build_monitor_script()
+    return dedent(f"""
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import time
+
+requested_gpu = {requested_gpu!r}
+idle_minutes = {int(idle_minutes)!r}
+keep_alive_enabled = {bool(keep_alive)!r}
+
+{IDLE_GUARD_PY}
+
+if globals().get("qwen_idle") is None:
+    qwen_idle = IdleRelease(idle_minutes * 60, runtime.unassign, keep_alive=keep_alive_enabled)
+else:
+    qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
+
+if not shutil.which("nvidia-smi"):
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 GPU 后启动。")
+hardware = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+    text=True,
+).strip()
+print("COLABPANEL_HARDWARE " + hardware, flush=True)
+if requested_gpu in ("A100", "H100", "L4", "T4") and requested_gpu not in hardware:
+    raise RuntimeError(f"当前运行时为 {{hardware}}，与所选 {{requested_gpu}} 不同。请检查现有会话。")
+
+root = Path("/content/ssh-dev")
+root.mkdir(parents=True, exist_ok=True)
+local_base = "http://127.0.0.1:18080"
+env = {{**os.environ, "QWEN_DIR": str(root), "QWEN_KEY_FILE": str(root / "unused.key")}}
+
+def ensure_sshd():
+    print("COLABPANEL_STAGE preparing", flush=True)
+    if not shutil.which("sshd"):
+        print("正在安装 OpenSSH Server（仅监听 127.0.0.1:2222）…", flush=True)
+        subprocess.run(["apt-get", "update", "-qq"], check=True)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "openssh-server", "sudo"], check=True)
+    subprocess.run(["mkdir", "-p", "/run/sshd"], check=True)
+    # Create clean non-root dev user with sudo & GPU access
+    if subprocess.run(["id", "dev"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        subprocess.run(["useradd", "-m", "-s", "/bin/bash", "dev"], check=True)
+        subprocess.run(["usermod", "-aG", "sudo", "dev"], check=True)
+        Path("/etc/sudoers.d/dev").write_text("dev ALL=(ALL) NOPASSWD:ALL\\n", encoding="utf-8")
+    # Lock with a random password until admin creates an SSH lease via ssh_set_cred RPC
+    _init_pw = secrets.token_urlsafe(24)
+    subprocess.run(["chpasswd"], input=f"dev:{{_init_pw}}\\n", text=True, check=True)
+    cfg = Path("/etc/ssh/sshd_config.d/99-colab-dev.conf")
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        "Port 2222\\n"
+        "ListenAddress 127.0.0.1\\n"
+        "PermitRootLogin no\\n"
+        "AllowUsers dev\\n"
+        "PasswordAuthentication yes\\n"
+        "PubkeyAuthentication yes\\n"
+        "ClientAliveInterval 30\\n"
+        "ClientAliveCountMax 6\\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["pkill", "-f", "sshd.*99-colab-dev"], check=False)
+    subprocess.run(["/usr/sbin/sshd", "-f", "/etc/ssh/sshd_config", "-o", "Include=/etc/ssh/sshd_config.d/*.conf"], check=True)
+    print("COLABPANEL_STAGE loading", flush=True)
+    for _ in range(20):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", 2222)) == 0:
+                return
+        time.sleep(0.3)
+    raise RuntimeError("sshd 未能在 127.0.0.1:2222 启动。")
+
+{DIRECT_TUNNEL_AGENT_PY}
+
+print("COLABPANEL_POLICY " + json.dumps(qwen_idle.status(), ensure_ascii=False), flush=True)
+with qwen_idle.activity():
+    ensure_sshd()
+    print('COLABPANEL_REPLY ' + json.dumps({{"reply": "SSH 独立开发机已就绪（127.0.0.1:2222），请在面板点击「分配」发放专属端口与凭据。"}}, ensure_ascii=False), flush=True)
+
+if {tunnel_url!r} and {tunnel_token!r}:
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel=4, gpu_name=hardware)
+    print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
+print("COLABPANEL_STAGE ready", flush=True)
+{monitor_inline}
+""").lstrip()
+
+
 def build_remote_bootstrap_script(
     *,
     requested_gpu: str,
@@ -2234,6 +2423,16 @@ def build_remote_bootstrap_script(
         )
     if profile.engine == "flashhead":
         return build_flashhead_bootstrap_script(
+            requested_gpu=requested_gpu,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            max_concurrency=max_concurrency,
+            tunnel_url=tunnel_url,
+            tunnel_token=tunnel_token,
+            model_profile=profile,
+        )
+    if profile.engine == "ssh":
+        return build_ssh_bootstrap_script(
             requested_gpu=requested_gpu,
             idle_minutes=idle_minutes,
             keep_alive=keep_alive,

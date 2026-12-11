@@ -14,7 +14,7 @@ SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$")
 SAFE_REPO_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
 SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._/-]+\.gguf$")
 SAFE_REV_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,80}$")
-ALLOWED_ENGINES = ("llama_cpp", "laya", "tts", "flashhead")
+ALLOWED_ENGINES = ("llama_cpp", "laya", "tts", "flashhead", "ssh")
 ALLOWED_REASONING = ("on", "off")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off")
 SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/-]{0,120}$")
@@ -184,6 +184,23 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "recommended_gpus": ["L4", "A100", "H100"],
         "note": "SoulX-FlashHead 1.3B Lite（LTX VAE 蒸馏版，90+ FPS 超低延迟，单卡可驱动多路直播流）",
     },
+    {
+        "preset_id": "ssh-dev",
+        "engine": "ssh",
+        "name": "SSH 独立开发机 (独占 GPU · 支持 VS Code Remote-SSH)",
+        "alias": "ssh-dev",
+        "repo": "",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "",
+        "recommended_gpus": ["T4", "L4", "A100", "H100"],
+        "note": "干净 Ubuntu + GPU + SSH 反向隧道，可直接分发给组员独占使用，不暴露任何 Google 账号或面板信息",
+    },
 )
 
 
@@ -239,6 +256,8 @@ def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
         return 6 if g in ("A100", "H100") else 4
     if eng == "flashhead":
         return 2 if g == "H100" else 1
+    if eng == "ssh":
+        return 1
     if g == "H100":
         return 6
     if g == "A100":

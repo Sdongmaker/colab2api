@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import http.client
 import os
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
@@ -209,6 +210,16 @@ class SetChannelAccountRequest(BaseModel):
 class SetRoutingModeRequest(BaseModel):
     routing_mode: str = Field(..., pattern="^(pool|single_account)$")
     account_id: str | None = None
+
+
+class CreateLeaseRequest(BaseModel):
+    assignee_name: str = Field(..., min_length=1, max_length=60)
+    lease_type: str = Field(default="api", pattern="^(api|ssh)$")
+    duration_hours: float = Field(default=4.0, ge=0.0, le=720.0)  # 0 = no fixed expiry
+    exclusive: bool = True
+    allow_stop: bool = False
+    auto_stop_on_expire: bool = True
+    ssh_pubkey: str = Field(default="", max_length=2048)
 
 
 class PanelAuthManager:
@@ -490,6 +501,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         public_api = (
             path in ("/api/auth/status", "/api/auth/login", "/api/auth/logout")
             or path.startswith("/api/internal/bin-cache/")
+            or path.startswith("/api/share/")
         )
 
         if is_api and not public_api and not svc.auth.is_authenticated(request):
@@ -586,6 +598,12 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/s/{token}", response_class=HTMLResponse)
+    def share_worker_page(token: str) -> HTMLResponse:
+        _ = token
+        html = (STATIC_DIR / "share.html").read_text(encoding="utf-8")
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
     # --- Panel Access Key Auth ---
 
     @app.get("/api/auth/status")
@@ -630,6 +648,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         pool = svc.gateway.pool_stats()
         per_worker = pool.get("per_worker", {})
         workers = svc.runtime.list_workers(account_id=account_id)
+        active_leases_by_worker: dict[str, list[dict[str, Any]]] = {}
+        for item in svc.db.list_leases(active_only=True):
+            active_leases_by_worker.setdefault(item.worker_id, []).append(
+                {
+                    "id": item.id,
+                    "lease_type": item.lease_type,
+                    "assignee_name": item.assignee_name,
+                    "api_key_prefix": item.api_key_prefix,
+                    "ssh_port": item.ssh_port,
+                    "expires_at": item.expires_at,
+                    "served_requests": item.served_requests,
+                }
+            )
         for w in workers:
             metrics = per_worker.get(w["id"], {})
             w["in_flight"] = int(metrics.get("in_flight", 0))
@@ -638,6 +669,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             w["avg_latency_ms"] = metrics.get("avg_latency_ms")
             w["transport"] = metrics.get("transport", "colab_exec")
             w["tunnel_rtt_ms"] = metrics.get("tunnel_rtt_ms")
+            w["active_leases"] = active_leases_by_worker.get(w["id"], [])
         return workers, pool
 
     def _serialize_accounts() -> list[dict[str, Any]]:
@@ -1200,6 +1232,198 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
     def close_channel() -> dict[str, Any]:
         svc.tunnel.close_channel()
         return _serialize_channel()
+
+    # --- Exclusive Worker Leases (Single-GPU Sharing for API & SSH Dev-Box) ---
+
+    def _public_host_for_request(request: Request) -> str:
+        pub = (svc.config.panel_public_url or "").strip()
+        if pub:
+            from urllib.parse import urlsplit
+            host = urlsplit(pub).hostname
+            if host:
+                return host
+        return request.url.hostname or "127.0.0.1"
+
+    def _serialize_lease(lease: Any) -> dict[str, Any]:
+        now_ts = int(time.time())
+        active = lease.revoked_at is None and (lease.expires_at is None or lease.expires_at > now_ts)
+        return {
+            "id": lease.id,
+            "worker_id": lease.worker_id,
+            "lease_type": lease.lease_type,
+            "assignee_name": lease.assignee_name,
+            "api_key_prefix": lease.api_key_prefix,
+            "ssh_port": lease.ssh_port,
+            "ssh_user": lease.ssh_user,
+            "allow_stop": lease.allow_stop,
+            "auto_stop_on_expire": lease.auto_stop_on_expire,
+            "expires_at": lease.expires_at,
+            "revoked_at": lease.revoked_at,
+            "served_requests": lease.served_requests,
+            "created_at": lease.created_at,
+            "active": active,
+        }
+
+    @app.get("/api/leases")
+    def list_leases(worker_id: str | None = None, active_only: bool = True) -> dict[str, Any]:
+        leases = svc.db.list_leases(worker_id=worker_id, active_only=active_only)
+        return {"leases": [_serialize_lease(item) for item in leases]}
+
+    @app.post("/api/workers/{worker_id}/lease")
+    def create_worker_lease(worker_id: str, payload: CreateLeaseRequest, request: Request) -> dict[str, Any]:
+        rec = svc.db.get_worker(worker_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"GPU 实例 {worker_id} 不存在。")
+
+        lease_type = payload.lease_type
+        if lease_type == "ssh" and rec.engine != "ssh":
+            raise HTTPException(status_code=400, detail="SSH 独立开发机租约仅支持引擎为 ssh（ssh-dev 预设）的实例。")
+        if lease_type == "api" and rec.engine == "ssh":
+            raise HTTPException(status_code=400, detail="ssh-dev 实例请使用 SSH 开发机租约模式。")
+
+        if payload.exclusive and rec.in_pool:
+            svc.db.update_worker(worker_id, in_pool=False)
+
+        lease_id = f"lease_{secrets.token_hex(4)}"
+        view_token = secrets.token_urlsafe(18)
+        view_token_hash = hashlib.sha256(view_token.encode("utf-8")).hexdigest()
+        expires_at = (int(time.time()) + int(payload.duration_hours * 3600)) if payload.duration_hours > 0 else None
+
+        raw_api_key = ""
+        api_key_hash = ""
+        api_key_prefix = ""
+        ssh_port = 0
+        ssh_password = ""
+        ssh_user = "dev"
+        pub_host = _public_host_for_request(request)
+
+        if lease_type == "api":
+            raw_api_key = "sk-share-" + secrets.token_urlsafe(24)
+            api_key_hash = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()
+            api_key_prefix = f"{raw_api_key[:13]}...{raw_api_key[-4:]}"
+        else:
+            try:
+                ssh_port = svc.tunnel_hub.open_ssh_forwarder(worker_id)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"分配 SSH 映射端口失败：{exc}") from exc
+            ssh_password = "" if payload.ssh_pubkey.strip() else secrets.token_urlsafe(12)
+            if svc.tunnel_hub.is_connected(worker_id):
+                try:
+                    svc.tunnel_hub.rpc(
+                        worker_id,
+                        "ssh_set_cred",
+                        {"user": ssh_user, "password": ssh_password, "pubkey": payload.ssh_pubkey.strip()},
+                        timeout_seconds=10.0,
+                    )
+                except Exception as exc:
+                    svc.tunnel_hub.close_ssh_forwarder(worker_id)
+                    raise HTTPException(status_code=502, detail=f"下发 SSH 凭据到 GPU 失败：{exc}") from exc
+
+        lease = svc.db.create_lease(
+            lease_id=lease_id,
+            worker_id=worker_id,
+            lease_type=lease_type,
+            assignee_name=payload.assignee_name,
+            api_key_hash=api_key_hash,
+            api_key_prefix=api_key_prefix,
+            view_token_hash=view_token_hash,
+            ssh_port=ssh_port,
+            ssh_user=ssh_user,
+            allow_stop=payload.allow_stop,
+            auto_stop_on_expire=payload.auto_stop_on_expire,
+            expires_at=expires_at,
+        )
+
+        base_origin = (svc.config.panel_public_url or "").rstrip("/") or f"{request.url.scheme}://{request.url.netloc}"
+        share_url = f"{base_origin}/s/{view_token}"
+        api_base_url = f"{base_origin}/v1"
+        ssh_command = f"ssh -p {ssh_port} {ssh_user}@{pub_host}" if lease_type == "ssh" else ""
+        return {
+            "ok": True,
+            "lease": _serialize_lease(lease),
+            "credentials": {
+                "share_url": share_url,
+                "api_base_url": api_base_url if lease_type == "api" else "",
+                "api_key": raw_api_key,
+                "model_alias": rec.model_alias or svc.model_store.get_profile().alias,
+                "ssh_command": ssh_command,
+                "ssh_password": ssh_password,
+                "ssh_port": ssh_port,
+                "ssh_user": ssh_user,
+            },
+        }
+
+    @app.delete("/api/leases/{lease_id}")
+    def revoke_worker_lease(lease_id: str, return_to_pool: bool = False, stop_worker: bool = False) -> dict[str, Any]:
+        lease = svc.db.get_lease(lease_id)
+        if lease is None:
+            raise HTTPException(status_code=404, detail=f"租约 {lease_id} 不存在。")
+        revoked = svc.db.revoke_lease(lease_id)
+        if lease.lease_type == "ssh":
+            svc.tunnel_hub.close_ssh_forwarder(lease.worker_id)
+            if svc.tunnel_hub.is_connected(lease.worker_id):
+                try:
+                    svc.tunnel_hub.rpc(lease.worker_id, "ssh_set_cred", {"user": lease.ssh_user, "revoke": True}, timeout_seconds=6.0)
+                except Exception:
+                    pass
+        if stop_worker:
+            try:
+                svc.runtime.stop_worker(lease.worker_id)
+            except Exception:
+                pass
+        elif return_to_pool and svc.db.get_worker(lease.worker_id) is not None:
+            svc.db.update_worker(lease.worker_id, in_pool=True)
+        return {"ok": True, "lease": _serialize_lease(revoked) if revoked else None}
+
+    # --- Public Zero-Leakage Assignee Endpoints (/api/share/{token}) ---
+
+    @app.get("/api/share/{token}")
+    def get_shared_worker_status(token: str, request: Request) -> dict[str, Any]:
+        thash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        lease = svc.db.find_active_lease_by_view_token_hash(thash)
+        if lease is None:
+            raise HTTPException(status_code=404, detail="专属链接无效、已过期或已被管理员收回。")
+        rec = svc.db.get_worker(lease.worker_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="关联实例不存在。")
+        st = svc.runtime.get_worker_status(lease.worker_id)
+        pub_host = _public_host_for_request(request)
+        base_origin = (svc.config.panel_public_url or "").rstrip("/") or f"{request.url.scheme}://{request.url.netloc}"
+        tel = st.get("telemetry") or {}
+        # Strict whitelist: NEVER expose account_id, Google email, CU balance, other workers, or raw logs!
+        return {
+            "assignee_name": lease.assignee_name,
+            "lease_type": lease.lease_type,
+            "gpu": st.get("actual_gpu") or rec.requested_gpu,
+            "model_alias": rec.model_alias or svc.model_store.get_profile().alias,
+            "phase": st.get("phase"),
+            "telemetry": {
+                "vram_used_mb": tel.get("vram_used_mb"),
+                "vram_total_mb": tel.get("vram_total_mb"),
+                "gpu_util_pct": tel.get("gpu_util_pct"),
+                "temp_c": tel.get("temp_c"),
+            },
+            "served_requests": lease.served_requests,
+            "expires_at": lease.expires_at,
+            "allow_stop": lease.allow_stop,
+            "api_base_url": f"{base_origin}/v1" if lease.lease_type == "api" else "",
+            "api_key_prefix": lease.api_key_prefix,
+            "ssh_command": f"ssh -p {lease.ssh_port} {lease.ssh_user}@{pub_host}" if lease.lease_type == "ssh" and lease.ssh_port else "",
+        }
+
+    @app.post("/api/share/{token}/stop")
+    def stop_shared_worker(token: str) -> dict[str, Any]:
+        thash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        lease = svc.db.find_active_lease_by_view_token_hash(thash)
+        if lease is None:
+            raise HTTPException(status_code=404, detail="专属链接无效、已过期或已被管理员收回。")
+        if not lease.allow_stop:
+            raise HTTPException(status_code=403, detail="管理员未授予自助停卡权限，请联系管理员。")
+        svc.runtime.stop_worker(lease.worker_id)
+        svc.db.revoke_lease(lease.id)
+        if lease.lease_type == "ssh":
+            svc.tunnel_hub.close_ssh_forwarder(lease.worker_id)
+        return {"ok": True}
 
     # --- Channel-Key Authenticated /v1/* Pass-Through for Remote Clients (e.g. Local Live Streamer) ---
 

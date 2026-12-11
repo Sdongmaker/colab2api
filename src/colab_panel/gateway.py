@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .config import AppConfig
-from .db import PanelDatabase, WorkerRecord
+from .db import PanelDatabase, WorkerLeaseRecord, WorkerRecord
 from .model_config import MODEL_PRESETS, ModelConfigStore
 from .runtime import RuntimeManager
 from .storage import CredentialVault
@@ -176,6 +176,7 @@ class WorkerPoolDispatcher:
         prefix_key: str | None = None,
         model: str | None = None,
         engine: str | None = None,
+        only_worker_id: str | None = None,
     ) -> WorkerRecord:
         excluded = exclude_ids or set()
         deadline = time.monotonic() + self.queue_timeout_seconds
@@ -184,19 +185,25 @@ class WorkerPoolDispatcher:
         with self._cond:
             try:
                 while True:
-                    ready_pool = self.runtime.get_ready_pool_workers(model=model, engine=engine)
-                    if not ready_pool and engine in ("laya", "tts", "flashhead"):
-                        # Allow generic engine requests (or default alias like "voxcpm2"/"flashhead") to hit any ready worker of that engine.
-                        ready_pool = self.runtime.get_ready_pool_workers(engine=engine)
-                    if not ready_pool and engine == "tts":
-                        # Fallback to H100 flashhead workers running a co-located high-speed VoxCPM2 sidecar on HBM3!
-                        ready_pool = [
-                            w
-                            for w in self.runtime.get_ready_pool_workers(engine="flashhead")
-                            if "H100" in (w.actual_gpu or w.requested_gpu or "").upper()
-                        ]
+                    if only_worker_id:
+                        single = self.runtime.get_ready_worker_by_id(only_worker_id)
+                        ready_pool = [single] if single is not None else []
+                    else:
+                        ready_pool = self.runtime.get_ready_pool_workers(model=model, engine=engine)
+                        if not ready_pool and engine in ("laya", "tts", "flashhead"):
+                            # Allow generic engine requests (or default alias like "voxcpm2"/"flashhead") to hit any ready worker of that engine.
+                            ready_pool = self.runtime.get_ready_pool_workers(engine=engine)
+                        if not ready_pool and engine == "tts":
+                            # Fallback to H100 flashhead workers running a co-located high-speed VoxCPM2 sidecar on HBM3!
+                            ready_pool = [
+                                w
+                                for w in self.runtime.get_ready_pool_workers(engine="flashhead")
+                                if "H100" in (w.actual_gpu or w.requested_gpu or "").upper()
+                            ]
                     candidates = [w for w in ready_pool if w.id not in excluded]
                     if not candidates:
+                        if only_worker_id:
+                            raise NoReadyWorkerError("您专属分配的 GPU 实例当前未就绪或已离线，请联系管理员。")
                         target_desc = f" {model}" if model else (f" {engine}" if engine else "")
                         raise NoReadyWorkerError(
                             f"当前并发池中没有已就绪的{target_desc} Colab GPU 实例。请在控制面板启动对应模型实例。"
@@ -505,6 +512,7 @@ def _wrap_systemone_as_openai_sse(
 class _GatewayHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(
         self,
@@ -556,6 +564,7 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
 
 class _GatewayHandler(BaseHTTPRequestHandler):
     server: _GatewayHTTPServer  # type: ignore[assignment]
+    _auth_lease: WorkerLeaseRecord | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -572,10 +581,21 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         self._send_bytes(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def _check_auth(self) -> bool:
-        received = self.headers.get("Authorization", "").encode("utf-8")
+        self._auth_lease = None
+        auth_hdr = self.headers.get("Authorization", "")
+        received = auth_hdr.encode("utf-8")
         expected = b"Bearer " + self.server.channel_key
         if hmac.compare_digest(received, expected):
             return True
+        if auth_hdr.startswith("Bearer sk-share-"):
+            raw_token = auth_hdr[7:].strip()
+            key_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            lease = self.server.db.find_active_lease_by_api_key_hash(key_hash)
+            if lease is not None and lease.lease_type == "api":
+                self._auth_lease = lease
+                return True
+            self._send_json(401, _error_body("专属访问密钥无效、已过期或已被管理员吊销。", "authentication_error"))
+            return False
         self._send_json(401, _error_body("A valid channel key is required.", "authentication_error"))
         return False
 
@@ -604,6 +624,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if path != "/v1/models":
             self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
             return
+        if self._auth_lease is not None:
+            w = self.server.db.get_worker(self._auth_lease.worker_id)
+            aliases = [w.model_alias or self.server.active_model_alias()] if w is not None else []
+        else:
+            aliases = self.server.available_model_aliases()
         self._send_json(
             200,
             {
@@ -613,9 +638,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         "id": alias,
                         "object": "model",
                         "created": 0,
-                        "owned_by": "local-colab-pool",
+                        "owned_by": "dedicated-gpu" if self._auth_lease is not None else "local-colab-pool",
                     }
-                    for alias in self.server.available_model_aliases()
+                    for alias in aliases
                 ],
             },
         )
@@ -756,8 +781,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def _dispatch_with_failover(self, body: dict[str, Any], *, target_model: str | None = None) -> None:
         excluded: set[str] = set()
         last_unavailable_msg: str | None = None
-        ready_count = len(self.server.runtime.get_ready_pool_workers(model=target_model, engine="llama_cpp"))
-        max_attempts = max(3, min(ready_count, 6))
+        lease = self._auth_lease
+        only_wid = lease.worker_id if lease is not None else None
+        ready_count = 1 if only_wid else len(self.server.runtime.get_ready_pool_workers(model=target_model, engine="llama_cpp"))
+        max_attempts = 1 if only_wid else max(3, min(ready_count, 6))
         prefix_key = _compute_prefix_key(body.get("messages"))
 
         for _attempt in range(max_attempts):
@@ -767,6 +794,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     prefix_key=prefix_key,
                     model=target_model,
                     engine="llama_cpp",
+                    only_worker_id=only_wid,
                 )
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)
@@ -787,6 +815,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 latency_ms=elapsed_ms,
             )
             if wrote:
+                if lease is not None:
+                    self.server.db.increment_lease_served(lease.id)
                 return
 
             # Worker died or session disappeared before writing any bytes -> failover.
@@ -815,8 +845,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     ) -> None:
         excluded: set[str] = set()
         last_unavailable_msg: str | None = None
-        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="laya"))
-        max_attempts = max(2, min(ready_count, 6))
+        lease = self._auth_lease
+        only_wid = lease.worker_id if lease is not None else None
+        ready_count = 1 if only_wid else len(self.server.runtime.get_ready_pool_workers(engine="laya"))
+        max_attempts = 1 if only_wid else max(2, min(ready_count, 6))
 
         for _attempt in range(max_attempts):
             try:
@@ -824,6 +856,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     exclude_ids=excluded,
                     model=target_model,
                     engine="laya",
+                    only_worker_id=only_wid,
                 )
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)
@@ -844,6 +877,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 latency_ms=elapsed_ms,
             )
             if ok and resp_bytes is not None:
+                if lease is not None:
+                    self.server.db.increment_lease_served(lease.id)
                 if wrap_openai_model and 200 <= status_code < 300:
                     if stream_openai:
                         self.send_response(200)
@@ -1018,8 +1053,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     ) -> None:
         excluded: set[str] = set()
         last_unavailable_msg: str | None = None
-        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="tts"))
-        max_attempts = max(2, min(ready_count, 4))
+        lease = self._auth_lease
+        only_wid = lease.worker_id if lease is not None else None
+        ready_count = 1 if only_wid else len(self.server.runtime.get_ready_pool_workers(engine="tts"))
+        max_attempts = 1 if only_wid else max(2, min(ready_count, 4))
         affinity = f"tts:{session_key}" if session_key else None
 
         for _attempt in range(max_attempts):
@@ -1029,6 +1066,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     prefix_key=affinity,
                     model=target_model,
                     engine="tts",
+                    only_worker_id=only_wid,
                 )
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)
@@ -1060,6 +1098,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 latency_ms=elapsed_ms,
             )
             if wrote:
+                if lease is not None:
+                    self.server.db.increment_lease_served(lease.id)
                 return
             last_unavailable_msg = unavailable_msg or f"TTS 会话 {worker.session_name} 无响应"
             if not disconnected:
@@ -1077,9 +1117,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     ) -> None:
         excluded: set[str] = set()
         last_unavailable_msg: str | None = None
+        lease = self._auth_lease
+        only_wid = lease.worker_id if lease is not None else None
         target_model = str(meta.get("model") or "").strip() or None
-        ready_count = len(self.server.runtime.get_ready_pool_workers(engine="flashhead"))
-        max_attempts = max(2, min(ready_count, 4))
+        ready_count = 1 if only_wid else len(self.server.runtime.get_ready_pool_workers(engine="flashhead"))
+        max_attempts = 1 if only_wid else max(2, min(ready_count, 4))
         affinity = f"avatar:{session_key}" if session_key else None
         is_prepare = meta.get("action") == "prepare"
 
@@ -1090,6 +1132,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     prefix_key=affinity,
                     model=target_model,
                     engine="flashhead",
+                    only_worker_id=only_wid,
                 )
             except NoReadyWorkerError as exc:
                 self.server.dispatcher.record_rejected(503)

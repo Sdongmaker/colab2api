@@ -1917,6 +1917,222 @@ def test_multi_gpu_laya_defaults_multi_replica_script_and_burst_queue(tmp_path: 
     assert disp._effective_max_queue(6, engine="llama_cpp") == 32
 
 
+def test_exclusive_worker_leases_api_isolation_zero_leakage_and_ssh_tcp_tunnel(tmp_path: Path) -> None:
+    import socket
+    from unittest.mock import patch
+
+    import httpx
+
+    from colab_panel.model_config import ModelConfigStore
+    from colab_panel.notebook import build_remote_bootstrap_script
+
+    _write_fake_oauth_files(tmp_path)
+    cfg = AppConfig(data_root=tmp_path, gateway_port=0, master_key="lease-test-key", access_key="admin-secret-123", use_wsl=False)
+    db = PanelDatabase(cfg.db_path)
+    vault = CredentialVault(tmp_path, store=MemorySecretStore())
+    acc_id = "f" * 24
+    db.upsert_account(acc_id, "secret-owner@gmail.com", acc_id)
+    db.record_sample(acc_id, 2888.5, 11.2, 2, at=1000)
+
+    # 1. Verify ssh-dev bootstrap script compiles cleanly
+    ssh_profile = ModelConfigStore(db).resolve_profile_for_launch(model_preset="ssh-dev", gpu="H100")
+    assert ssh_profile.engine == "ssh"
+    ssh_boot = build_remote_bootstrap_script(
+        requested_gpu="H100",
+        idle_minutes=30,
+        keep_alive=False,
+        tunnel_url="ws://192.99.35.111:38542/api/internal/worker-tunnel/w_ssh1",
+        tunnel_token="9999999999.deadbeef",
+        model_profile=ssh_profile,
+    )
+    compile(ssh_boot, "<ssh-dev-boot>", "exec")
+    assert "sshd" in ssh_boot and "tcp_open" in ssh_boot and "ssh_set_cred" in ssh_boot
+
+    # Create 3 workers: w_pool (public), w_h100_a (to be API-leased), w_ssh1 (to be SSH-leased)
+    db.create_worker(
+        worker_id="w_pool",
+        account_id=acc_id,
+        session_name="qwen4-a100-pool",
+        requested_gpu="A100",
+        max_concurrency=2,
+        in_pool=True,
+        engine="llama_cpp",
+        model_alias="qwen4-ja-fixed",
+    )
+    db.create_worker(
+        worker_id="w_h100_a",
+        account_id=acc_id,
+        session_name="qwen4-h100-a",
+        requested_gpu="H100",
+        max_concurrency=4,
+        in_pool=True,
+        engine="llama_cpp",
+        model_alias="qwen4-35b-a3b",
+    )
+    db.create_worker(
+        worker_id="w_ssh1",
+        account_id=acc_id,
+        session_name="ssh-h100-1",
+        requested_gpu="H100",
+        max_concurrency=1,
+        in_pool=False,
+        engine="ssh",
+        model_alias="ssh-dev",
+    )
+
+    svc = PanelServices(cfg, db=db, vault=vault)
+    svc.runtime.mark_worker_ready_for_test("w_pool")
+    svc.runtime.mark_worker_ready_for_test("w_h100_a")
+    svc.runtime.mark_worker_ready_for_test("w_ssh1")
+    app = create_app(svc)
+
+    with TestClient(app) as client:
+        # Admin logs in
+        assert client.post("/api/auth/login", json={"access_key": "admin-secret-123"}).status_code == 200
+
+        # 2. Create exclusive API lease for 组员A on w_h100_a
+        r_lease = client.post(
+            "/api/workers/w_h100_a/lease",
+            json={"assignee_name": "组员A", "lease_type": "api", "duration_hours": 4, "exclusive": True, "allow_stop": False},
+        )
+        assert r_lease.status_code == 200
+        ldata = r_lease.json()
+        lease_id = ldata["lease"]["id"]
+        share_key = ldata["credentials"]["api_key"]
+        share_token = ldata["credentials"]["share_url"].rsplit("/", 1)[-1]
+        assert share_key.startswith("sk-share-")
+        assert db.get_worker("w_h100_a").in_pool is False  # Automatically removed from public pool!
+
+        # 3. Public share page & status API require NO admin cookie and leak ZERO admin/account secrets
+        anon = TestClient(app)
+        assert anon.get(f"/s/{share_token}").status_code == 200
+        r_sh = anon.get(f"/api/share/{share_token}")
+        assert r_sh.status_code == 200
+        sh_text = r_sh.text
+        assert "组员A" in sh_text
+        assert "secret-owner@gmail.com" not in sh_text
+        assert "2888" not in sh_text
+        assert "w_pool" not in sh_text
+        assert acc_id not in sh_text
+        # allow_stop=False must be enforced
+        assert anon.post(f"/api/share/{share_token}/stop").status_code == 403
+
+        # 4. Gateway strictly pins sk-share-... to w_h100_a (never hits w_pool, even when w_h100_a is offline!)
+        tok_a = svc.tunnel_hub.issue_token("w_h100_a")
+        stop_ev = threading.Event()
+        seen_on_a: list[str] = []
+
+        with client.websocket_connect(f"/api/internal/worker-tunnel/w_h100_a?token={tok_a}") as ws_a:
+            ws_a.send_json({"type": "hello", "gpu": "NVIDIA H100 80GB", "parallel": 4})
+            for _ in range(40):
+                if svc.tunnel_hub.is_connected("w_h100_a"):
+                    break
+                time.sleep(0.02)
+
+            def loop_a() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        msg = ws_a.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") == "chat":
+                        seen_on_a.append(msg["id"])
+                        ws_a.send_json({"type": "status", "id": msg["id"], "code": 200})
+                        body = json.dumps({"choices": [{"message": {"content": "from-h100-a"}}]}).encode()
+                        ws_a.send_json({"type": "body", "id": msg["id"], "b64": base64.b64encode(body).decode()})
+                        ws_a.send_json({"type": "done", "id": msg["id"]})
+
+            threading.Thread(target=loop_a, daemon=True).start()
+            svc.gateway.start()
+            try:
+                gw = f"http://127.0.0.1:{svc.gateway.bound_port}"
+                # /v1/models with share key only lists w_h100_a's model
+                rm = httpx.get(f"{gw}/v1/models", headers={"Authorization": f"Bearer {share_key}"}, timeout=5)
+                assert rm.status_code == 200
+                assert [m["id"] for m in rm.json()["data"]] == ["qwen4-35b-a3b"]
+
+                # Chat routes strictly to w_h100_a
+                rc = httpx.post(
+                    f"{gw}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {share_key}"},
+                    json={"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=10,
+                )
+                assert rc.status_code == 200
+                assert rc.json()["choices"][0]["message"]["content"] == "from-h100-a"
+                assert len(seen_on_a) == 1
+                assert db.get_lease(lease_id).served_requests == 1
+
+                # Revoking lease immediately invalidates both API key (401) and share page (404)
+                assert client.delete(f"/api/leases/{lease_id}?return_to_pool=true").status_code == 200
+                assert db.get_worker("w_h100_a").in_pool is True
+                assert httpx.get(f"{gw}/v1/models", headers={"Authorization": f"Bearer {share_key}"}, timeout=5).status_code == 401
+                assert anon.get(f"/api/share/{share_token}").status_code == 404
+            finally:
+                stop_ev.set()
+                svc.gateway.stop()
+
+        # 5. SSH dev-box lease opens real TCP forwarder, pushes ssh_set_cred RPC, and proxies raw TCP bytes over WS!
+        tok_s = svc.tunnel_hub.issue_token("w_ssh1")
+        stop_s = threading.Event()
+        cred_rpcs: list[dict[str, Any]] = []
+
+        with client.websocket_connect(f"/api/internal/worker-tunnel/w_ssh1?token={tok_s}") as ws_s:
+            ws_s.send_json({"type": "hello", "gpu": "NVIDIA H100 80GB", "parallel": 4})
+            for _ in range(40):
+                if svc.tunnel_hub.is_connected("w_ssh1"):
+                    break
+                time.sleep(0.02)
+
+            def loop_s() -> None:
+                while not stop_s.is_set():
+                    try:
+                        ev = ws_s.receive()
+                    except Exception:
+                        break
+                    if ev.get("bytes"):
+                        raw = ev["bytes"]
+                        sid = raw[:16].decode("ascii").strip()
+                        # Echo SSH banner/payload back with kind=3
+                        ws_s.send_bytes(sid.encode("ascii").ljust(16, b" ") + b"\x03ECHO:" + raw[17:])
+                    elif ev.get("text"):
+                        msg = json.loads(ev["text"])
+                        if msg.get("type") == "ssh_set_cred":
+                            cred_rpcs.append(msg)
+                            ws_s.send_json({"type": "rpc_result", "id": msg["id"], "ok": True, "data": {"ok": True}})
+
+            threading.Thread(target=loop_s, daemon=True).start()
+            try:
+                r_ssh = client.post(
+                    "/api/workers/w_ssh1/lease",
+                    json={"assignee_name": "组员B", "lease_type": "ssh", "duration_hours": 2},
+                )
+                assert r_ssh.status_code == 200
+                ssh_info = r_ssh.json()
+                ssh_port = ssh_info["credentials"]["ssh_port"]
+                assert 22100 <= ssh_port <= 22199
+                assert ssh_info["credentials"]["ssh_password"]
+                assert len(cred_rpcs) == 1 and cred_rpcs[0]["user"] == "dev"
+
+                # Connect via raw TCP socket to the allocated SSH port and verify bidirectional WS tunnel!
+                with socket.create_connection(("127.0.0.1", ssh_port), timeout=5.0) as cs:
+                    cs.sendall(b"SSH-2.0-OpenSSH_test")
+                    echoed = cs.recv(64)
+                    assert echoed == b"ECHO:SSH-2.0-OpenSSH_test"
+
+                # Expiry watchdog reaps expired lease, closes forwarder, and triggers stop_worker
+                ssh_lid = ssh_info["lease"]["id"]
+                with patch.object(svc.runtime, "stop_worker") as mock_stop:
+                    reaped = svc.runtime.reap_expired_leases(now=int(time.time()) + 3 * 3600)
+                    assert ssh_lid in reaped
+                    assert svc.tunnel_hub.get_ssh_forwarder_port("w_ssh1") is None
+                    mock_stop.assert_called_once_with("w_ssh1")
+            finally:
+                stop_s.set()
+                svc.tunnel_hub.close_ssh_forwarder("w_ssh1")
+
+
+
 
 
 

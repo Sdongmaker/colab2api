@@ -8,6 +8,7 @@ import hmac
 import json
 import queue
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -19,6 +20,8 @@ from fastapi import WebSocket
 TUNNEL_TOKEN_TTL_SECONDS = 24 * 3600  # 24h to survive long keep-alive sessions & reconnects
 TUNNEL_PING_INTERVAL_SECONDS = 20.0
 TUNNEL_STALE_TIMEOUT_SECONDS = 55.0
+SSH_FORWARD_PORT_MIN = 22100
+SSH_FORWARD_PORT_MAX = 22199
 
 
 @dataclass
@@ -84,6 +87,7 @@ class WorkerTunnelHub:
         self._key = hashlib.sha256(seed).digest()
         self._lock = threading.RLock()
         self._conns: dict[str, _TunnelConn] = {}
+        self._ssh_forwarders: dict[str, tuple[int, socket.socket, threading.Event]] = {}
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
         self._on_telemetry = on_telemetry
@@ -183,15 +187,18 @@ class WorkerTunnelHub:
                 conn.last_seen = time.monotonic()
                 bin_payload = ws_ev.get("bytes")
                 if isinstance(bin_payload, (bytes, bytearray)) and len(bin_payload) >= 17:
-                    # Binary tunnel frame: [16-byte ASCII req_id][1-byte kind: 1=chunk, 2=body][raw bytes]
+                    # Binary tunnel frame: [16-byte ASCII req_id][1-byte kind: 1=chunk, 2=body, 3=tcp_data][raw bytes]
                     req_id = bytes(bin_payload[:16]).decode("ascii", errors="ignore").strip()
                     kind_byte = bin_payload[16]
                     raw_data = bytes(bin_payload[17:])
                     if req_id:
-                        conn.deliver(
-                            req_id,
-                            {"type": "bin_chunk" if kind_byte == 1 else "bin_body", "id": req_id, "raw": raw_data},
-                        )
+                        if kind_byte == 3:
+                            ktype = "tcp_data"
+                        elif kind_byte == 1:
+                            ktype = "bin_chunk"
+                        else:
+                            ktype = "bin_body"
+                        conn.deliver(req_id, {"type": ktype, "id": req_id, "raw": raw_data})
                     continue
                 raw = ws_ev.get("text")
                 if not isinstance(raw, str):
@@ -434,3 +441,168 @@ class WorkerTunnelHub:
                     return result if isinstance(result, dict) else {}
         finally:
             conn.unregister_pending(req_id)
+
+    # --- Dynamic TCP-over-WebSocket SSH Port Forwarder (Exclusive Worker Lease) ---
+
+    def get_ssh_forwarder_port(self, worker_id: str) -> int | None:
+        with self._lock:
+            entry = self._ssh_forwarders.get(worker_id)
+            return entry[0] if entry is not None else None
+
+    def close_ssh_forwarder(self, worker_id: str) -> None:
+        with self._lock:
+            entry = self._ssh_forwarders.pop(worker_id, None)
+        if entry is None:
+            return
+        _port, srv_sock, stop_ev = entry
+        stop_ev.set()
+        try:
+            srv_sock.close()
+        except OSError:
+            pass
+
+    def open_ssh_forwarder(
+        self,
+        worker_id: str,
+        *,
+        listen_port: int = 0,
+        listen_host: str = "0.0.0.0",
+        target_port: int = 2222,
+    ) -> int:
+        """Bind a dedicated TCP port on the panel host and proxy raw SSH traffic over the worker WebSocket."""
+        with self._lock:
+            existing = self._ssh_forwarders.get(worker_id)
+            if existing is not None:
+                return existing[0]
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bound_port = 0
+        if listen_port > 0:
+            srv_sock.bind((listen_host, int(listen_port)))
+            bound_port = int(srv_sock.getsockname()[1])
+        else:
+            last_err: OSError | None = None
+            for cand in range(SSH_FORWARD_PORT_MIN, SSH_FORWARD_PORT_MAX + 1):
+                try:
+                    srv_sock.bind((listen_host, cand))
+                    bound_port = cand
+                    break
+                except OSError as exc:
+                    last_err = exc
+            if bound_port == 0:
+                srv_sock.close()
+                raise OSError(f"端口段 {SSH_FORWARD_PORT_MIN}-{SSH_FORWARD_PORT_MAX} 已满：{last_err}")
+
+        srv_sock.listen(32)
+        srv_sock.settimeout(1.0)
+        stop_ev = threading.Event()
+        with self._lock:
+            self._ssh_forwarders[worker_id] = (bound_port, srv_sock, stop_ev)
+
+        def _bridge_client(client_sock: socket.socket) -> None:
+            conn = self._get_conn(worker_id)
+            if conn is None:
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                return
+            stream_id = secrets.token_hex(8)
+            q = conn.register_pending(stream_id)
+            done = threading.Event()
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    conn.send_json_locked(
+                        {"type": "tcp_open", "id": stream_id, "host": "127.0.0.1", "port": int(target_port)}
+                    ),
+                    conn.loop,
+                )
+                fut.result(timeout=8.0)
+
+                def _ws_to_tcp() -> None:
+                    try:
+                        while not stop_ev.is_set() and not done.is_set():
+                            try:
+                                msg = q.get(timeout=0.5)
+                            except queue.Empty:
+                                if conn.closed:
+                                    break
+                                continue
+                            mtype = msg.get("type")
+                            if mtype == "tcp_data":
+                                raw = msg.get("raw")
+                                if isinstance(raw, (bytes, bytearray)) and raw:
+                                    client_sock.sendall(raw)
+                            elif mtype in ("tcp_close", "disconnect", "error"):
+                                break
+                    except OSError:
+                        pass
+                    finally:
+                        done.set()
+                        try:
+                            client_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+                writer_t = threading.Thread(target=_ws_to_tcp, name=f"ssh-w2t-{stream_id[:6]}", daemon=True)
+                writer_t.start()
+                client_sock.settimeout(1.0)
+                hdr = stream_id.encode("ascii")[:16].ljust(16, b" ") + b"\x03"
+                while not stop_ev.is_set() and not done.is_set() and not conn.closed:
+                    try:
+                        chunk = client_sock.recv(16384)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            conn.send_bytes_locked(hdr + chunk),
+                            conn.loop,
+                        ).result(timeout=10.0)
+                    except Exception:
+                        break
+            except Exception:
+                pass
+            finally:
+                done.set()
+                conn.unregister_pending(stream_id)
+                try:
+                    if not conn.closed:
+                        asyncio.run_coroutine_threadsafe(
+                            conn.send_json_locked({"type": "tcp_close", "id": stream_id}),
+                            conn.loop,
+                        )
+                except Exception:
+                    pass
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+
+        def _accept_loop() -> None:
+            try:
+                while not stop_ev.is_set():
+                    try:
+                        csock, _addr = srv_sock.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(
+                        target=_bridge_client,
+                        args=(csock,),
+                        name=f"ssh-cli-{worker_id[:8]}",
+                        daemon=True,
+                    ).start()
+            finally:
+                try:
+                    srv_sock.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=_accept_loop, name=f"ssh-fwd-{worker_id[:8]}", daemon=True).start()
+        return bound_port

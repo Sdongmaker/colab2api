@@ -727,6 +727,17 @@ class RuntimeManager:
                 self._states[worker_id] = st
             return st.to_dict(record=rec, account_label=labels.get(rec.account_id, rec.account_id))
 
+    def get_ready_worker_by_id(self, worker_id: str) -> WorkerRecord | None:
+        """Return a specific ready worker by ID regardless of in_pool (used for exclusive leased GPUs)."""
+        with self._lock:
+            rec = self.db.get_worker(worker_id)
+            if rec is None:
+                return None
+            st = self._states.get(worker_id)
+            if st is None or st.phase != "ready":
+                return None
+            return rec
+
     def get_ready_pool_workers(
         self,
         *,
@@ -867,7 +878,7 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar"}
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "ssh": "ssh"}
         prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
 
@@ -933,7 +944,7 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar"}
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "ssh": "ssh"}
         prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
         rec = self.db.create_worker(
@@ -1904,7 +1915,33 @@ class RuntimeManager:
                 dispatched.append(rec.id)
         return dispatched
 
+    def reap_expired_leases(self, now: int | None = None) -> list[str]:
+        """Revoke expired exclusive worker leases, close SSH forwarders, and auto-stop GPUs if configured."""
+        expired = self.db.list_expired_active_leases(now=now)
+        reaped: list[str] = []
+        for lease in expired:
+            self.db.revoke_lease(lease.id, now=now)
+            reaped.append(lease.id)
+            if lease.lease_type == "ssh" and self.tunnel_hub is not None:
+                self.tunnel_hub.close_ssh_forwarder(lease.worker_id)
+                try:
+                    if self.tunnel_hub.is_connected(lease.worker_id):
+                        self.tunnel_hub.rpc(lease.worker_id, "ssh_set_cred", {"user": lease.ssh_user, "revoke": True}, timeout_seconds=5.0)
+                except Exception:
+                    pass
+            with self._lock:
+                st = self._states.get(lease.worker_id)
+                if st is not None:
+                    st.append_log(f"成员「{lease.assignee_name}」的租约 {lease.id} 已到期并自动收回。")
+            if lease.auto_stop_on_expire:
+                try:
+                    self.stop_worker(lease.worker_id)
+                except Exception:
+                    pass
+        return reaped
+
     def _heartbeat_loop(self) -> None:
         """Per-worker silent Jupyter kernel heartbeat scheduler (survives hot-reloads without resetting timers)."""
         while not self._stop_event.wait(HEARTBEAT_TICK_SECONDS):
             self._run_heartbeat_tick()
+            self.reap_expired_leases()
