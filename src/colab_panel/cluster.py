@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -21,6 +22,11 @@ PAID_GPUS = frozenset({"H100", "A100", "G4", "L4"})
 def _is_cluster_worker(worker: dict[str, Any], engine: str) -> bool:
     """The cluster manages pooled workers of the default engine only."""
     return bool(worker.get("in_pool", True)) and (worker.get("engine") or "llama_cpp") == engine
+
+
+def _occupies_slot(worker: dict[str, Any]) -> bool:
+    # Keep a paused hunt's place, including while a late allocation is being released.
+    return worker.get("phase") in ACTIVE_PHASES or bool(worker.get("paused"))
 
 
 @dataclass
@@ -140,7 +146,9 @@ class ClusterOrchestrator:
         self.trigger_reconcile()
         return self.status()
 
-    def stop_cluster(self, *, cancel_hunts: bool = True, stop_workers: bool = False) -> dict[str, Any]:
+    def stop_cluster(
+        self, *, cancel_hunts: bool = True, stop_workers: bool = False, stop_worker: Callable[[str], Any] | None = None
+    ) -> dict[str, Any]:
         with self._lock:
             cfg = self.get_config()
             cfg.enabled = False
@@ -155,7 +163,7 @@ class ClusterOrchestrator:
             for w in self.runtime.list_workers():
                 if not _is_cluster_worker(w, engine):
                     continue
-                if cancel_hunts and w.get("hunting"):
+                if cancel_hunts and (w.get("hunting") or w.get("phase") == "paused"):
                     try:
                         self.runtime.cancel_hunt(w["id"])
                         cancelled += 1
@@ -163,7 +171,7 @@ class ClusterOrchestrator:
                         pass
                 elif stop_workers and not w.get("busy") and w.get("phase") in ("ready", "offline"):
                     try:
-                        self.runtime.stop_worker(w["id"])
+                        (stop_worker or self.runtime.stop_worker)(w["id"])
                         stopped += 1
                     except Exception:
                         pass
@@ -194,7 +202,7 @@ class ClusterOrchestrator:
             profile = self.runtime.model_store.get_profile()
             workers = self.runtime.list_workers()
             active_in_pool = [
-                w for w in workers if _is_cluster_worker(w, profile.engine) and w.get("phase") in ACTIVE_PHASES
+                w for w in workers if _is_cluster_worker(w, profile.engine) and _occupies_slot(w)
             ]
             deficit = cfg.target_replicas - len(active_in_pool)
             self._last_reconcile_at = int(time.time())
@@ -203,7 +211,7 @@ class ClusterOrchestrator:
 
             active_by_account: dict[str, int] = {}
             for w in workers:
-                if w.get("phase") in ACTIVE_PHASES:
+                if _occupies_slot(w):
                     aid = w["account_id"]
                     active_by_account[aid] = active_by_account.get(aid, 0) + 1
 
@@ -275,9 +283,10 @@ class ClusterOrchestrator:
                 workers = self.runtime.list_workers(log_workers=set())
             workers = [w for w in workers if _is_cluster_worker(w, engine)]
             ready_in_pool = sum(1 for w in workers if w.get("phase") == "ready")
-            active_in_pool = sum(1 for w in workers if w.get("phase") in ACTIVE_PHASES)
+            active_in_pool = sum(1 for w in workers if _occupies_slot(w))
             hunting_count = sum(1 for w in workers if w.get("phase") == "hunting")
-            starting_count = max(0, active_in_pool - ready_in_pool - hunting_count)
+            paused_count = sum(1 for w in workers if w.get("paused"))
+            starting_count = max(0, active_in_pool - ready_in_pool - hunting_count - paused_count)
 
             latest_samples = self.db.latest_samples_by_account()
             eligible_accounts = 0
@@ -294,6 +303,7 @@ class ClusterOrchestrator:
                 "ready_replicas": ready_in_pool,
                 "active_replicas": active_in_pool,
                 "hunting_replicas": hunting_count,
+                "paused_replicas": paused_count,
                 "starting_replicas": starting_count,
                 "eligible_accounts": eligible_accounts,
                 "max_cluster_capacity": eligible_accounts * cfg.max_per_account,

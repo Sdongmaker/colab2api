@@ -1,5 +1,8 @@
 (() => {
+  const {esc} = Dashboard;
   const state = {
+    session: 0,
+    loaded: false,
     accounts: [],
     summary: null,
     workers: [],
@@ -47,11 +50,13 @@
   }
 
   async function api(path, options = {}) {
+    const session = state.session;
     const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     });
     const text = await resp.text();
+    if (session !== state.session) throw new Error("会话已更换");
     let data = {};
     try {
       data = text ? JSON.parse(text) : {};
@@ -68,7 +73,7 @@
         typeof detail === "object" && detail !== null
           ? detail.message || JSON.stringify(detail)
           : detail || `请求失败（HTTP ${resp.status}）`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), {status:resp.status, detail});
     }
     return data;
   }
@@ -82,8 +87,10 @@
       ta.value = text;
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch { /* manual selection */ }
       ta.remove();
+      if (!copied) return prompt("无法自动复制，请手动选择",text);
       showToast(`已复制${label}`);
     }
   }
@@ -111,6 +118,7 @@
       return [`抢卡中 #${n}${cap}`, "pill-hunt"];
     }
     const map = {
+      paused: ["已暂停", "pill-warn"],
       idle: ["未启动", "pill-muted"],
       reconnecting: ["热续接中", "pill-warn"],
       allocating: ["申请 GPU 中", "pill-warn"],
@@ -134,7 +142,8 @@
     $("accountCountTitle").textContent = `Google 账号 (${state.accounts.length})`;
     $("accountSearchInput").classList.toggle("hidden", state.accounts.length < 4);
 
-    if (state.summary) {
+    if (!state.accounts.some(a=>a.last_sampled_at)) $("accountsSummaryBar").textContent="总余额 — · 总消耗 —";
+    else if (state.summary) {
       const bal = Number(state.summary.total_balance_cu || 0).toFixed(2);
       const rate = Number(state.summary.total_rate_hourly || 0).toFixed(2);
       const rateCls = Number(state.summary.total_rate_hourly || 0) > 0 ? "burn" : "";
@@ -328,6 +337,13 @@
 
     // 0ms optimistic switch using cached snapshot, then silently refresh live data!
     const cached = state.snapshotCache[accountId];
+    if (changed && !cached) {
+      state.snapshot = null;
+      $("currentAccountTitle").textContent = state.accounts.find(a=>a.id===accountId)?.display_name || accountId;
+      $("sampleMeta").textContent = "正在读取所选账号…";
+      for (const id of ["kpiBalance","kpiRate","kpiHours","kpiCount"]) $(id).textContent = "—";
+      renderGpuPills([]);
+    }
     if (cached) {
       state.snapshot = cached;
       renderSnapshot();
@@ -357,7 +373,7 @@
     const c = state.cluster;
     if (!c) return;
     const bar = $("clusterBar");
-    const open = state.clusterBarOpen || Boolean(c.enabled);
+    const open = Boolean(state.clusterBarOpen || c.enabled || state.editingCluster);
     bar.classList.toggle("hidden", !open);
     $("toggleClusterBarBtn").textContent = c.enabled
       ? `集群 ${c.active_replicas}/${c.target_replicas}`
@@ -379,18 +395,18 @@
       toggleBtn.className = "btn btn-xs btn-hunt";
     }
 
-    if (document.activeElement !== $("clusterTargetInput")) {
+    if (!state.editingCluster && document.activeElement !== $("clusterTargetInput")) {
       $("clusterTargetInput").value = String(c.target_replicas || 8);
     }
-    if (document.activeElement !== $("clusterMaxPerAccInput")) {
+    if (!state.editingCluster && document.activeElement !== $("clusterMaxPerAccInput")) {
       $("clusterMaxPerAccInput").value = String(c.max_per_account || 2);
     }
-    if (document.activeElement !== $("clusterConcInput")) {
+    if (!state.editingCluster && document.activeElement !== $("clusterConcInput")) {
       $("clusterConcInput").value = String(c.max_concurrency || 1);
     }
     const gpuVal = (c.gpu_priority || ["A100", "H100"]).join(",");
     const sel = $("clusterGpuSelect");
-    if (document.activeElement !== sel && Array.from(sel.options).some((o) => o.value === gpuVal)) {
+    if (!state.editingCluster && document.activeElement !== sel && Array.from(sel.options).some((o) => o.value === gpuVal)) {
       sel.value = gpuVal;
     }
 
@@ -472,6 +488,19 @@
     $("idleMinutesInput").disabled = on;
   }
 
+  function launchHint() {
+    const m = state.modelConfig;
+    const model = m?.presets?.find(p => p.preset_id === $("launchModelSelect").value) || m?.active;
+    const chosen = state.snapshot?.gpu_options?.find(g => g.name === state.selectedGpu);
+    const hint = $("gpuHint");
+    const useHint = model?.engine === "llama_cpp" && !!chosen;
+    hint.className = useHint && chosen.fit === "warning" ? "launch-hint warn" : "launch-hint";
+    hint.textContent = useHint ? chosen.note : "";
+    $("gpuPills").querySelectorAll(".gpu-pill").forEach((btn,i)=>{
+      btn.classList.toggle("warn-pill",useHint && state.snapshot?.gpu_options[i]?.fit === "warning");
+    });
+  }
+
   function renderGpuPills(gpuOptions, preferredGpu) {
     const wrap = $("gpuPills");
     wrap.innerHTML = "";
@@ -485,8 +514,12 @@
     $("launchWorkerBtn").disabled = false;
     $("huntWorkerBtn").disabled = false;
     const validNames = gpuOptions.filter((g) => g.selectable).map((g) => g.name);
+    if (!validNames.length) {
+      $("launchWorkerBtn").disabled = $("huntWorkerBtn").disabled = true;
+    }
     if (!validNames.includes(state.selectedGpu)) {
       state.selectedGpu = validNames.includes(preferredGpu) ? preferredGpu : validNames[0] || gpuOptions[0].name;
+      syncLaunchModelForGpu(state.selectedGpu);
     }
 
     for (const g of gpuOptions) {
@@ -506,12 +539,7 @@
       wrap.appendChild(b);
     }
 
-    const chosen = gpuOptions.find((g) => g.name === state.selectedGpu);
-    const hint = $("gpuHint");
-    if (chosen) {
-      hint.className = chosen.fit === "warning" ? "launch-hint warn" : "launch-hint";
-      hint.textContent = chosen.note;
-    }
+    launchHint();
   }
 
   function renderTelemetryStrip(w) {
@@ -570,22 +598,33 @@
 
   function renderWorkers() {
     const container = $("workersContainer");
-    const filtered =
+    Dashboard.render();
+    const filtered = Dashboard.selected(
       state.workerFilter === "all"
         ? state.workers
-        : state.workers.filter((w) => w.account_id === state.selectedAccountId);
+        : state.workers.filter((w) => w.account_id === state.selectedAccountId));
 
     $("filterAllBtn").classList.toggle("active", state.workerFilter === "all");
     $("filterCurrentBtn").classList.toggle("active", state.workerFilter === "current");
 
-    const hasStoppable = state.workers.some((w) => w.hunting || w.phase === "ready");
-    $("stopAllBtn").classList.toggle("hidden", !hasStoppable);
+    const hasStoppable = state.workers.some((w) => w.hunting || ["ready","offline"].includes(w.phase));
+    $("stopAllBtn").classList.toggle("hidden", !hasStoppable && !state.cluster?.enabled);
 
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="empty-state">暂无受管 GPU 实例，点击上方「+ 启动 GPU」即可开始。</div>`;
+      container.innerHTML = '<div class="empty-state"></div>';
+      const empty = container.firstChild;
+      empty.textContent = state.workers.length ? "当前视图没有活动实例，可清空筛选或展开历史记录。" : "暂无受管 GPU 实例。";
+      if (!Dashboard.classic) {
+        const link = document.createElement("a");
+        link.href = "#accounts";
+        link.textContent = state.accounts.length ? " 启动 GPU" : " 添加 Google 账号";
+        empty.append(link);
+      }
       return;
     }
 
+    const focused = document.activeElement;
+    const restore = [focused?.closest("[data-worker-id]")?.dataset.workerId, focused?.dataset.act];
     const existing = new Map(Array.from(container.children, (card) => [card.dataset.workerId, card]));
     const next = [];
     const nowSec = Math.floor(Date.now() / 1000);
@@ -605,12 +644,12 @@
         (w.phase === "ready" ? " is-ready" : "") +
         (w.phase === "failed" || w.phase === "offline" ? " is-error" : "");
 
-      const logOpen = state.expandedLogs.has(w.id) || w.busy || w.phase === "failed";
+      const logOpen = state.expandedLogs.has(w.id);
       const canRestart = !w.busy && ["stopped", "failed", "offline", "idle"].includes(w.phase);
       const canStop = !w.busy && ["ready", "offline"].includes(w.phase);
       const canCancelHunt = Boolean(w.hunting);
       const canMonitor = !w.busy && w.phase === "ready" && !state.monitoringBusy.has(w.id);
-      const canRemove = !w.busy && w.phase !== "ready";
+      const canRemove = !w.busy && !w.paused && w.phase !== "ready";
       const uptime = w.allocated_at && w.phase === "ready" ? `运行 ${fmtDuration(nowSec - w.allocated_at)}` : "";
       const transportBadge =
         w.phase === "ready"
@@ -632,7 +671,7 @@
           ? "pill-hunt"
           : "pill-muted";
       const modelBadge = w.model_alias
-        ? `<span class="pill ${badgeClass}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
+        ? `<span class="pill ${badgeClass}" title="绑定模型（${esc(w.engine || "llama_cpp")}）">${esc(w.model_alias)}</span>`
         : "";
       const leases = w.active_leases || [];
       const hasExclusive = leases.some((item) => item.exclusive);
@@ -644,13 +683,14 @@
       card.innerHTML = `
         <div class="worker-head">
           <div class="worker-id-group">
+            <strong class="worker-name">${w.pinned ? "★ " : ""}${esc(w.name || "")}</strong>
             <span class="worker-gpu-tag">${w.requested_gpu}${w.high_mem ? " HM" : ""}</span>
             ${modelBadge}
             ${leaseBadge}
             <span class="pill ${phaseCls}">${phaseLabel}</span>
             ${transportBadge}
             <span class="worker-code">${w.id}</span>
-            <span class="pill pill-muted">${w.account_label}</span>
+            <span class="pill pill-muted">${esc(w.account_label)}</span>
             ${uptime ? `<span class="muted small">运行 <span data-started-at="${Number(w.allocated_at)}">${fmtDuration(nowSec - w.allocated_at)}</span></span>` : ""}
           </div>
           <div class="worker-btns">
@@ -672,12 +712,11 @@
         </div>
         ${renderTelemetryStrip(w)}
         <div class="worker-sub">
-          <span>硬件：<strong>${w.phase === "ready" || w.busy ? (w.actual_gpu || "待分配") : "已释放"}</strong></span>
-          <span>状态：<strong>${w.message || "—"}</strong></span>
-          ${w.phase === "ready" && w.telemetry_at ? `<span>监控更新：${fmtTime(w.telemetry_at)}</span>` : ""}
+          <span>硬件：<strong>${w.phase === "ready" || w.busy ? esc(w.actual_gpu || "待分配") : ["offline","failed"].includes(w.phase) ? "请核对释放状态" : "未运行"}</strong></span>
+          <span>状态：<strong>${esc(w.message || "—")}</strong></span>
+          ${w.phase === "ready" && w.telemetry_at ? `<span>GPU 采样 ${fmtTime(w.telemetry_at)} <b data-sample="${Number(w.telemetry_at)}"></b></span>` : ""}
         </div>
-        ${w.reply_preview ? `<div class="worker-reply">自检回答：${w.reply_preview}</div>` : ""}
-        ${logOpen ? `<pre class="log-box">${(w.logs && w.logs.length ? w.logs.join("\n") : "暂无日志").replace(/</g, "&lt;")}</pre>` : ""}
+        ${w.reply_preview ? `<div class="worker-reply">自检回答：${esc(w.reply_preview)}</div>` : ""}
       `;
 
       const leaseBtn = card.querySelector('[data-act="lease"]');
@@ -773,33 +812,17 @@
 
       const stopBtn = card.querySelector('[data-act="stop"]');
       if (stopBtn) {
-        stopBtn.addEventListener("click", async () => {
-          if (!confirm(`确定停止并释放 ${w.id}（${w.session_name}）吗？`)) return;
-          try {
-            const res = await api(`/api/workers/${encodeURIComponent(w.id)}/stop`, { method: "POST" });
-            state.workers = res.workers;
-            state.pool = res.pool;
-            state.accounts = res.accounts;
-            renderAll();
-            showToast(`已请求释放 ${w.id}`);
-          } catch (err) {
-            showAlert("err", err.message);
-          }
-        });
+        stopBtn.addEventListener("click", () => Operations.stopOne(w.id));
       }
 
-      card.querySelector('[data-act="logs"]').addEventListener("click", () => {
-        if (state.expandedLogs.has(w.id)) state.expandedLogs.delete(w.id);
-        else {
-          state.expandedLogs.add(w.id);
-          if (!w.logs?.length) void pollWorkers();
-        }
-        renderWorkers();
-      });
+      const trigger = card.querySelector('[data-act="logs"]');
+      trigger.textContent = "日志";
+      trigger.addEventListener("click", () => Dashboard.showLogs(w, trigger));
 
       const rmBtn = card.querySelector('[data-act="remove"]');
       if (rmBtn) {
         rmBtn.addEventListener("click", async () => {
+          if (!confirm("从面板移除实例记录 " + w.id + "？")) return;
           try {
             const res = await api(`/api/workers/${encodeURIComponent(w.id)}`, { method: "DELETE" });
             state.workers = res.workers;
@@ -827,6 +850,10 @@
       if (log && scroll != null) log.scrollTop = scroll;
     }
     while (container.children.length > next.length) container.lastElementChild.remove();
+    if (restore[0] && restore[1] && !focused.isConnected) {
+      const card = next.find(c=>c.dataset.workerId === restore[0]);
+      Array.from(card?.querySelectorAll("button")||[]).find(btn=>btn.dataset.act===restore[1])?.focus({preventScroll:true});
+    }
   }
 
   async function probeWorkerMonitor(workerId) {
@@ -950,22 +977,15 @@
   }
 
   function recommendedConcurrencyFor(gpu, modelPreset) {
-    const p = modelPreset || "";
-    if (p.startsWith("laya")) return 6;
-    if (p.startsWith("voxcpm")) return 4;
-    if (p.startsWith("flashhead")) return gpu === "H100" ? 2 : 1;
-    if (gpu === "H100") return 6;
-    if (gpu === "A100") return 4;
-    if (gpu === "G4") return 2;
-    return 1;
+    return Workflows.recommend(state, gpu, modelPreset);
   }
 
   function syncLaunchModelForGpu(gpu) {
     const lSel = $("launchModelSelect");
-    const isLight = gpu === "T4" || gpu === "L4";
+    const recommended = state.modelConfig?.default_presets?.[gpu] || "default";
     let target = "default";
     if (lSel && lSel.options.length > 0) {
-      target = isLight && Array.from(lSel.options).some((o) => o.value === "laya-vega-top") ? "laya-vega-top" : "default";
+      target = Array.from(lSel.options).some(o => o.value === recommended) ? recommended : "default";
       lSel.value = target;
       state.selectedLaunchModel = target;
     }
@@ -1048,33 +1068,117 @@
     renderWorkers();
   }
 
+  function applyPanel(res) {
+    const busy = state.workers.some(w => w.busy);
+    const oldAccounts = JSON.stringify(state.accounts);
+    for (const key of ["workers","pool","cluster","channel","accounts","summary","model_availability"]) {
+      if (res[key]) state[key] = res[key];
+    }
+    state.synced = Date.now();
+    state.stale = false;
+    if (!state.accounts.some(a => a.id === state.selectedAccountId)) {
+      state.selectedAccountId = state.accounts[0]?.id || "";
+      state.snapshot = null;
+    }
+    if (JSON.stringify(state.accounts)!==oldAccounts) renderAccounts();
+    renderPoolStrip();
+    renderCluster();
+    renderChannel();
+    renderWorkers();
+    Dashboard.clock();
+    if (busy && !state.workers.some(w => w.busy)) void refreshSnapshot(true);
+  }
+
   async function pollWorkers() {
+    if (!state.loaded) return;
     const version = ++state.pollVersion;
     state.polling = true;
+    const before = state.seq;
     try {
       const ids = [...state.expandedLogs].join(",");
-      const res = await api(`/api/workers?log_workers=${encodeURIComponent(ids)}`);
+      const res = await api(`/api/workers?log_workers=${encodeURIComponent(ids)}`,{signal:AbortSignal.timeout(12000)});
       if (version !== state.pollVersion) return;
-      const hadBusy = state.workers.some((w) => w.busy);
-      state.workers = res.workers;
-      state.pool = res.pool;
-      if (res.cluster) state.cluster = res.cluster;
-      if (res.channel) state.channel = res.channel;
-      state.accounts = res.accounts;
-      if (res.summary) state.summary = res.summary;
-      renderAccounts();
-      renderPoolStrip();
-      renderCluster();
-      renderChannel();
-      renderWorkers();
-      if (hadBusy && !state.workers.some((w) => w.busy)) {
-        await refreshSnapshot(true);
+      if (state.streaming && state.seq !== before) {
+        for (const w of state.workers) {
+          const row = res.workers.find(item=>item.id===w.id);
+          if (row) {w.logs = row.logs; w.message = row.message;}
+        }
+        Dashboard.render();
+        return;
       }
+      applyPanel(res);
     } catch {
-      // ignore transient error
+      if (version===state.pollVersion) {
+        state.stale = true;
+        Dashboard.render();
+        Dashboard.clock();
+      }
     } finally {
       if (version === state.pollVersion) state.polling = false;
     }
+  }
+
+  function disconnect() {
+    state.feed?.close();
+    state.feed = null;
+    state.streaming = false;
+    clearTimeout(state.retry);
+    clearTimeout(state.watchdog);
+  }
+
+  function connect() {
+    disconnect();
+    if (!state.loaded || document.hidden || Dashboard.classic || document.body.dataset.polling || !window.EventSource) return;
+    const feed = state.feed = new EventSource("/api/events");
+    const fail = () => {
+      if (state.feed !== feed) return;
+      disconnect();
+      state.stale = true;
+      Dashboard.render();
+      Dashboard.clock();
+      if (!state.polling) void pollWorkers();
+      state.delay = Math.min(30000,(state.delay || 1000)*2);
+      state.retry = setTimeout(connect,state.delay);
+    };
+    const watch = () => {
+      clearTimeout(state.watchdog);
+      state.watchdog = setTimeout(fail,35000);
+    };
+    watch();
+    feed.onerror = fail;
+    feed.onmessage = e => {
+      if (feed !== state.feed) return;
+      watch();
+      const {kind,epoch,seq,data} = JSON.parse(e.data);
+      const full = kind === "snapshot";
+      if (!full && (state.epoch!==epoch || seq !== state.seq + Number(kind==="delta"))) return fail();
+      if (kind === "heartbeat") {
+        state.synced = Date.now();
+        return;
+      }
+      state.streaming = true;
+      state.delay = 1000;
+      state.epoch = epoch;
+      state.seq = seq;
+      // Messages and connection details are deliberately absent from the stream.
+      // Fetch them on a phase/endpoint change without polling on every telemetry tick.
+      const phases = new Map(state.workers.map(w => [w.id,w.phase]));
+      const needDetails = data.workers?.some(w=>phases.get(w.id)!==w.phase)
+        || (data.channel && data.channel.state !== state.channel?.state);
+      for (const key of ["accounts","workers"]) {
+        if (!data[key]) continue;
+        const old = new Map(state[key].map(row => [row.id,row]));
+        const merged = full ? new Map() : new Map(old);
+        for (const row of data[key]) merged.set(row.id, {...old.get(row.id), ...row});
+        for (const id of data["removed_"+key] || []) merged.delete(id);
+        data[key] = [...merged.values()];
+      }
+      for (const key of ["pool","cluster","channel"]) {
+        if (data[key]) data[key] = {...state[key], ...data[key]};
+      }
+      applyPanel(data);
+      if (needDetails && !state.polling) void pollWorkers();
+    };
   }
 
   async function refreshSnapshot(silent = false) {
@@ -1120,17 +1224,17 @@
       const res = await api("/api/accounts/refresh-all", { method: "POST" });
       state.accounts = res.accounts;
       state.summary = res.summary;
-      state.workers = res.workers;
-      state.pool = res.pool;
       for (const [aid, snap] of Object.entries(res.snapshots || {})) {
         state.snapshotCache[aid] = snap;
       }
-      renderAll();
+      renderAccounts();
+      Dashboard.render();
       if (state.selectedAccountId && state.snapshotCache[state.selectedAccountId]) {
         state.snapshot = state.snapshotCache[state.selectedAccountId];
         renderSnapshot();
       }
-      showToast(`已并发刷新全部 ${state.accounts.length} 个账号`);
+      const failed = Object.values(res.snapshots || {}).filter(s=>!s.ok).length;
+      showToast(failed ? `刷新完成 · ${failed} 个账号采样失败` : `已刷新全部 ${state.accounts.length} 个账号`);
     } catch (err) {
       showAlert("err", err.message);
     } finally {
@@ -1140,8 +1244,20 @@
   }
 
   function showAuthGate(errMsg = "") {
+    const wasLoaded = state.loaded;
+    state.loaded = false;
+    state.session++;
     state.pollVersion++;
     state.polling = false;
+    disconnect();
+    document.querySelector(".shell").inert = true;
+    if (wasLoaded) {
+      Dashboard.reset();
+      document.querySelector(".shell").hidden = true;
+      document.querySelectorAll("input, textarea").forEach(el => el.value = "");
+      location.reload();
+      return;
+    }
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -1158,6 +1274,7 @@
   }
 
   function hideAuthGate() {
+    document.querySelector(".shell").inert=false;
     $("authGate").classList.add("hidden");
     $("authKeyInput").value = "";
     $("authError").classList.add("hidden");
@@ -1175,7 +1292,11 @@
   }
 
   async function loadInitialState() {
-    const data = await api("/api/state");
+    const data = await api("/api/state?log_workers=");
+    state.model_availability = data.model_availability;
+    state.loaded = true;
+    state.synced = Date.now();
+    state.stale = false;
     state.accounts = data.accounts;
     state.summary = data.summary || null;
     state.workers = data.workers || [];
@@ -1190,14 +1311,16 @@
     }
     renderAll();
     if (state.selectedAccountId) {
-      await refreshAllAccounts();
+      void refreshAllAccounts();
     } else {
       $("currentAccountTitle").textContent = "尚未添加账号";
       $("sampleMeta").textContent = "请点击左侧「+ 添加」授权 Google 账号";
     }
+    connect();
+    Dashboard.clock();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
-        if (!document.hidden && !state.polling) void pollWorkers();
+        if (navigator.onLine && !document.hidden && !state.polling && (!state.streaming || state.expandedLogs.size)) void pollWorkers();
       }, 2500);
     }
   }
@@ -1275,9 +1398,14 @@
       }
     });
 
+    const sessions = window.BroadcastChannel && new BroadcastChannel("colab-session");
+    if (sessions) sessions.onmessage = e => {
+      if (e.data==="logout" && state.loaded) showAuthGate();
+    };
     $("logoutBtn").addEventListener("click", async () => {
       try {
         await api("/api/auth/logout", { method: "POST" });
+        sessions?.postMessage("logout");
       } finally {
         showAuthGate("已退出登录，请重新输入访问密钥。");
       }
@@ -1290,6 +1418,7 @@
       renderAccounts();
     });
 
+    $("clusterBar").addEventListener("input", () => { state.editingCluster = true; });
     $("toggleClusterBarBtn").addEventListener("click", () => {
       state.clusterBarOpen = !state.clusterBarOpen;
       renderCluster();
@@ -1320,6 +1449,7 @@
           method: "PUT",
           body: JSON.stringify(collectClusterPayload(null)),
         });
+        state.editingCluster = false;
         state.cluster = res.cluster;
         state.workers = res.workers;
         state.pool = res.pool;
@@ -1366,21 +1496,7 @@
       }
     });
 
-    $("stopAllBtn").addEventListener("click", async () => {
-      if (!confirm("确定立即停止所有账号运行中的 GPU 实例并取消全部抢卡任务吗？")) return;
-      try {
-        const res = await api("/api/workers/stop-all", { method: "POST" });
-        state.workers = res.workers;
-        state.pool = res.pool;
-        if (res.cluster) state.cluster = res.cluster;
-        state.accounts = res.accounts;
-        state.summary = res.summary;
-        renderAll();
-        showToast(`已取消 ${res.cancelled_hunts} 个抢卡、请求停止 ${res.stopping_workers} 台 GPU`);
-      } catch (err) {
-        showAlert("err", err.message);
-      }
-    });
+    $("stopAllBtn").addEventListener("click", () => Operations.stopAll());
 
     document.addEventListener("keydown", (ev) => {
       const tag = (ev.target && ev.target.tagName) || "";
@@ -1448,6 +1564,7 @@
 
     $("launchModelSelect").addEventListener("change", (ev) => {
       state.selectedLaunchModel = ev.target.value;
+      launchHint();
       const concEl = $("maxConcInput");
       if (concEl && document.activeElement !== concEl) {
         concEl.value = String(recommendedConcurrencyFor(state.selectedGpu, state.selectedLaunchModel));
@@ -1466,10 +1583,13 @@
       const intervalSeconds = Number($("huntIntervalInput").value) || 30;
       const rawMax = $("huntMaxInput").value.trim();
       const maxAttempts = rawMax === "" ? 0 : Number(rawMax);
+      const accountId = state.selectedAccountId;
+      if (!accountId || !state.snapshot || state.snapshot.account_id !== accountId) return showToast("请先选择已同步的账号");
+      const btn = $("huntWorkerBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
-        const res = await api(`/api/accounts/${encodeURIComponent(state.selectedAccountId)}/hunt`, {
-          method: "POST",
-          body: JSON.stringify({
+        const payload = {
             gpu,
             model_preset: modelPreset,
             interval_seconds: intervalSeconds,
@@ -1479,18 +1599,24 @@
             high_mem: highMem,
             max_concurrency: maxConcurrency,
             in_pool: inPool,
-          }),
+        };
+        const token = await Workflows.confirmLaunch(true,state,payload);
+        if (!token || accountId !== state.selectedAccountId) return;
+        const res = await api(`/api/accounts/${encodeURIComponent(accountId)}/hunt`, {
+          method: "POST",
+          headers: {"X-Deployment-Id":token},
+          body: JSON.stringify(payload),
         });
         state.workers = res.workers;
         state.pool = res.pool;
         if (res.channel) state.channel = res.channel;
         state.accounts = res.accounts;
-        state.expandedLogs.add(res.worker.id);
+        if (!Dashboard.classic) location.hash = "workers";
         renderAll();
         showToast(`已开始抢卡 ${res.worker.id}（${gpu} · ${res.worker.model_alias || modelPreset}）`);
       } catch (err) {
         showAlert("err", err.message);
-      }
+      } finally { btn.disabled = false; }
     });
 
     $("saveBarkBtn").addEventListener("click", async () => {
@@ -1571,10 +1697,13 @@
       const highMem = $("highMemCheck").checked;
       const maxConcurrency = Number($("maxConcInput").value) || 1;
       const inPool = $("inPoolCheck").checked;
+      const accountId = state.selectedAccountId;
+      if (!accountId || !state.snapshot || state.snapshot.account_id !== accountId) return showToast("请先选择已同步的账号");
+      const btn = $("launchWorkerBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
-        const res = await api(`/api/accounts/${encodeURIComponent(state.selectedAccountId)}/workers`, {
-          method: "POST",
-          body: JSON.stringify({
+        const payload = {
             gpu,
             model_preset: modelPreset,
             idle_minutes: idleMinutes,
@@ -1582,18 +1711,24 @@
             high_mem: highMem,
             max_concurrency: maxConcurrency,
             in_pool: inPool,
-          }),
+        };
+        const token = await Workflows.confirmLaunch(false,state,payload);
+        if (!token || accountId !== state.selectedAccountId) return;
+        const res = await api(`/api/accounts/${encodeURIComponent(accountId)}/workers`, {
+          method: "POST",
+          headers: {"X-Deployment-Id":token},
+          body: JSON.stringify(payload),
         });
         state.workers = res.workers;
         state.pool = res.pool;
         if (res.channel) state.channel = res.channel;
         state.accounts = res.accounts;
-        state.expandedLogs.add(res.worker.id);
+        if (!Dashboard.classic) location.hash = "workers";
         renderAll();
         showToast(`已启动 ${res.worker.id}（${gpu} · ${res.worker.model_alias || modelPreset}）`);
       } catch (err) {
         showAlert("err", err.message);
-      }
+      } finally { btn.disabled = false; }
     });
 
     async function setRouting(mode, accountId = null) {
@@ -1834,11 +1969,30 @@
       }
     });
 
+    window.addEventListener("offline", () => {
+      if (!state.loaded) return;
+      disconnect();
+      state.pollVersion++;
+      state.polling = false;
+      state.stale = true;
+      Dashboard.clock();
+      Dashboard.render();
+    });
+    window.addEventListener("online", () => {
+      if (!state.loaded || document.hidden) return;
+      void pollWorkers();
+      connect();
+    });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.pollTimer && !state.polling) void pollWorkers();
+      if (document.hidden) disconnect();
+      else if (state.loaded) {
+        void pollWorkers();
+        connect();
+      }
     });
     state.clockTimer = setInterval(() => {
       if (document.hidden) return;
+      Dashboard.clock();
       const now = Math.floor(Date.now() / 1000);
       for (const el of document.querySelectorAll("[data-started-at]")) {
         el.textContent = fmtDuration(Math.max(0, now - Number(el.dataset.startedAt)));
@@ -1846,6 +2000,7 @@
     }, 1000);
   }
 
+  Dashboard.init({state,api,renderWorkers,refresh:pollWorkers,toast:showToast,copy:copyText});
   bindEvents();
   bootstrapApp().catch((err) => showAlert("err", err.message));
 })();

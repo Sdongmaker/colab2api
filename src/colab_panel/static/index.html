@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab2API · 多账号 GPU 推理控制台</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/dashboard.css" />
+  <link rel="stylesheet" href="/static/operations.css" />
+  <link rel="stylesheet" href="/static/workflows.css" />
 </head>
 <body>
   <div class="shell">
@@ -167,7 +170,7 @@
               <span class="muted">分钟</span>
               <button id="saveIdleBtn" class="btn btn-xs btn-secondary" type="button">设为默认</button>
             </div>
-            <div class="adv-item" title="A100 40GB 默认 4，H100 80GB 默认 6，T4/L4 Laya 默认 6">
+            <div class="adv-item" title="根据 GPU 与模型推荐并发数">
               <label for="maxConcInput">单卡并发</label>
               <input id="maxConcInput" class="input-xs" type="number" min="1" max="32" value="4" />
               <span class="muted">槽位</span>
@@ -235,7 +238,7 @@
             </div>
             <div class="card-head-btns">
               <button id="toggleClusterBarBtn" class="btn btn-xs btn-secondary" type="button">集群编排 ▾</button>
-              <button id="stopAllBtn" class="btn btn-xs btn-danger hidden" type="button">全部停止</button>
+              <button id="stopAllBtn" class="btn btn-xs btn-danger hidden" type="button">停止全部账号的实例</button>
               <button id="monitorAllBtn" class="btn btn-xs btn-secondary" type="button">刷新全部监控</button>
             </div>
           </div>
@@ -431,7 +434,17 @@
     </form>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div role="status" id="toast" class="toast hidden"></div>
+  <dialog id="logDrawer" aria-labelledby="logTitle">
+    <header class="card-head"><h2 id="logTitle">实例日志</h2>
+      <button class="btn btn-secondary" id="closeLogs">关闭</button></header>
+    <p id="logPhase"></p><pre id="logText" tabindex="0"></pre>
+  </dialog>
+  <script src="/static/operations.js"></script>
+  <script src="/static/playground.js"></script>
+  <script src="/static/workflows.js"></script>
+  <script src="/static/usage.js"></script>
+  <script src="/static/dashboard.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -32,6 +32,25 @@ def gateway_body_limit(path: str) -> int:
     return 32_000_000 if path.startswith("/v1/avatar/") else 16_000_000
 
 
+def tts_sidecar(engine: str, gpu: str | None) -> bool:
+    return engine == "flashhead" and "H100" in (gpu or "").upper()
+
+
+def route_candidates[T](
+    model: str | None,
+    engine: str | None,
+    lookup: Callable[[str | None, str | None], list[T]],
+    has_sidecar: Callable[[T], bool],
+) -> list[T]:
+    """Use the same model and sidecar fallback order for routing and panel snapshots."""
+    ready = lookup(model, engine)
+    if not ready and model and engine in ("laya", "tts", "flashhead"):
+        ready = lookup(None, engine)
+    if not ready and engine == "tts":
+        ready = [w for w in lookup(None, "flashhead") if has_sidecar(w)]
+    return ready
+
+
 # Executed inside the selected Colab kernel; prompts are strictly passed as base64 data.
 KERNEL_PROXY_CELL = """
 import base64 as _b64, json as _json, requests as _requests
@@ -128,6 +147,89 @@ class _WorkerMetrics:
 class _Waiter:
     capacities: dict[str, int]
     wake: threading.Event = field(default_factory=threading.Event)
+    queued_at: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class _InferenceSample:
+    engine: str
+    model: str
+    started: float = field(default_factory=time.monotonic)
+    attempts: int = 0
+    ok: bool = False
+    queue_ms: float = 0
+    first_event_ms: float | None = None
+
+
+@dataclass
+class _Totals:
+    requests: int = 0
+    succeeded: int = 0
+    attempts: int = 0
+    retried: int = 0
+    queue_ms: float = 0
+    elapsed_ms: float = 0
+    first_event_ms: float = 0
+    streams: int = 0
+
+    def merge(self, other: _Totals) -> None:
+        for key, value in vars(other).items():
+            setattr(self, key, getattr(self, key) + value)
+
+
+class GatewayQuality:
+    """Bounded per-minute aggregates. No individual request, key or input is retained."""
+
+    def __init__(self) -> None:
+        self._buckets: OrderedDict[tuple[int, str, str], _Totals] = OrderedDict()
+        self._lock = threading.Lock()
+        self._since = int(time.time())
+
+    def record(self, sample: _InferenceSample) -> None:
+        minute = int(time.time()) // 60
+        elapsed = (time.monotonic() - sample.started) * 1000
+        with self._lock:
+            key = (minute, sample.engine, sample.model)
+            bucket = self._buckets.setdefault(key, _Totals())
+            bucket.requests += 1
+            bucket.succeeded += int(sample.ok)
+            bucket.attempts += sample.attempts
+            bucket.retried += max(sample.attempts - 1, 0)
+            bucket.queue_ms += sample.queue_ms
+            bucket.elapsed_ms += elapsed
+            if sample.first_event_ms is not None:
+                bucket.first_event_ms += sample.first_event_ms
+                bucket.streams += 1
+            while len(self._buckets) > 16384 or next(iter(self._buckets))[0] <= minute - 1440:
+                (timestamp, _, _), _ = self._buckets.popitem(last=False)
+                self._since = max(self._since, (timestamp + 1) * 60)
+
+    def snapshot(self, minutes: int) -> dict[str, Any]:
+        now = int(time.time())
+        start = (now // 60 - minutes + 1) * 60
+        totals: dict[tuple[str, str], _Totals] = {}
+        with self._lock:
+            since = max(self._since, start)
+            for (minute, engine, model), bucket in reversed(self._buckets.items()):
+                if minute * 60 < start:
+                    break
+                totals.setdefault((engine, model), _Totals()).merge(bucket)
+        rows = []
+        for (engine, model), count in sorted(totals.items()):
+            rows.append({
+                "engine": engine,
+                "model": model,
+                "requests": count.requests,
+                "succeeded": count.succeeded,
+                "failed": count.requests - count.succeeded,
+                "attempts": count.attempts,
+                "retries": count.retried,
+                "queue_ms": round(count.queue_ms / count.requests, 1),
+                "elapsed_ms": round(count.elapsed_ms / count.requests, 1),
+                "first_event_ms": round(count.first_event_ms / count.streams, 1) if count.streams else None,
+                "streams": count.streams,
+            })
+        return {"since": since, "until": now, "minutes": minutes, "persistent": False, "rows": rows}
 
 
 class WorkerPoolDispatcher:
@@ -153,6 +255,10 @@ class WorkerPoolDispatcher:
         self._affinity_hits = 0
         self._seq = 0
         self._waiters: list[_Waiter] = []
+        self._draining: set[str] = set()
+        self._reloading = False
+        self._routing_version = 0
+        self.quality = GatewayQuality()
         self._total_requests = 0
         self._total_failed = 0
         self._last_request_at: int | None = None
@@ -194,8 +300,8 @@ class WorkerPoolDispatcher:
         self, model: str | None, engine: str | None, only_worker_id: str | None
     ) -> list[WorkerRecord]:
         def supports_tts(w: WorkerRecord) -> bool:
-            # H100 FlashHead instances also host a VoxCPM2 sidecar.
-            return w.engine == "flashhead" and "H100" in (w.actual_gpu or w.requested_gpu or "").upper()
+            # H100 FlashHead has a route for a co-located VoxCPM2 sidecar.
+            return tts_sidecar(w.engine, w.actual_gpu or w.requested_gpu)
 
         if only_worker_id:
             single = self.runtime.get_ready_worker_by_id(only_worker_id)
@@ -203,14 +309,55 @@ class WorkerPoolDispatcher:
                 return []
             if engine and single.engine != engine and not (engine == "tts" and supports_tts(single)):
                 return []
+            if engine in ("flashhead", "tts") and not self._is_direct(single.id):
+                return []
             return [single]
 
-        ready = self.runtime.get_ready_pool_workers(model=model, engine=engine)
-        if not ready and model and engine in ("laya", "tts", "flashhead"):
-            ready = self.runtime.get_ready_pool_workers(engine=engine)
-        if not ready and engine == "tts":
-            ready = [w for w in self.runtime.get_ready_pool_workers(engine="flashhead") if supports_tts(w)]
-        return ready
+        def lookup(alias: str | None, kind: str | None) -> list[WorkerRecord]:
+            ready = self.runtime.get_ready_pool_workers(model=alias, engine=kind)
+            if kind in ("flashhead", "tts"):
+                ready = [w for w in ready if self._is_direct(w.id)]
+            return [w for w in ready if not self.is_draining(w.id)]
+
+        return route_candidates(model, engine, lookup, supports_tts)
+
+    def in_flight(self, worker_id: str) -> int:
+        with self._cond:
+            return self._get_metric(worker_id).in_flight
+
+    def is_draining(self, worker_id: str) -> bool:
+        with self._cond:
+            return self._reloading or worker_id in self._draining
+
+    def set_reloading(self, enabled: bool) -> None:
+        """Close admission before the process-wide drain, including pending lease requests."""
+        with self._cond:
+            self._reloading = enabled
+            self._routing_version += 1
+            if enabled:
+                for waiter in self._waiters:
+                    waiter.wake.set()
+
+    def begin_drain(self, worker_id: str, *, allow_busy: bool) -> bool:
+        with self._cond:
+            if self._reloading or worker_id in self._draining or (not allow_busy and self.in_flight(worker_id)):
+                return False
+            self._draining.add(worker_id)
+            self._routing_version += 1
+            for waiter in self._waiters:
+                if worker_id in waiter.capacities:
+                    waiter.wake.set()
+            return True
+
+    def end_drain(self, worker_id: str) -> None:
+        with self._cond:
+            self._draining.discard(worker_id)
+            self._routing_version += 1
+            self._wake_next(worker_id)
+
+    def wait_worker_idle(self, worker_id: str, timeout: float) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: self.in_flight(worker_id) == 0, timeout=max(0, timeout))
 
     def acquire(
         self,
@@ -220,6 +367,7 @@ class WorkerPoolDispatcher:
         model: str | None = None,
         engine: str | None = None,
         only_worker_id: str | None = None,
+        sample: _InferenceSample | None = None,
     ) -> WorkerRecord:
         excluded = exclude_ids or set()
         deadline = time.monotonic() + self.queue_timeout_seconds
@@ -227,6 +375,10 @@ class WorkerPoolDispatcher:
         try:
             while True:
                 # SQL and runtime locks must not block a concurrent slot release.
+                with self._cond:
+                    if self._reloading:
+                        raise NoReadyWorkerError("网关正在热重载，请稍后重试。")
+                    version = self._routing_version
                 ready = self._ready_workers(model, engine, only_worker_id)
                 candidates = [w for w in ready if w.id not in excluded]
                 if not candidates:
@@ -237,6 +389,12 @@ class WorkerPoolDispatcher:
                         f"当前并发池中没有已就绪的{target_desc} Colab GPU 实例。请在控制面板启动对应模型实例。"
                     )
                 with self._cond:
+                    if version != self._routing_version:
+                        # A stop request may have completed while reading the ready list.
+                        continue
+                    candidates = [w for w in candidates if w.id not in self._draining]
+                    if not candidates:
+                        raise NoReadyWorkerError("匹配的 GPU 实例正在排空请求。")
                     if waiter is not None and time.monotonic() >= deadline:
                         raise PoolBusyError("所有 GPU 并发槽位均已满载，排队等待超时，请稍后重试。")
                     # Never let a new arrival take the slot of an earlier compatible waiter.
@@ -297,6 +455,8 @@ class WorkerPoolDispatcher:
                 waiter.wake.wait(timeout=min(remaining, 0.5))
         finally:
             if waiter is not None:
+                if sample is not None:
+                    sample.queue_ms += (time.monotonic() - waiter.queued_at) * 1000
                 with self._cond:
                     self._waiters.remove(waiter)
                     for wid in waiter.capacities:
@@ -366,6 +526,7 @@ class WorkerPoolDispatcher:
                 tinfo = self.tunnel_hub.connection_info(wid) if self.tunnel_hub is not None else None
                 wrec = worker_map.get(wid)
                 per_worker[wid] = {
+                    "draining": wid in self._draining,
                     "in_flight": m.in_flight,
                     "served": m.served,
                     "failed": m.failed,
@@ -383,6 +544,8 @@ class WorkerPoolDispatcher:
                 "by_model": by_model,
                 "total_capacity": total_capacity,
                 "active_in_flight": active_in_flight,
+                "all_in_flight": sum(m.in_flight for m in self._metrics.values()),
+                "reloading": self._reloading,
                 "queued_requests": len(self._waiters),
                 "max_queue_size": self._effective_max_queue(total_capacity),
                 "queue_timeout_seconds": self.queue_timeout_seconds,
@@ -616,6 +779,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     server: _GatewayHTTPServer  # type: ignore[assignment]
     _auth_lease: WorkerLeaseRecord | None = None
     _response_started = False
+    _sample: _InferenceSample | None = None
+
+    def _send_event(self, event: bytes) -> None:
+        self.wfile.write(event + b"\n\n")
+        self.wfile.flush()
+        if self._sample is not None and self._sample.first_event_ms is None:
+            self._sample.first_event_ms = (time.monotonic() - self._sample.started) * 1000
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -848,6 +1018,25 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         prefix_key: str | None = None,
     ) -> None:
         """Run each attempt under one slot, retrying only before a response starts."""
+        # Only validated aliases are recorded. Binary endpoints accept arbitrary model
+        # hints, so they use the resolved worker name or a generic service label.
+        alias = target_model if engine in ("llama_cpp", "laya") else None
+        sample = _InferenceSample(engine, alias or engine)
+        self._sample = sample
+        try:
+            self._dispatch_attempts(sample, target_model, run, prefix_key)
+        finally:
+            self._sample = None
+            self.server.dispatcher.quality.record(sample)
+
+    def _dispatch_attempts(
+        self,
+        sample: _InferenceSample,
+        target_model: str | None,
+        run: Callable[[WorkerRecord], tuple[bool, int, str | None, bool]],
+        prefix_key: str | None,
+    ) -> None:
+        engine = sample.engine
         lease = self._auth_lease
         excluded: set[str] = set()
         last_error = ""
@@ -860,6 +1049,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     model=target_model,
                     engine=engine,
                     only_worker_id=lease.worker_id if lease else None,
+                    sample=sample,
                 )
             except NoReadyWorkerError as exc:
                 if not excluded:
@@ -882,10 +1072,16 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         status = 401
                         self._send_json(status, _error_body("专属访问密钥已失效。", "authentication_error"))
                         return
+                sample.attempts += 1
+                if engine == "tts" and worker.engine == "flashhead":
+                    sample.model = "voxcpm2"
+                elif worker.model_alias:
+                    sample.model = worker.model_alias
                 complete, code, error, mark_offline = run(worker)
                 if complete:
                     status = code
                     success = error is None and 200 <= code < 300
+                    sample.ok = success
                 else:
                     last_error = error or f"会话 {worker.session_name} 无响应"
             except Exception as exc:
@@ -945,8 +1141,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache, no-transform")
                 self.end_headers()
                 for ev in _wrap_systemone_as_openai_sse(wrap_openai_model, response, prompt_chars=prompt_chars):
-                    self.wfile.write(ev + b"\n\n")
-                    self.wfile.flush()
+                    self._send_event(ev)
             else:
                 self._send_json(200, _wrap_systemone_as_openai_chat(wrap_openai_model, response, prompt_chars=prompt_chars))
             return True, code, None, False
@@ -1170,8 +1365,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         self.send_header("Cache-Control", "no-cache, no-transform")
                         self.end_headers()
                         wrote = True
-                    self.wfile.write(value + b"\n\n")
-                    self.wfile.flush()
+                    self._send_event(value)
         except (ConnectionError, TimeoutError, OSError) as exc:
             disconnected = True
             unavailable_msg = str(exc)
@@ -1223,8 +1417,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         self.send_header("Cache-Control", "no-cache, no-transform")
                         self.end_headers()
                         wrote = True
-                    self.wfile.write(value + b"\n\n")
-                    self.wfile.flush()
+                    self._send_event(value)
             proc.wait()
         finally:
             timer.cancel()

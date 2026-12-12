@@ -136,8 +136,14 @@ class PanelDatabase:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Commit or roll back before closing the connection and releasing the repository lock."""
+        with self._lock, closing(self._connect()) as db, db:
+            yield db
+
     def init_db(self) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.executescript(
                 f"""
                 CREATE TABLE IF NOT EXISTS accounts(
@@ -284,7 +290,7 @@ class PanelDatabase:
     def list_accounts(self) -> list[AccountRecord]:
         if (snapshot := self._panel_rows.get()) is not None:
             return list(snapshot.accounts.values())
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             rows = db.execute(
                 """
                 SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
@@ -315,7 +321,7 @@ class PanelDatabase:
     def get_account(self, account_id: str) -> AccountRecord | None:
         if (snapshot := self._panel_rows.get()) is not None:
             return snapshot.accounts.get(account_id)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute(
                 """
                 SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
@@ -343,14 +349,14 @@ class PanelDatabase:
             )
 
     def find_account_by_subject(self, subject: str) -> AccountRecord | None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT id FROM accounts WHERE subject = ?", (subject,)).fetchone()
             if row is None:
                 return None
             return self.get_account(row["id"])
 
     def upsert_account(self, account_id: str, label: str, subject: str | None) -> AccountRecord:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             existing_row = db.execute("SELECT alias, proxy_url FROM accounts WHERE id = ?", (account_id,)).fetchone()
             existing_alias = str(existing_row["alias"]) if existing_row and existing_row["alias"] else ""
             existing_proxy = str(existing_row["proxy_url"]) if existing_row and existing_row["proxy_url"] else ""
@@ -373,7 +379,7 @@ class PanelDatabase:
         if self.get_account(account_id) is None:
             raise KeyError(f"账号 {account_id} 不存在。")
         clean = alias.strip()[:40]
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("UPDATE accounts SET alias = ? WHERE id = ?", (clean, account_id))
         updated = self.get_account(account_id)
         assert updated is not None
@@ -385,14 +391,14 @@ class PanelDatabase:
         clean = proxy_url.strip()
         if clean and not clean.startswith(("http://", "https://", "socks5://", "socks5h://")):
             raise ValueError("代理地址须以 http://、https:// 或 socks5:// 开头。")
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("UPDATE accounts SET proxy_url = ? WHERE id = ?", (clean, account_id))
         updated = self.get_account(account_id)
         assert updated is not None
         return updated
 
     def update_account_identity_if_missing(self, account_id: str, label: str, subject: str) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT subject FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if row is not None and not row["subject"]:
                 db.execute(
@@ -416,7 +422,7 @@ class PanelDatabase:
         new_gpu = existing.preferred_gpu if preferred_gpu is None else str(preferred_gpu)
         if not 1 <= new_idle <= 1440:
             raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute(
                 """
                 INSERT INTO account_prefs(account, idle_minutes, keep_alive, preferred_gpu)
@@ -433,7 +439,7 @@ class PanelDatabase:
         return updated
 
     def delete_account(self, account_id: str) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             for table in ("running", "samples", "account_prefs"):
                 db.execute(f"DELETE FROM {table} WHERE account = ?", (account_id,))
             db.execute("DELETE FROM workers WHERE account_id = ?", (account_id,))
@@ -470,7 +476,7 @@ class PanelDatabase:
         if not 1 <= int(max_concurrency) <= 32:
             raise ValueError("单卡并发槽位须在 1 到 32 之间。")
         ts = int(time.time()) if created_at is None else int(created_at)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute(
                 """
                 INSERT INTO workers(
@@ -501,14 +507,14 @@ class PanelDatabase:
         return worker
 
     def get_worker(self, worker_id: str) -> WorkerRecord | None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT * FROM workers WHERE id = ?", (worker_id,)).fetchone()
             return self._row_to_worker(row) if row is not None else None
 
     def list_workers(self, account_id: str | None = None) -> list[WorkerRecord]:
         if (snapshot := self._panel_rows.get()) is not None:
             return [w for w in snapshot.workers if account_id is None or w.account_id == account_id]
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             if account_id is not None:
                 rows = db.execute(
                     "SELECT * FROM workers WHERE account_id = ? ORDER BY created_at DESC",
@@ -532,7 +538,7 @@ class PanelDatabase:
             raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
         if max_concurrency is not None and not 1 <= int(max_concurrency) <= 32:
             raise ValueError("单卡并发槽位须在 1 到 32 之间。")
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             if in_pool and self._lease_conflicts(db, worker_id, int(time.time()), exclusive=False):
                 raise LeaseConflict("此 GPU 已独占分配，请先收回租约再加入公共池。")
@@ -595,18 +601,18 @@ class PanelDatabase:
         if not fields:
             return
         values.append(worker_id)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute(f"UPDATE workers SET {', '.join(fields)} WHERE id = ?", tuple(values))
 
     def delete_worker(self, worker_id: str) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
 
     # --- Samples & Observed Running ---
 
     def record_sample(self, account_id: str, balance: float, rate: float, count: int, at: int | None = None) -> int:
         ts = int(time.time()) if at is None else int(at)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute(
                 "INSERT INTO samples(account, at, balance, rate, count) VALUES (?, ?, ?, ?, ?)",
                 (account_id, ts, balance, rate, count),
@@ -614,7 +620,7 @@ class PanelDatabase:
         return ts
 
     def recent_samples(self, account_id: str, limit: int = 12) -> list[SampleRecord]:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             rows = db.execute(
                 """
                 SELECT at, balance, rate, count
@@ -639,7 +645,7 @@ class PanelDatabase:
         """Return the most recent usage sample for every account in one query."""
         if (snapshot := self._panel_rows.get()) is not None:
             return snapshot.samples.copy()
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             rows = db.execute(
                 """
                 SELECT s.account, s.at, s.balance, s.rate, s.count
@@ -663,7 +669,7 @@ class PanelDatabase:
     def sync_observed_running(self, account_id: str, live_refs: set[str], now: int) -> dict[str, int]:
         """Track first-observed timestamps for active endpoints and prune ended ones."""
         observed: dict[str, int] = {}
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             for ref in live_refs:
                 db.execute(
                     "INSERT OR IGNORE INTO running(account, ref, since) VALUES (?, ?, ?)",
@@ -690,12 +696,12 @@ class PanelDatabase:
     def get_setting(self, key: str, default: str = "") -> str:
         if (snapshot := self._panel_rows.get()) is not None:
             return snapshot.settings.get(key, default)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
 
     def get_channel_account(self) -> str:
@@ -774,7 +780,7 @@ class PanelDatabase:
         if lease_type not in ("api", "ssh"):
             raise ValueError("租约类型仅支持 api 或 ssh。")
         exclusive = exclusive or lease_type == "ssh"
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             # Lock before checking, including when two PanelDatabase instances share one file.
             db.execute("BEGIN IMMEDIATE")
             ts = int(time.time()) if created_at is None else int(created_at)
@@ -814,7 +820,7 @@ class PanelDatabase:
             return self._row_to_lease(db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone())
 
     def get_lease(self, lease_id: str) -> WorkerLeaseRecord | None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone()
             return self._row_to_lease(row) if row is not None else None
 
@@ -838,7 +844,7 @@ class PanelDatabase:
             clauses.append("revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)")
             params.append(ts)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             rows = db.execute(
                 f"SELECT * FROM worker_leases {where} ORDER BY created_at DESC",
                 tuple(params),
@@ -849,7 +855,7 @@ class PanelDatabase:
         if not key_hash:
             return None
         ts = int(time.time()) if now is None else int(now)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute(
                 """
                 SELECT * FROM worker_leases
@@ -864,7 +870,7 @@ class PanelDatabase:
         if not token_hash:
             return None
         ts = int(time.time()) if now is None else int(now)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             row = db.execute(
                 """
                 SELECT * FROM worker_leases
@@ -876,22 +882,38 @@ class PanelDatabase:
             return self._row_to_lease(row) if row is not None else None
 
     def increment_lease_served(self, lease_id: str) -> None:
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute(
                 "UPDATE worker_leases SET served_requests = served_requests + 1 WHERE id = ?",
                 (lease_id,),
             )
 
+    def renew_lease(self, lease_id: str, *, expected_expires_at: int, hours: int) -> WorkerLeaseRecord:
+        """Extend one still-current, unexpired lease exactly once for this expected deadline."""
+        if not 1 <= hours <= 720:
+            raise ValueError("续期时长须在 1 到 720 小时之间。")
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                """UPDATE worker_leases SET expires_at = expires_at + ?
+                   WHERE id = ? AND revoked_at IS NULL AND expires_at = ? AND expires_at > ?""",
+                (hours * 3600, lease_id, expected_expires_at, int(time.time())),
+            )
+            if not changed.rowcount:
+                raise LeaseConflict("租约已变更、到期或已被收回，请刷新后再试。")
+            return self._row_to_lease(db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone())
+
     def revoke_lease(
-        self, lease_id: str, *, now: int | None = None, return_to_pool: bool = False
+        self, lease_id: str, *, now: int | None = None, return_to_pool: bool = False, expired_only: bool = False
     ) -> WorkerLeaseRecord | None:
         """Claim a revocation once. Only the caller that revoked it may perform side effects."""
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             ts = int(time.time()) if now is None else int(now)
             changed = db.execute(
-                "UPDATE worker_leases SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-                (ts, lease_id),
+                """UPDATE worker_leases SET revoked_at = ?
+                   WHERE id = ? AND revoked_at IS NULL AND (NOT ? OR expires_at <= ?)""",
+                (ts, lease_id, expired_only, ts),
             )
             if not changed.rowcount:
                 return None
@@ -904,7 +926,7 @@ class PanelDatabase:
 
     def revoke_leases_for_worker(self, worker_id: str, *, now: int | None = None) -> int:
         ts = int(time.time()) if now is None else int(now)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             cur = db.execute(
                 "UPDATE worker_leases SET revoked_at = ? WHERE worker_id = ? AND revoked_at IS NULL",
                 (ts, worker_id),
@@ -913,7 +935,7 @@ class PanelDatabase:
 
     def list_expired_active_leases(self, *, now: int | None = None) -> list[WorkerLeaseRecord]:
         ts = int(time.time()) if now is None else int(now)
-        with self._lock, self._connect() as db:
+        with self.transaction() as db:
             rows = db.execute(
                 """
                 SELECT * FROM worker_leases

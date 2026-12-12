@@ -1,0 +1,70 @@
+#operations.card { padding: 0; border: 0; box-shadow: none; background: transparent; }
+.ops-card, .ops-dialog {
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ops-card { padding: 16px; margin-bottom: 16px; }
+.ops-card h2, .ops-dialog h2 { margin: 0; font-size: 1.15rem; }
+.ops-card .btn, .ops-dialog .btn {
+  min-height: 44px;
+  min-width: 44px;
+  white-space: normal;
+}
+.ops-card label, .ops-dialog label { cursor: pointer; }
+.ops-card label.ops-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+.ops-card input[type=checkbox] { margin: 0; width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+.ops-dialog input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 12px;
+  color: var(--text);
+  width: 100px;
+  min-height: 44px;
+}
+.ops-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 44px;
+  padding: 7px 0;
+}
+.ops-row + .ops-row { border-top: 1px solid var(--border); }
+.ops-history summary { min-height: 44px; padding: 12px 0; color: var(--muted); cursor: pointer; }
+.ops-main { flex: 1 1 210px; min-width: 0; }
+.ops-main small { display: block; font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+.ops-skipped { color: var(--muted); }
+.ops-requested { color: var(--warn-text); }
+.ops-failed { color: var(--err-text); }
+.ops-completed { color: var(--ok-text); }
+.ops-dialog { width: min(650px, 94vw); max-height: 90dvh; padding: 0; }
+.ops-dialog::backdrop { background: rgb(7 25 37 / 55%); }
+.ops-dialog header, .ops-dialog footer {
+  background: var(--card);
+  position: sticky;
+  z-index: 1;
+  padding: 10px 18px;
+}
+.ops-dialog header { top: 0; border-bottom: 1px solid var(--border); }
+.ops-dialog footer { bottom: 0; border-top: 1px solid var(--border); margin: 0 -18px -12px; }
+.ops-dialog h3 { margin: 0; color: var(--accent); font-size: 0.95rem; background: var(--accent-soft); padding: 8px; border-radius: 6px; }
+.ops-body { display: grid; grid-template-columns: minmax(0, 1fr); padding: 12px 18px; gap: 12px; }
+.ops-note { margin: 0; background: var(--warn-bg); color: var(--warn-text); padding: 12px; border-radius: 8px; }
+.ops-note.ops-failed { background: var(--err-bg); color: var(--err-text); }
+.ops-card :focus-visible, .ops-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 480px) {
+  .ops-card { padding: 12px; }
+  .ops-card h2, .ops-card label.ops-main { flex-basis: 100%; }
+  .ops-dialog footer { justify-content: flex-end; }
+}

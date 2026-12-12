@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ from .notebook import (
 )
 from .notify import BarkNotifier
 from .worker_tunnel import WorkerTunnelHub
+from .workflows import WorkerWorkflows
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HEARTBEAT_INTERVAL_SECONDS = 360  # 6 minutes (3 full heartbeats before Google Colab's ~20m headless idle kill)
@@ -66,6 +68,21 @@ TRANSIENT_EXEC_MARKERS = (
 )
 
 
+def _allocation_failure(output: str) -> str:
+    text = output.lower()
+    if "503" in text:
+        return "capacity"
+    if "429" in text or "quota" in text:
+        return "quota"
+    if any(marker in text for marker in ("401", "403", "invalid_grant", "unauthorized")):
+        return "auth"
+    if any(marker in text for marker in ("timeout", "timed out", "超时")):
+        return "timeout"
+    if any(marker in text for marker in ("connection", "proxy", "network")):
+        return "network"
+    return "other"
+
+
 def _is_fatal_bootstrap_output(output: str) -> bool:
     return any(marker in output for marker in FATAL_BOOTSTRAP_MARKERS)
 
@@ -100,6 +117,11 @@ class WorkerRuntimeState:
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=80))
     busy: bool = False
     hunting: bool = False
+    paused: bool = False
+    hunt_inflight: bool = False
+    next_attempt_at: float | None = None
+    last_attempt_at: int | None = None
+    hunt_history: list[dict[str, Any]] = field(default_factory=list)
     hunt_attempt: int = 0
     hunt_max_attempts: int = 0
     hunt_interval_seconds: int = 30
@@ -144,6 +166,11 @@ class WorkerRuntimeState:
             "phase": self.phase,
             "busy": self.busy,
             "hunting": self.hunting,
+            "paused": self.paused,
+            "next_attempt_at": self.next_attempt_at,
+            "last_attempt_at": self.last_attempt_at,
+            "failure_category": self.hunt_history[-1]["failure_category"] if self.hunt_history else None,
+            "hunt_history": self.hunt_history.copy(),
             "hunt_attempt": self.hunt_attempt,
             "hunt_max_attempts": self.hunt_max_attempts,
             "hunt_interval_seconds": self.hunt_interval_seconds,
@@ -199,6 +226,7 @@ class RuntimeManager:
         self.notifier = notifier
         self.tunnel_hub = tunnel_hub
         self.model_store = model_store or ModelConfigStore(db, default_alias=config.model_alias)
+        self.workflows = WorkerWorkflows(db)
         self._lock = threading.RLock()
         self._states: dict[str, WorkerRuntimeState] = {}
         self._stop_event = threading.Event()
@@ -215,6 +243,7 @@ class RuntimeManager:
     def _hydrate_existing_workers(self) -> None:
         """Load persisted workers from SQLite; durable hunting/running tasks are resumed on startup."""
         default_alias = self.model_store.get_profile().alias
+        histories = self.workflows.history()
         with self._lock:
             for rec in self.db.list_workers():
                 if rec.desired_state == "hunting":
@@ -226,9 +255,13 @@ class RuntimeManager:
                 elif rec.last_phase == "stopping":
                     phase = "offline"
                     msg = "上次释放 GPU 未确认，请再次停止并核对 CU 消耗。"
+                elif rec.desired_state == "paused":
+                    phase = "paused"
+                    msg = "抢卡已暂停，恢复后继续申请。"
                 else:
                     phase = "stopped"
                     msg = "已停止（可点击「重连/启动」或移除）"
+                history = histories.get(rec.id, [])
                 self._states[rec.id] = WorkerRuntimeState(
                     worker_id=rec.id,
                     account_id=rec.account_id,
@@ -246,6 +279,9 @@ class RuntimeManager:
                     hunt_attempt=rec.hunt_attempt,
                     hunt_max_attempts=rec.hunt_max_attempts,
                     hunt_interval_seconds=rec.hunt_interval_seconds,
+                    paused=rec.desired_state == "paused",
+                    hunt_history=history,
+                    last_attempt_at=history[-1]["at"] if history else None,
                     message=msg,
                 )
 
@@ -302,7 +338,7 @@ class RuntimeManager:
         need_catchup_hb = False
         with self._lock:
             st = self._states.get(worker_id)
-            if st is None or st.busy or st.phase == "stopping":
+            if st is None or st.busy or st.phase == "stopping" or st.paused:
                 return
             if st.phase in ("reconnecting", "offline") or (st.phase == "stopped" and rec.desired_state == "running"):
                 st.phase = "ready"
@@ -983,18 +1019,62 @@ class RuntimeManager:
             initial_delay_seconds=float(initial_delay_seconds),
         )
 
+    def pause_hunt(self, worker_id: str) -> dict[str, Any]:
+        """Persist manual intent before waking the timer or accepting a late allocation."""
+        with self._lock:
+            st = self._states.get(worker_id)
+            if st is None:
+                raise KeyError(worker_id)
+            if not st.hunting or st.hunt_cancel_event is None or self._reloading.is_set():
+                raise RuntimeError("当前任务无法暂停，请刷新状态。")
+            self.db.update_worker_runtime_meta(
+                worker_id, desired_state="paused", last_phase="stopping" if st.hunt_inflight else "paused",
+                hunt_attempt=st.hunt_attempt,
+            )
+            st.hunting = False
+            st.paused = True
+            st.phase = "paused"
+            st.next_attempt_at = None
+            st.message = "正在暂停，当前申请若成功将立即释放。" if st.hunt_inflight else "抢卡已暂停。"
+            st.append_log(st.message)
+            st.hunt_cancel_event.set()
+        return self.get_worker_status(worker_id)
+
+    def resume_hunt(self, worker_id: str) -> dict[str, Any]:
+        with self._lock:
+            st = self._states.get(worker_id)
+            rec = self.db.get_worker(worker_id)
+            if st is None or rec is None:
+                raise KeyError(worker_id)
+            if st.phase != "paused" or st.busy or rec.desired_state != "paused" or self._reloading.is_set():
+                raise RuntimeError("请等待抢卡暂停完成，确认 GPU 已释放后继续。")
+            if rec.hunt_max_attempts and rec.hunt_attempt >= rec.hunt_max_attempts:
+                raise RuntimeError("已达到尝试上限，请取消后创建新任务。")
+            return self._begin_start_worker(
+                rec, is_brand_new=True, hunt=True, hunt_interval=rec.hunt_interval_seconds,
+                hunt_max_attempts=rec.hunt_max_attempts, initial_attempt=rec.hunt_attempt, resumed=True,
+            )
+
     def cancel_hunt(self, worker_id: str) -> dict[str, Any]:
         """Immediately cancel an active GPU sniping loop."""
         with self._lock:
             st = self._states.get(worker_id)
             if st is None:
                 raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+            if st.phase == "paused" and not st.busy:
+                self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="stopped")
+                st.paused = False
+                st.phase = "stopped"
+                st.message = "已取消暂停中的抢卡任务。"
+                st.append_log(st.message)
+                return self.get_worker_status(worker_id)
             if not st.hunting or st.hunt_cancel_event is None:
                 raise RuntimeError("该实例当前不在抢卡队列中。")
             # Share the transition lock with the allocator. A reload also signals the
             # event, but only an explicit cancellation requests remote cleanup.
             self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="stopping")
             st.hunting = False
+            st.next_attempt_at = None
             st.phase = "stopping"
             st.hunt_cancel_event.set()
             st.message = "正在取消抢卡…"
@@ -1025,6 +1105,9 @@ class RuntimeManager:
             st = self._states.get(rec.id)
             if st is not None and st.busy:
                 raise RuntimeError(f"实例 {rec.id} 当前正在执行操作，请稍候。")
+            if st is not None and st.paused and not (hunt and resumed and rec.desired_state == "paused"):
+                raise RuntimeError("请从抢卡中心恢复或取消暂停中的任务。")
+            history = st.hunt_history if st else []
             st = WorkerRuntimeState(
                 worker_id=rec.id,
                 account_id=rec.account_id,
@@ -1043,26 +1126,28 @@ class RuntimeManager:
                 hunt_max_attempts=hunt_max_attempts if hunt else 0,
                 hunt_interval_seconds=hunt_interval,
                 hunt_cancel_event=cancel_ev,
+                hunt_history=history,
+                last_attempt_at=history[-1]["at"] if history else None,
+                next_attempt_at=time.time() + initial_delay_seconds if hunt and initial_delay_seconds > 0 else None,
             )
             if hunt:
                 st.message = (
-                    f"热更新完成，继续抢卡 {rec.requested_gpu}（续接第 {initial_attempt} 次）…"
+                    f"继续抢卡 {rec.requested_gpu}（已尝试 {initial_attempt} 次）…"
                     if resumed
                     else f"正在抢卡 {rec.requested_gpu}…"
                 )
             else:
                 st.message = f"正在申请 {rec.requested_gpu}…"
             st.append_log(st.message)
+            self.db.update_worker_runtime_meta(
+                rec.id,
+                desired_state="hunting" if hunt else "running",
+                last_phase="hunting" if hunt else "allocating",
+                hunt_interval_seconds=hunt_interval,
+                hunt_max_attempts=hunt_max_attempts if hunt else 0,
+                hunt_attempt=initial_attempt if hunt else 0,
+            )
             self._states[rec.id] = st
-
-        self.db.update_worker_runtime_meta(
-            rec.id,
-            desired_state="hunting" if hunt else "running",
-            last_phase="hunting" if hunt else "allocating",
-            hunt_interval_seconds=hunt_interval,
-            hunt_max_attempts=hunt_max_attempts if hunt else 0,
-            hunt_attempt=initial_attempt if hunt else 0,
-        )
 
         thread = threading.Thread(
             target=self._run_start_job,
@@ -1116,6 +1201,10 @@ class RuntimeManager:
                 while True:
                     cancel_ev.wait(delay)
                     with self._lock:
+                        if st.paused:
+                            st.message = "抢卡已暂停。"
+                            self.db.update_worker_runtime_meta(rec.id, desired_state="paused", last_phase="paused")
+                            return
                         if st.phase == "stopping":
                             st.phase = "stopped"
                             st.message = f"已手动取消抢卡（共尝试 {attempt} 次）。"
@@ -1125,10 +1214,19 @@ class RuntimeManager:
                             return
                         if self._reloading.is_set():
                             return
+                        if hunt_max_attempts and attempt >= hunt_max_attempts:
+                            st.hunting = False
+                            st.phase = "stopped"
+                            st.message = "已达到抢卡尝试上限。"
+                            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                            return
 
                         attempt += 1
                         cap_str = f"/{hunt_max_attempts}" if hunt_max_attempts > 0 else ""
                         st.hunt_attempt = attempt
+                        st.hunt_inflight = True
+                        st.next_attempt_at = None
+                        st.last_attempt_at = int(time.time())
                         st.message = f"抢卡中：第 {attempt}{cap_str} 次申请 {rec.requested_gpu}…"
                         st.append_log(st.message)
                     self.db.update_worker_runtime_meta(rec.id, hunt_attempt=attempt)
@@ -1159,9 +1257,20 @@ class RuntimeManager:
                     # allocations under the same lock as cancel_hunt before notifying
                     # or deploying anything. A timeout leaves the allocation uncertain.
                     with self._lock:
-                        cancelled = st.phase == "stopping"
+                        st.hunt_inflight = False
+                        cancelled = st.phase == "stopping" or st.paused
+                        st.hunt_history = [*st.hunt_history[-7:], {
+                            "attempt": attempt,
+                            "at": st.last_attempt_at,
+                            "failure_category": _allocation_failure(alloc_out) if alloc_rc else None,
+                            "interrupted": cancelled,
+                        }]
+                        try:
+                            self.workflows.record(rec.id, st.hunt_history)
+                        except sqlite3.Error:
+                            st.append_log("抢卡历史未写入，当前结果仍保留在面板内存中。")
                         if cancelled and (alloc_rc == 0 or timed_out):
-                            st.message = "抢卡已取消，正在释放可能已分配的 GPU…"
+                            st.message = "抢卡已暂停，正在释放可能已分配的 GPU…" if st.paused else "抢卡已取消，正在释放可能已分配的 GPU…"
                             st.append_log(st.message)
                         elif cancelled:
                             continue
@@ -1189,17 +1298,18 @@ class RuntimeManager:
                     )
                     st.append_log(f"第 {attempt}{cap_str} 次未抢到（{reason[:120]}）。")
 
-                    if hunt_max_attempts > 0 and attempt >= hunt_max_attempts:
-                        with self._lock:
+                    with self._lock:
+                        if st.paused or st.phase == "stopping":
+                            continue
+                        if hunt_max_attempts > 0 and attempt >= hunt_max_attempts:
                             st.hunting = False
                             st.phase = "stopped"
                             st.error = None
-                            st.message = f"暂未抢到 {rec.requested_gpu}（已尝试 {attempt} 次，当前暂无可用库存）。"
+                            st.message = f"暂未抢到 {rec.requested_gpu}（已尝试 {attempt} 次，达到上限）。"
                             st.append_log(st.message)
-                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
-                        return
-
-                    with self._lock:
+                            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                            return
+                        st.next_attempt_at = time.time() + hunt_interval
                         st.message = f"抢卡中（第 {attempt}{cap_str} 次未抢到），{hunt_interval} 秒后重试…"
                     delay = hunt_interval
             else:
@@ -1490,6 +1600,13 @@ class RuntimeManager:
                 except Exception:
                     st.append_log("自动释放未确认，请在面板核对实例状态。")
             with self._lock:
+                if st.paused:
+                    st.phase = "offline"
+                    st.error = str(exc)
+                    st.message = "暂停期间未确认释放，请重试停止并核对 CU 消耗。"
+                    st.append_log(st.message)
+                    self.db.update_worker_runtime_meta(rec.id, desired_state="paused", last_phase="stopping")
+                    return
                 st.phase = "failed"
                 st.error = str(exc)
                 st.message = str(exc)
@@ -1520,6 +1637,8 @@ class RuntimeManager:
                 self._states[worker_id] = st
             if st.busy:
                 raise RuntimeError(f"实例 {worker_id} 当前正在执行操作，请稍后再试。")
+            if st.phase == "paused":
+                return self.cancel_hunt(worker_id)
             st.busy = True
             st.phase = "stopping"
             st.error = None
@@ -1560,22 +1679,23 @@ class RuntimeManager:
             if proc.returncode != 0 and f"Session '{rec.session_name}' not found" not in output:
                 raise RuntimeError(output.strip() or f"停止失败（退出码 {proc.returncode}）。")
             with self._lock:
-                st.phase = "stopped"
+                st.phase = "paused" if st.paused else "stopped"
                 st.actual_gpu = None
                 st.telemetry = None
                 st.telemetry_at = None
                 st.reply_preview = None
-                st.message = ("已取消抢卡。" if cancelled_hunt else "") + "已释放此 GPU 运行时，请刷新核对 CU 消耗变化。"
+                prefix = "已暂停抢卡。" if st.paused else "已取消抢卡。" if cancelled_hunt else ""
+                st.message = prefix + "已释放此 GPU 运行时，请刷新核对 CU 消耗变化。"
                 st.error = None
-            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
+                self.db.update_worker_runtime_meta(rec.id, desired_state=st.phase, last_phase=st.phase)
         except Exception as exc:
             with self._lock:
                 # Remain stoppable if the new session may still be consuming CU.
-                st.phase = "offline" if cancelled_hunt else "failed"
+                st.phase = "offline" if cancelled_hunt or st.paused else "failed"
                 st.error = str(exc)
                 st.message = (
-                    f"抢卡已取消，释放未确认，请重试停止并核对 CU 消耗：{exc}"
-                    if cancelled_hunt
+                    f"抢卡已{'暂停' if st.paused else '取消'}，释放未确认，请重试停止并核对 CU 消耗：{exc}"
+                    if cancelled_hunt or st.paused
                     else f"停止失败：{exc}"
                 )
                 st.append_log(st.message)
@@ -1593,7 +1713,7 @@ class RuntimeManager:
         with self._lock:
             states = list(self._states.values())
         for st in states:
-            if st.hunting:
+            if st.hunting or st.phase == "paused":
                 try:
                     self.cancel_hunt(st.worker_id)
                     cancelled += 1
@@ -1610,7 +1730,7 @@ class RuntimeManager:
     def remove_worker_record(self, worker_id: str) -> None:
         with self._lock:
             st = self._states.get(worker_id)
-            if st is not None and (st.busy or st.phase == "ready"):
+            if st is not None and (st.busy or st.phase == "ready" or st.paused):
                 raise RuntimeError("请先停止运行中的 GPU 实例，再移除记录。")
             self._states.pop(worker_id, None)
         self.db.delete_worker(worker_id)
@@ -1943,7 +2063,7 @@ class RuntimeManager:
         reaped: list[str] = []
         for lease in expired:
             with self.db.lease_lock(lease.worker_id):
-                if self.db.revoke_lease(lease.id, now=now) is None:
+                if self.db.revoke_lease(lease.id, now=now, expired_only=True) is None:
                     continue
                 reaped.append(lease.id)
                 # A new lease may have started between expiry and this background tick.

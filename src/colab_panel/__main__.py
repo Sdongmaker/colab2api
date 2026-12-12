@@ -39,6 +39,8 @@ def main() -> None:
         port=config.web_port,
         log_level="warning",
         access_log=False,
+        # A long-lived browser subscription must not hold a shutdown indefinitely.
+        timeout_graceful_shutdown=35,
     )
     server = uvicorn.Server(uv_config)
     reload_requested = threading.Event()

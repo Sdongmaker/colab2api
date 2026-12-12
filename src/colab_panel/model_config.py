@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .config import MODEL_ALIAS
+from .config import ALLOWED_GPUS, MODEL_ALIAS
 from .db import PanelDatabase
 
 MODEL_SETTING_KEY = "default_model_config"
@@ -407,4 +407,9 @@ class ModelConfigStore:
         return {
             "active": self.get_profile().to_dict(),
             "presets": list(MODEL_PRESETS),
+            "recommended_concurrency": {
+                engine: {gpu: recommended_concurrency_for(gpu, engine) for gpu in ALLOWED_GPUS}
+                for engine in ALLOWED_ENGINES
+            },
+            "default_presets": {gpu: default_preset_for_gpu(gpu) or "default" for gpu in ALLOWED_GPUS},
         }
