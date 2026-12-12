@@ -76,7 +76,7 @@
         $("phasePill").className = ph === "ready" ? "pill ready" : "pill warn";
         $("subInfo").textContent = d.lease_type === "ssh"
           ? "独立开发机模式（支持 SSH / VS Code Remote-SSH）"
-          : "独占推理 API 模式（仅路由至本卡，不与公共池混用）";
+          : d.exclusive ? "独占推理 API 模式（仅路由至本卡，不与公共池混用）" : "共享推理 API 模式（仅路由至本卡）";
         $("gpuVal").textContent = d.gpu || "—";
         $("modelVal").textContent = d.lease_type === "ssh" ? "SSH 独立开发机" : (d.model_alias || "—");
         const t = d.telemetry || {};
@@ -102,6 +102,7 @@
       if (!confirm("确认立即停止并释放这张专属 GPU 实例吗？释放后本地盘数据将清空。")) return;
       const r = await fetch(`/api/share/${encodeURIComponent(token)}/stop`, { method: "POST" });
       if (r.ok) load();
+      else $("subInfo").textContent = (await r.json()).detail || "停卡失败，请稍后重试。";
     });
     load();
     setInterval(load, 5000);

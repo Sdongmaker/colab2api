@@ -4,6 +4,9 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,6 +80,20 @@ class WorkerLeaseRecord:
     revoked_at: int | None
     served_requests: int
     created_at: int
+    exclusive: bool = True
+
+
+class LeaseConflict(ValueError):
+    """The requested GPU assignment conflicts with an existing lease."""
+
+
+@dataclass(frozen=True)
+class _PanelRows:
+    accounts: dict[str, AccountRecord]
+    workers: list[WorkerRecord]
+    samples: dict[str, SampleRecord]
+    settings: dict[str, str]
+    active_leases: list[WorkerLeaseRecord]
 
 
 class PanelDatabase:
@@ -84,8 +101,34 @@ class PanelDatabase:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._panel_rows = ContextVar[_PanelRows | None]("panel_rows", default=None)
         self._lock = threading.RLock()
+        # Serialize external side effects (SSH RPCs, auto-stop) without holding a SQLite write lock.
+        self._lease_locks = tuple(threading.Lock() for _ in range(64))
         self.init_db()
+
+    @contextmanager
+    def panel_reads(self) -> Iterator[None]:
+        """Share rows only across the read-only serializers of one panel request."""
+        # Release the repository lock before consulting runtime, cluster or gateway locks.
+        with self._lock:
+            with closing(self._connect()) as db:
+                settings = dict(db.execute("SELECT key, value FROM settings"))
+            rows = _PanelRows(
+                accounts={a.id: a for a in self.list_accounts()},
+                workers=self.list_workers(),
+                samples=self.latest_samples_by_account(),
+                settings=settings,
+                active_leases=self.list_leases(active_only=True),
+            )
+        token = self._panel_rows.set(rows)
+        try:
+            yield
+        finally:
+            self._panel_rows.reset(token)
+
+    def lease_lock(self, worker_id: str) -> threading.Lock:
+        return self._lease_locks[hash(worker_id) % len(self._lease_locks)]
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +189,7 @@ class PanelDatabase:
                     id TEXT PRIMARY KEY,
                     worker_id TEXT NOT NULL,
                     lease_type TEXT NOT NULL DEFAULT 'api',
+                    exclusive INTEGER NOT NULL DEFAULT 1,
                     assignee_name TEXT NOT NULL,
                     api_key_hash TEXT NOT NULL DEFAULT '',
                     api_key_prefix TEXT NOT NULL DEFAULT '',
@@ -190,6 +234,19 @@ class PanelDatabase:
                 if col_name not in wcols:
                     db.execute(f"ALTER TABLE workers ADD COLUMN {col_name} {col_def}")
 
+            lease_cols = {row["name"] for row in db.execute("PRAGMA table_info(worker_leases)")}
+            if "exclusive" not in lease_cols:
+                # Older versions did not record exclusivity. Keep existing assignees isolated.
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("ALTER TABLE worker_leases ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 1")
+                db.execute(
+                    """UPDATE workers SET in_pool = 0 WHERE id IN (
+                        SELECT worker_id FROM worker_leases
+                        WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                    )""",
+                    (int(time.time()),),
+                )
+
     @staticmethod
     def _row_to_worker(row: sqlite3.Row) -> WorkerRecord:
         keys = set(row.keys())
@@ -225,6 +282,8 @@ class PanelDatabase:
     # --- Accounts ---
 
     def list_accounts(self) -> list[AccountRecord]:
+        if (snapshot := self._panel_rows.get()) is not None:
+            return list(snapshot.accounts.values())
         with self._lock, self._connect() as db:
             rows = db.execute(
                 """
@@ -254,6 +313,8 @@ class PanelDatabase:
             ]
 
     def get_account(self, account_id: str) -> AccountRecord | None:
+        if (snapshot := self._panel_rows.get()) is not None:
+            return snapshot.accounts.get(account_id)
         with self._lock, self._connect() as db:
             row = db.execute(
                 """
@@ -445,6 +506,8 @@ class PanelDatabase:
             return self._row_to_worker(row) if row is not None else None
 
     def list_workers(self, account_id: str | None = None) -> list[WorkerRecord]:
+        if (snapshot := self._panel_rows.get()) is not None:
+            return [w for w in snapshot.workers if account_id is None or w.account_id == account_id]
         with self._lock, self._connect() as db:
             if account_id is not None:
                 rows = db.execute(
@@ -465,30 +528,29 @@ class PanelDatabase:
         max_concurrency: int | None = None,
         in_pool: bool | None = None,
     ) -> WorkerRecord:
-        existing = self.get_worker(worker_id)
-        if existing is None:
-            raise KeyError(f"GPU 实例 {worker_id} 不存在。")
-        new_actual = existing.actual_gpu if actual_gpu is None else actual_gpu
-        new_idle = existing.idle_minutes if idle_minutes is None else int(idle_minutes)
-        new_keep = existing.keep_alive if keep_alive is None else bool(keep_alive)
-        new_conc = existing.max_concurrency if max_concurrency is None else int(max_concurrency)
-        new_pool = existing.in_pool if in_pool is None else bool(in_pool)
-        if not 1 <= new_idle <= 1440:
+        if idle_minutes is not None and not 1 <= int(idle_minutes) <= 1440:
             raise ValueError("空闲释放时间须在 1 到 1440 分钟之间。")
-        if not 1 <= new_conc <= 32:
+        if max_concurrency is not None and not 1 <= int(max_concurrency) <= 32:
             raise ValueError("单卡并发槽位须在 1 到 32 之间。")
         with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if in_pool and self._lease_conflicts(db, worker_id, int(time.time()), exclusive=False):
+                raise LeaseConflict("此 GPU 已独占分配，请先收回租约再加入公共池。")
+            # Preserve unspecified fields in SQL so concurrent edits cannot undo a lease's pool change.
             db.execute(
                 """
                 UPDATE workers
-                SET actual_gpu = ?, idle_minutes = ?, keep_alive = ?, max_concurrency = ?, in_pool = ?
+                SET actual_gpu = COALESCE(?, actual_gpu), idle_minutes = COALESCE(?, idle_minutes),
+                    keep_alive = COALESCE(?, keep_alive), max_concurrency = COALESCE(?, max_concurrency),
+                    in_pool = COALESCE(?, in_pool)
                 WHERE id = ?
                 """,
-                (new_actual, new_idle, int(new_keep), new_conc, int(new_pool), worker_id),
+                (actual_gpu, idle_minutes, keep_alive, max_concurrency, in_pool, worker_id),
             )
-        updated = self.get_worker(worker_id)
-        assert updated is not None
-        return updated
+            row = db.execute("SELECT * FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+            return self._row_to_worker(row)
 
     def update_worker_runtime_meta(
         self,
@@ -575,16 +637,17 @@ class PanelDatabase:
 
     def latest_samples_by_account(self) -> dict[str, SampleRecord]:
         """Return the most recent usage sample for every account in one query."""
+        if (snapshot := self._panel_rows.get()) is not None:
+            return snapshot.samples.copy()
         with self._lock, self._connect() as db:
             rows = db.execute(
                 """
                 SELECT s.account, s.at, s.balance, s.rate, s.count
-                FROM samples s
-                INNER JOIN (
-                    SELECT account, MAX(rowid) AS max_rid
-                    FROM samples
-                    GROUP BY account
-                ) latest ON latest.account = s.account AND latest.max_rid = s.rowid
+                FROM accounts a
+                JOIN samples s ON s.rowid = (
+                    SELECT rowid FROM samples WHERE account = a.id
+                    ORDER BY at DESC, rowid DESC LIMIT 1
+                )
                 """
             ).fetchall()
             return {
@@ -625,6 +688,8 @@ class PanelDatabase:
     # --- Settings ---
 
     def get_setting(self, key: str, default: str = "") -> str:
+        if (snapshot := self._panel_rows.get()) is not None:
+            return snapshot.settings.get(key, default)
         with self._lock, self._connect() as db:
             row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else default
@@ -664,6 +729,7 @@ class PanelDatabase:
             id=str(row["id"]),
             worker_id=str(row["worker_id"]),
             lease_type=str(row["lease_type"] or "api"),
+            exclusive=bool(row["exclusive"]),
             assignee_name=str(row["assignee_name"]),
             api_key_hash=str(row["api_key_hash"] or ""),
             api_key_prefix=str(row["api_key_prefix"] or ""),
@@ -678,6 +744,15 @@ class PanelDatabase:
             created_at=int(row["created_at"]),
         )
 
+    @staticmethod
+    def _lease_conflicts(db: sqlite3.Connection, worker_id: str, now: int, *, exclusive: bool) -> bool:
+        return db.execute(
+            """SELECT 1 FROM worker_leases
+               WHERE worker_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                 AND (? OR exclusive = 1) LIMIT 1""",
+            (worker_id, now, exclusive),
+        ).fetchone() is not None
+
     def create_lease(
         self,
         *,
@@ -685,6 +760,7 @@ class PanelDatabase:
         worker_id: str,
         lease_type: str,
         assignee_name: str,
+        exclusive: bool = True,
         api_key_hash: str = "",
         api_key_prefix: str = "",
         view_token_hash: str = "",
@@ -697,23 +773,33 @@ class PanelDatabase:
     ) -> WorkerLeaseRecord:
         if lease_type not in ("api", "ssh"):
             raise ValueError("租约类型仅支持 api 或 ssh。")
-        ts = int(time.time()) if created_at is None else int(created_at)
+        exclusive = exclusive or lease_type == "ssh"
         with self._lock, self._connect() as db:
+            # Lock before checking, including when two PanelDatabase instances share one file.
+            db.execute("BEGIN IMMEDIATE")
+            ts = int(time.time()) if created_at is None else int(created_at)
+            if db.execute("SELECT 1 FROM workers WHERE id = ?", (worker_id,)).fetchone() is None:
+                raise KeyError(f"GPU 实例 {worker_id} 不存在。")
+            if self._lease_conflicts(db, worker_id, ts, exclusive=exclusive):
+                raise LeaseConflict("此 GPU 已有冲突的有效租约，请先收回租约。")
+            if exclusive:
+                db.execute("UPDATE workers SET in_pool = 0 WHERE id = ?", (worker_id,))
             db.execute(
                 """
                 INSERT INTO worker_leases(
-                    id, worker_id, lease_type, assignee_name,
+                    id, worker_id, lease_type, assignee_name, exclusive,
                     api_key_hash, api_key_prefix, view_token_hash,
                     ssh_port, ssh_user, allow_stop, auto_stop_on_expire,
                     expires_at, revoked_at, served_requests, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)
                 """,
                 (
                     lease_id,
                     worker_id,
                     lease_type,
                     assignee_name.strip()[:60] or "外部成员",
+                    exclusive,
                     api_key_hash,
                     api_key_prefix,
                     view_token_hash,
@@ -725,9 +811,7 @@ class PanelDatabase:
                     ts,
                 ),
             )
-        rec = self.get_lease(lease_id)
-        assert rec is not None
-        return rec
+            return self._row_to_lease(db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone())
 
     def get_lease(self, lease_id: str) -> WorkerLeaseRecord | None:
         with self._lock, self._connect() as db:
@@ -741,6 +825,9 @@ class PanelDatabase:
         active_only: bool = False,
         now: int | None = None,
     ) -> list[WorkerLeaseRecord]:
+        snapshot = self._panel_rows.get()
+        if snapshot is not None and active_only and now is None:
+            return [item for item in snapshot.active_leases if worker_id is None or item.worker_id == worker_id]
         ts = int(time.time()) if now is None else int(now)
         clauses: list[str] = []
         params: list[object] = []
@@ -795,14 +882,25 @@ class PanelDatabase:
                 (lease_id,),
             )
 
-    def revoke_lease(self, lease_id: str, *, now: int | None = None) -> WorkerLeaseRecord | None:
-        ts = int(time.time()) if now is None else int(now)
+    def revoke_lease(
+        self, lease_id: str, *, now: int | None = None, return_to_pool: bool = False
+    ) -> WorkerLeaseRecord | None:
+        """Claim a revocation once. Only the caller that revoked it may perform side effects."""
         with self._lock, self._connect() as db:
-            db.execute(
-                "UPDATE worker_leases SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+            db.execute("BEGIN IMMEDIATE")
+            ts = int(time.time()) if now is None else int(now)
+            changed = db.execute(
+                "UPDATE worker_leases SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
                 (ts, lease_id),
             )
-        return self.get_lease(lease_id)
+            if not changed.rowcount:
+                return None
+            lease = self._row_to_lease(db.execute("SELECT * FROM worker_leases WHERE id = ?", (lease_id,)).fetchone())
+            if return_to_pool and lease.lease_type == "api" and not self._lease_conflicts(
+                db, lease.worker_id, ts, exclusive=True
+            ):
+                db.execute("UPDATE workers SET in_pool = 1 WHERE id = ?", (lease.worker_id,))
+            return lease
 
     def revoke_leases_for_worker(self, worker_id: str, *, now: int | None = None) -> int:
         ts = int(time.time()) if now is None else int(now)

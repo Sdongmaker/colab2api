@@ -22,12 +22,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .bin_cache import BinaryCacheManager
+from .bin_cache import MAX_ARTIFACT_BYTES, BinaryCacheManager
 from .cluster import ClusterOrchestrator
 from .colab_api import ColabAPIClient
 from .config import ALLOWED_GPUS, AppConfig
-from .db import PanelDatabase
-from .gateway import GatewayService
+from .db import LeaseConflict, PanelDatabase
+from .gateway import GatewayService, gateway_body_limit
 from .model_config import ModelConfigStore
 from .notify import BarkNotifier
 from .oauth import OAuthFlowError, OAuthManager
@@ -322,7 +322,7 @@ class PanelServices:
             signing_secret=self.config.master_key or self.config.access_key or "local-dev-cache",
         )
         self.notifier = BarkNotifier(self.config, self.db)
-        self.model_store = ModelConfigStore(self.db)
+        self.model_store = ModelConfigStore(self.db, default_alias=self.config.model_alias)
         self.tunnel_hub = WorkerTunnelHub(
             signing_secret=self.config.master_key or self.config.access_key or "local-dev-tunnel",
         )
@@ -476,6 +476,27 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+async def _bounded_body(request: Request, limit: int) -> bytes:
+    """Enforce the same size limit for declared and chunked uploads."""
+    try:
+        length = int(request.headers.get("content-length", "0"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length.") from exc
+    if length < 0:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length.")
+    if length > limit:
+        raise HTTPException(status_code=413, detail=f"Payload exceeds {limit} bytes.")
+    chunks = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(status_code=413, detail=f"Payload exceeds {limit} bytes.")
+        if chunk:
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_app(services: PanelServices | None = None) -> FastAPI:
     svc = services or PanelServices()
 
@@ -536,10 +557,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         if not svc.bin_cache.verify_token(token):
             raise HTTPException(status_code=401, detail="Invalid or expired binary cache token.")
         try:
-            hit = svc.bin_cache.get_artifact(arch)
+            exists = svc.bin_cache.artifact_path(arch).is_file()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if hit is None:
+        if not exists:
             raise HTTPException(status_code=404, detail="Cache miss.")
         return Response(status_code=200)
 
@@ -566,9 +587,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         token = request.headers.get("X-Cache-Token") or request.query_params.get("token")
         if not svc.bin_cache.verify_token(token):
             raise HTTPException(status_code=401, detail="Invalid or expired binary cache token.")
-        body = await request.body()
+        body = await _bounded_body(request, MAX_ARTIFACT_BYTES)
         try:
-            meta = svc.bin_cache.save_artifact(arch, body)
+            meta = await asyncio.to_thread(svc.bin_cache.save_artifact, arch, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, **meta}
@@ -644,16 +665,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return {"ok": True}
 
-    def _serialize_workers(account_id: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _serialize_workers(
+        account_id: str | None = None, *, log_workers: set[str] | None = None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         pool = svc.gateway.pool_stats()
         per_worker = pool.get("per_worker", {})
-        workers = svc.runtime.list_workers(account_id=account_id)
+        workers = svc.runtime.list_workers(account_id=account_id, log_workers=log_workers)
         active_leases_by_worker: dict[str, list[dict[str, Any]]] = {}
         for item in svc.db.list_leases(active_only=True):
             active_leases_by_worker.setdefault(item.worker_id, []).append(
                 {
                     "id": item.id,
                     "lease_type": item.lease_type,
+                    "exclusive": item.exclusive,
                     "assignee_name": item.assignee_name,
                     "api_key_prefix": item.api_key_prefix,
                     "ssh_port": item.ssh_port,
@@ -672,9 +696,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             w["active_leases"] = active_leases_by_worker.get(w["id"], [])
         return workers, pool
 
-    def _serialize_accounts() -> list[dict[str, Any]]:
+    def _serialize_accounts(all_workers: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         channel_account = svc.db.get_channel_account()
-        all_workers = svc.runtime.list_workers()
+        if all_workers is None:
+            all_workers = svc.runtime.list_workers(log_workers=set())
         latest_samples = svc.db.latest_samples_by_account()
         ready_by_acc: dict[str, int] = {}
         active_by_acc: dict[str, int] = {}
@@ -727,8 +752,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "total_active_instances": total_instances,
         }
 
-    def _serialize_channel() -> dict[str, Any]:
-        tunnel_status = svc.tunnel.status()
+    def _serialize_channel(*, pool: dict[str, Any] | None = None) -> dict[str, Any]:
+        tunnel_status = svc.tunnel.status(pool=pool)
         key = svc.vault.get_or_create_channel_key()
         active_id = svc.db.get_channel_account()
         active_acc = svc.db.get_account(active_id)
@@ -796,33 +821,33 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
 
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
-        workers, pool = _serialize_workers()
-        accounts = _serialize_accounts()
-        active_alias = svc.model_store.get_profile().alias
-        return {
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-            "workers": workers,
-            "pool": pool,
-            "cluster": svc.cluster.status(),
-            "channel": _serialize_channel(),
-            "model": svc.model_store.serialize(),
-            "notify": svc.notifier.status(),
-            "allowed_gpus": list(ALLOWED_GPUS),
-            "model_alias": active_alias,
-            "new_api_url": svc.config.new_api_url,
-            "auth_required": svc.auth.enabled,
-        }
+        with svc.db.panel_reads():
+            model = svc.model_store.serialize()
+            return {
+                **_panel_state(),
+                "model": model,
+                "notify": svc.notifier.status(),
+                "allowed_gpus": list(ALLOWED_GPUS),
+                "model_alias": model["active"]["alias"],
+                "new_api_url": svc.config.new_api_url,
+                "auth_required": svc.auth.enabled,
+            }
 
     @app.get("/api/workers")
-    def list_workers(account_id: str | None = None) -> dict[str, Any]:
-        workers, pool = _serialize_workers(account_id=account_id)
-        accounts = _serialize_accounts()
+    def list_workers(account_id: str | None = None, log_workers: str | None = None) -> dict[str, Any]:
+        # Omission keeps the full log response for existing clients.
+        requested = set(log_workers.split(",")) if log_workers is not None else None
+        with svc.db.panel_reads():
+            return _panel_state(account_id, requested)
+
+    def _panel_state(account_id: str | None = None, log_workers: set[str] | None = None) -> dict[str, Any]:
+        workers, pool = _serialize_workers(log_workers=log_workers)
+        accounts = _serialize_accounts(workers)
         return {
-            "workers": workers,
+            "workers": workers if account_id is None else [w for w in workers if w["account_id"] == account_id],
             "pool": pool,
-            "cluster": svc.cluster.status(),
-            "channel": _serialize_channel(),
+            "cluster": svc.cluster.status(workers=workers),
+            "channel": _serialize_channel(pool=pool),
             "accounts": accounts,
             "summary": _accounts_summary(accounts),
         }
@@ -1173,6 +1198,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LeaseConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         workers, pool = _serialize_workers()
@@ -1266,6 +1293,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "id": lease.id,
             "worker_id": lease.worker_id,
             "lease_type": lease.lease_type,
+            "exclusive": lease.exclusive,
             "assignee_name": lease.assignee_name,
             "api_key_prefix": lease.api_key_prefix,
             "ssh_port": lease.ssh_port,
@@ -1286,6 +1314,24 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
 
     @app.post("/api/workers/{worker_id}/lease")
     def create_worker_lease(worker_id: str, payload: CreateLeaseRequest, request: Request) -> dict[str, Any]:
+        try:
+            with svc.db.lease_lock(worker_id):
+                return _assign_lease(worker_id, payload, request)
+        except LeaseConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    def _close_ssh_lease(worker_id: str, user: str) -> None:
+        svc.tunnel_hub.close_ssh_forwarder(worker_id)
+        if svc.tunnel_hub.is_connected(worker_id):
+            try:
+                svc.tunnel_hub.rpc(worker_id, "ssh_set_cred", {"user": user, "revoke": True}, timeout_seconds=6.0)
+            except Exception:
+                # The local forwarder is already closed even if the remote kernel disconnected.
+                pass
+
+    def _assign_lease(worker_id: str, payload: CreateLeaseRequest, request: Request) -> dict[str, Any]:
         rec = svc.db.get_worker(worker_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"GPU 实例 {worker_id} 不存在。")
@@ -1296,13 +1342,13 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         if lease_type == "api" and rec.engine == "ssh":
             raise HTTPException(status_code=400, detail="ssh-dev 实例请使用 SSH 开发机租约模式。")
 
-        if payload.exclusive and rec.in_pool:
-            svc.db.update_worker(worker_id, in_pool=False)
+        if svc.runtime.get_ready_worker_by_id(worker_id) is None:
+            raise LeaseConflict("GPU 实例未就绪，暂时无法分配。")
 
         lease_id = f"lease_{secrets.token_hex(4)}"
         view_token = secrets.token_urlsafe(18)
         view_token_hash = hashlib.sha256(view_token.encode("utf-8")).hexdigest()
-        expires_at = (int(time.time()) + int(payload.duration_hours * 3600)) if payload.duration_hours > 0 else None
+        duration = max(1, int(payload.duration_hours * 3600)) if payload.duration_hours > 0 else None
 
         raw_api_key = ""
         api_key_hash = ""
@@ -1317,46 +1363,60 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             api_key_hash = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()
             api_key_prefix = f"{raw_api_key[:13]}...{raw_api_key[-4:]}"
         else:
+            # Never change an existing assignee's credentials. Expired SSH leases must first
+            # have their forwarder and credentials cleared by the reaper.
+            if any(item.revoked_at is None for item in svc.db.list_leases(worker_id=worker_id)):
+                raise LeaseConflict("SSH 实例已有租约，请先撤销或等待到期回收完成。")
+            if not svc.tunnel_hub.is_connected(worker_id):
+                raise LeaseConflict("SSH 实例的直连隧道尚未连接，请等待连接后重试。")
             try:
                 ssh_port = svc.tunnel_hub.open_ssh_forwarder(worker_id)
             except OSError as exc:
                 raise HTTPException(status_code=500, detail=f"分配 SSH 映射端口失败：{exc}") from exc
             ssh_password = "" if payload.ssh_pubkey.strip() else secrets.token_urlsafe(12)
-            if svc.tunnel_hub.is_connected(worker_id):
-                try:
-                    svc.tunnel_hub.rpc(
-                        worker_id,
-                        "ssh_set_cred",
-                        {"user": ssh_user, "password": ssh_password, "pubkey": payload.ssh_pubkey.strip()},
-                        timeout_seconds=10.0,
-                    )
-                except Exception as exc:
-                    svc.tunnel_hub.close_ssh_forwarder(worker_id)
-                    raise HTTPException(status_code=502, detail=f"下发 SSH 凭据到 GPU 失败：{exc}") from exc
+            try:
+                result = svc.tunnel_hub.rpc(
+                    worker_id,
+                    "ssh_set_cred",
+                    {"user": ssh_user, "password": ssh_password, "pubkey": payload.ssh_pubkey.strip()},
+                    timeout_seconds=10.0,
+                )
+                if not result.get("ok"):
+                    raise RuntimeError("实例未确认 SSH 配置。")
+            except Exception as exc:
+                _close_ssh_lease(worker_id, ssh_user)
+                raise HTTPException(status_code=502, detail="下发 SSH 凭据到 GPU 失败。") from exc
 
-        lease = svc.db.create_lease(
-            lease_id=lease_id,
-            worker_id=worker_id,
-            lease_type=lease_type,
-            assignee_name=payload.assignee_name,
-            api_key_hash=api_key_hash,
-            api_key_prefix=api_key_prefix,
-            view_token_hash=view_token_hash,
-            ssh_port=ssh_port,
-            ssh_user=ssh_user,
-            allow_stop=payload.allow_stop,
-            auto_stop_on_expire=payload.auto_stop_on_expire,
-            expires_at=expires_at,
-        )
+        try:
+            lease = svc.db.create_lease(
+                lease_id=lease_id,
+                worker_id=worker_id,
+                lease_type=lease_type,
+                exclusive=payload.exclusive,
+                assignee_name=payload.assignee_name,
+                api_key_hash=api_key_hash,
+                api_key_prefix=api_key_prefix,
+                view_token_hash=view_token_hash,
+                ssh_port=ssh_port,
+                ssh_user=ssh_user,
+                allow_stop=payload.allow_stop,
+                auto_stop_on_expire=payload.auto_stop_on_expire,
+                expires_at=int(time.time()) + duration if duration else None,
+            )
+        except Exception:
+            if ssh_port:
+                _close_ssh_lease(worker_id, ssh_user)
+            raise
 
         base_origin = (svc.config.panel_public_url or "").rstrip("/") or f"{request.url.scheme}://{request.url.netloc}"
         share_url = f"{base_origin}/s/{view_token}"
         api_base_url = f"{base_origin}/v1"
         ssh_command = f"ssh -p {ssh_port} {ssh_user}@{pub_host}" if lease_type == "ssh" else ""
         exp_desc = f"{payload.duration_hours:g} 小时" if payload.duration_hours > 0 else "长期有效"
-        mode_desc = f"SSH 开发机 (:{ssh_port})" if lease_type == "ssh" else f"API 独占 ({rec.model_alias or 'default'})"
+        mode = "独占" if lease.exclusive else "共享"
+        mode_desc = f"SSH 开发机 (:{ssh_port})" if lease_type == "ssh" else f"API {mode} ({rec.model_alias or 'default'})"
         _notify_bark_async(
-            "GPU 独占租约已分配",
+            f"GPU {mode}租约已分配",
             f"已将 {rec.actual_gpu or rec.requested_gpu}（{worker_id} · {mode_desc}）分配给「{payload.assignee_name.strip()}」，有效期 {exp_desc}。",
         )
         return {
@@ -1379,27 +1439,30 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         lease = svc.db.get_lease(lease_id)
         if lease is None:
             raise HTTPException(status_code=404, detail=f"租约 {lease_id} 不存在。")
-        revoked = svc.db.revoke_lease(lease_id)
-        if lease.lease_type == "ssh":
-            svc.tunnel_hub.close_ssh_forwarder(lease.worker_id)
-            if svc.tunnel_hub.is_connected(lease.worker_id):
+        with svc.db.lease_lock(lease.worker_id):
+            revoked = svc.db.revoke_lease(lease_id, return_to_pool=return_to_pool and not stop_worker)
+            if revoked is None:
+                # Idempotent retries must not affect any newer assignee.
+                return {"ok": True, "lease": _serialize_lease(svc.db.get_lease(lease_id) or lease)}
+            has_others = bool(svc.db.list_leases(worker_id=lease.worker_id, active_only=True))
+            extra_act = ""
+            if not has_others and lease.lease_type == "ssh":
+                _close_ssh_lease(lease.worker_id, lease.ssh_user)
+            if stop_worker and not has_others:
                 try:
-                    svc.tunnel_hub.rpc(lease.worker_id, "ssh_set_cred", {"user": lease.ssh_user, "revoke": True}, timeout_seconds=6.0)
-                except Exception:
-                    pass
-        if stop_worker:
-            try:
-                svc.runtime.stop_worker(lease.worker_id)
-            except Exception:
-                pass
-        elif return_to_pool and svc.db.get_worker(lease.worker_id) is not None:
-            svc.db.update_worker(lease.worker_id, in_pool=True)
-        extra_act = "并已停止释放 GPU" if stop_worker else ("并已收回公共池" if return_to_pool else "")
+                    svc.runtime.stop_worker(lease.worker_id)
+                    extra_act = "并已请求停卡"
+                except (KeyError, RuntimeError):
+                    extra_act = "，但未能停卡，请检查实例"
+            elif has_others:
+                extra_act = "，其余有效租约继续使用"
+            elif return_to_pool and lease.lease_type == "api":
+                extra_act = "并已收回公共池"
         _notify_bark_async(
-            "GPU 独占租约已收回",
+            "GPU 租约已收回",
             f"已收回「{lease.assignee_name}」的 {lease.lease_type.upper()} 租约（{lease.worker_id}）{extra_act}。",
         )
-        return {"ok": True, "lease": _serialize_lease(revoked) if revoked else None}
+        return {"ok": True, "lease": _serialize_lease(revoked), "message": f"已收回租约{extra_act}。"}
 
     # --- Public Zero-Leakage Assignee Endpoints (/api/share/{token}) ---
 
@@ -1420,6 +1483,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         return {
             "assignee_name": lease.assignee_name,
             "lease_type": lease.lease_type,
+            "exclusive": lease.exclusive,
             "gpu": st.get("actual_gpu") or rec.requested_gpu,
             "model_alias": rec.model_alias or svc.model_store.get_profile().alias,
             "phase": st.get("phase"),
@@ -1445,10 +1509,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="专属链接无效、已过期或已被管理员收回。")
         if not lease.allow_stop:
             raise HTTPException(status_code=403, detail="管理员未授予自助停卡权限，请联系管理员。")
-        svc.runtime.stop_worker(lease.worker_id)
-        svc.db.revoke_lease(lease.id)
-        if lease.lease_type == "ssh":
-            svc.tunnel_hub.close_ssh_forwarder(lease.worker_id)
+        with svc.db.lease_lock(lease.worker_id):
+            active = svc.db.list_leases(worker_id=lease.worker_id, active_only=True)
+            if not any(item.id == lease.id for item in active):
+                raise HTTPException(status_code=404, detail="专属链接已失效。")
+            if len(active) > 1:
+                raise HTTPException(status_code=409, detail="实例仍有其他成员使用，暂时无法停卡。")
+            try:
+                svc.runtime.stop_worker(lease.worker_id)
+            except (KeyError, RuntimeError) as exc:
+                raise HTTPException(status_code=409, detail="实例当前无法停卡，请稍后重试。") from exc
+            svc.db.revoke_lease(lease.id)
+            if lease.lease_type == "ssh":
+                _close_ssh_lease(lease.worker_id, lease.ssh_user)
         _notify_bark_async(
             "成员自助释放 GPU",
             f"「{lease.assignee_name}」已通过专属页面停止并释放实例 {lease.worker_id}。",
@@ -1468,7 +1541,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         target_path = "/health" if subpath == "health" else f"/v1/{subpath}"
         if request.url.query:
             target_path = f"{target_path}?{request.url.query}"
-        body = await request.body()
+        body = await _bounded_body(request, gateway_body_limit(target_path))
         fwd_headers: dict[str, str] = {}
         for hname in ("Authorization", "Content-Type", "X-Avatar-Meta", "X-Session-Key"):
             hval = request.headers.get(hname)
@@ -1493,21 +1566,26 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"Gateway proxy error: {exc}") from exc
 
         status_code = resp.status
-        out_headers: dict[str, str] = {"Cache-Control": "no-store"}
+        out_headers: dict[str, str] = {"Cache-Control": "no-store, no-transform"}
         content_type = resp.getheader("Content-Type") or "application/json"
         for hk, hv in resp.getheaders():
             if hk.lower().startswith("x-"):
                 out_headers[hk] = hv
 
+        if content_type.lower().startswith("text/event-stream"):
+            out_headers["X-Accel-Buffering"] = "no"
+
         async def _iter_upstream():
             try:
                 while True:
-                    chunk = await asyncio.to_thread(resp.read, 16384)
+                    # read(n) waits for n bytes or EOF and can swallow the entire SSE stream.
+                    chunk = await asyncio.to_thread(resp.read1, 16384)
                     if not chunk:
                         break
                     yield chunk
             finally:
                 conn.close()
+                await asyncio.to_thread(resp.close)
 
         return StreamingResponse(
             _iter_upstream(),

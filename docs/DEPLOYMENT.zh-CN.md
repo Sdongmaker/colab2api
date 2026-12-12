@@ -78,6 +78,12 @@ curl -i http://127.0.0.1:38541/v1/models
 
 ---
 
+### 可选的 SSH 开发机端口
+
+需要分配 SSH 开发机时使用 `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d`，后续更新也要保留这两个文件参数。附加配置将 22100–22199 端口一一映射，默认仅绑定宿主机回环地址。需要远程连接时在 `.env` 中将 `SSH_BIND_IP` 设为可达的专用网络地址，并核对交付的 SSH 主机地址。已有自定义映射的部署无需叠加此文件。
+
+未在面板保存默认模型前使用 `COLAB_MODEL_ALIAS`，保存后以数据库配置为准。已启动的实例保留各自启动时的模型配置。
+
 ## 四、访问鉴权与安全加固
 
 ### 1. Access Key 鉴权

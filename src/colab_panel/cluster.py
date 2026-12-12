@@ -18,6 +18,11 @@ ACTIVE_PHASES = frozenset({"ready", "reconnecting", "allocating", "preparing", "
 PAID_GPUS = frozenset({"H100", "A100", "G4", "L4"})
 
 
+def _is_cluster_worker(worker: dict[str, Any], engine: str) -> bool:
+    """The cluster manages pooled workers of the default engine only."""
+    return bool(worker.get("in_pool", True)) and (worker.get("engine") or "llama_cpp") == engine
+
+
 @dataclass
 class ClusterConfig:
     enabled: bool = False
@@ -146,7 +151,10 @@ class ClusterOrchestrator:
         cancelled = 0
         stopped = 0
         if cancel_hunts or stop_workers:
+            engine = self.runtime.model_store.get_profile().engine
             for w in self.runtime.list_workers():
+                if not _is_cluster_worker(w, engine):
+                    continue
                 if cancel_hunts and w.get("hunting"):
                     try:
                         self.runtime.cancel_hunt(w["id"])
@@ -182,13 +190,11 @@ class ClusterOrchestrator:
             if not cfg.enabled:
                 return []
 
+            # Freeze the default for the whole tick, including all new hunts.
+            profile = self.runtime.model_store.get_profile()
             workers = self.runtime.list_workers()
             active_in_pool = [
-                w
-                for w in workers
-                if w.get("in_pool", True)
-                and (w.get("engine") or "llama_cpp") == "llama_cpp"
-                and w.get("phase") in ACTIVE_PHASES
+                w for w in workers if _is_cluster_worker(w, profile.engine) and w.get("phase") in ACTIVE_PHASES
             ]
             deficit = cfg.target_replicas - len(active_in_pool)
             self._last_reconcile_at = int(time.time())
@@ -239,6 +245,7 @@ class ClusterOrchestrator:
                     st = self.runtime.hunt_worker(
                         chosen_aid,
                         gpu=chosen_gpu,
+                        model_profile=profile,
                         interval_seconds=cfg.interval_seconds,
                         max_attempts=0,
                         idle_minutes=cfg.idle_minutes,
@@ -260,13 +267,16 @@ class ClusterOrchestrator:
                 self._last_action = f"尚缺 {deficit} 卡（当前可用账号配额已满或余额不足）"
             return launched
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, workers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         with self._lock:
             cfg = self.get_config()
-            workers = self.runtime.list_workers()
-            ready_in_pool = sum(1 for w in workers if w.get("in_pool", True) and w.get("phase") == "ready")
-            active_in_pool = sum(1 for w in workers if w.get("in_pool", True) and w.get("phase") in ACTIVE_PHASES)
-            hunting_count = sum(1 for w in workers if w.get("in_pool", True) and w.get("hunting"))
+            engine = self.runtime.model_store.get_profile().engine
+            if workers is None:
+                workers = self.runtime.list_workers(log_workers=set())
+            workers = [w for w in workers if _is_cluster_worker(w, engine)]
+            ready_in_pool = sum(1 for w in workers if w.get("phase") == "ready")
+            active_in_pool = sum(1 for w in workers if w.get("phase") in ACTIVE_PHASES)
+            hunting_count = sum(1 for w in workers if w.get("phase") == "hunting")
             starting_count = max(0, active_in_pool - ready_in_pool - hunting_count)
 
             latest_samples = self.db.latest_samples_by_account()

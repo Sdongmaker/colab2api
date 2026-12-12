@@ -224,7 +224,7 @@ class TunnelManager:
         self.gateway.stop()
         return self.status()
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, pool: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             if self._proc is not None and self._proc.poll() is not None:
                 self._state = "closed"
@@ -236,5 +236,5 @@ class TunnelManager:
                 "public_url": self._public_url,
                 "error": self._error,
                 "started_at": self._started_at,
-                "gateway": self.gateway.status(),
+                "gateway": self.gateway.status(pool=pool),
             }

@@ -20,6 +20,8 @@
     snapshot: null,
     oauthSession: null,
     pollTimer: null,
+    pollVersion: 0,
+    polling: false,
     clockTimer: null,
   };
 
@@ -579,16 +581,25 @@
     const hasStoppable = state.workers.some((w) => w.hunting || w.phase === "ready");
     $("stopAllBtn").classList.toggle("hidden", !hasStoppable);
 
-    container.innerHTML = "";
     if (filtered.length === 0) {
       container.innerHTML = `<div class="empty-state">暂无受管 GPU 实例，点击上方「+ 启动 GPU」即可开始。</div>`;
       return;
     }
 
+    const existing = new Map(Array.from(container.children, (card) => [card.dataset.workerId, card]));
+    const next = [];
     const nowSec = Math.floor(Date.now() / 1000);
     for (const w of filtered) {
+      const previous = existing.get(w.id);
+      const fingerprint = JSON.stringify([w, state.expandedLogs.has(w.id), state.monitoringBusy.has(w.id)]);
+      if (previous && previous.fingerprint === fingerprint) {
+        next.push(previous);
+        continue;
+      }
       const [phaseLabel, phaseCls] = phaseMeta(w.phase, w);
       const card = document.createElement("div");
+      card.dataset.workerId = w.id;
+      card.fingerprint = fingerprint;
       card.className =
         "worker-card" +
         (w.phase === "ready" ? " is-ready" : "") +
@@ -623,10 +634,12 @@
       const modelBadge = w.model_alias
         ? `<span class="pill ${badgeClass}" title="绑定模型（${w.engine || "llama_cpp"}）">${w.model_alias}</span>`
         : "";
-      const activeLease = (w.active_leases && w.active_leases.length) ? w.active_leases[0] : null;
-      const leaseBadge = activeLease
-        ? `<span class="pill pill-warn" title="已独占分配">${activeLease.lease_type === "ssh" ? "SSH独占" : "API独占"} · ${String(activeLease.assignee_name).replace(/</g, "&lt;")}${activeLease.ssh_port ? ` :${activeLease.ssh_port}` : ""}</span>`
-        : "";
+      const leases = w.active_leases || [];
+      const hasExclusive = leases.some((item) => item.exclusive);
+      const member = (item) => String(item.assignee_name).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      const leaseBadge = leases.map((item) =>
+        `<span class="pill pill-warn">${item.lease_type === "ssh" ? "SSH" : "API"}${item.exclusive ? "独占" : "共享"} · ${member(item)}${item.ssh_port ? ` :${item.ssh_port}` : ""}</span>`
+      ).join("");
 
       card.innerHTML = `
         <div class="worker-head">
@@ -638,18 +651,18 @@
             ${transportBadge}
             <span class="worker-code">${w.id}</span>
             <span class="pill pill-muted">${w.account_label}</span>
-            ${uptime ? `<span class="muted small">${uptime}</span>` : ""}
+            ${uptime ? `<span class="muted small">运行 <span data-started-at="${Number(w.allocated_at)}">${fmtDuration(nowSec - w.allocated_at)}</span></span>` : ""}
           </div>
           <div class="worker-btns">
-            <button class="btn btn-xs btn-pool ${w.in_pool ? "is-on" : ""}" data-act="pool" type="button">
+            <button class="btn btn-xs btn-pool ${w.in_pool ? "is-on" : ""}" data-act="pool" type="button" ${hasExclusive ? "disabled" : ""}>
               ${w.in_pool ? "池内" : "池外"}
             </button>
             <button class="btn btn-xs btn-keepalive ${w.keep_alive ? "is-on" : ""}" data-act="keepalive" type="button">
               ${w.keep_alive ? "持续在线" : `空闲 ${w.idle_minutes}m`}
             </button>
             ${canCancelHunt ? `<button class="btn btn-xs btn-danger" data-act="cancel-hunt" type="button">取消抢卡</button>` : ""}
-            ${w.phase === "ready" && !activeLease ? `<button class="btn btn-xs btn-secondary" data-act="lease" type="button">分配成员</button>` : ""}
-            ${activeLease ? `<button class="btn btn-xs btn-danger" data-act="revoke-lease" data-lease-id="${activeLease.id}" type="button">收回租约</button>` : ""}
+            ${w.phase === "ready" && !hasExclusive ? `<button class="btn btn-xs btn-secondary" data-act="lease" type="button">分配成员</button>` : ""}
+            ${leases.map((item) => `<button class="btn btn-xs btn-danger" data-act="revoke-lease" type="button">收回${leases.length > 1 ? " · " + member(item) : "租约"}</button>`).join("")}
             ${w.phase === "ready" ? `<button class="btn btn-xs btn-secondary" data-act="monitor" type="button" ${canMonitor ? "" : "disabled"}>${state.monitoringBusy.has(w.id) ? "采集中…" : "刷新监控"}</button>` : ""}
             ${canRestart ? `<button class="btn btn-xs btn-primary" data-act="restart" type="button">重连/启动</button>` : ""}
             ${canStop ? `<button class="btn btn-xs btn-danger" data-act="stop" type="button">停止</button>` : ""}
@@ -672,20 +685,21 @@
         leaseBtn.addEventListener("click", () => openLeaseModal(w));
       }
 
-      const revokeBtn = card.querySelector('[data-act="revoke-lease"]');
-      if (revokeBtn) {
+      card.querySelectorAll('[data-act="revoke-lease"]').forEach((revokeBtn, index) => {
         revokeBtn.addEventListener("click", async () => {
-          const lid = revokeBtn.getAttribute("data-lease-id");
-          if (!lid || !window.confirm("确认立即收回该成员的专属租约并失效其 Key / SSH 端口吗？")) return;
+          const item = leases[index];
+          const returnToPool = item.exclusive && item.lease_type === "api" && leases.length === 1;
+          const suffix = returnToPool ? "并将实例归还公共池" : "";
+          if (!window.confirm(`确认立即收回「${item.assignee_name}」的租约${suffix}吗？`)) return;
           try {
-            await api(`/api/leases/${encodeURIComponent(lid)}?return_to_pool=true`, { method: "DELETE" });
-            showToast("已收回租约并立即切断外部访问");
-            await refreshState();
+            const res = await api(`/api/leases/${encodeURIComponent(item.id)}?return_to_pool=${returnToPool}`, { method: "DELETE" });
+            showToast(res.message || "已收回租约");
+            await pollWorkers();
           } catch (err) {
-            showToast(err.message, true);
+            showToast(err.message);
           }
         });
-      }
+      });
 
       card.querySelector('[data-act="pool"]').addEventListener("click", async () => {
         try {
@@ -776,7 +790,10 @@
 
       card.querySelector('[data-act="logs"]').addEventListener("click", () => {
         if (state.expandedLogs.has(w.id)) state.expandedLogs.delete(w.id);
-        else state.expandedLogs.add(w.id);
+        else {
+          state.expandedLogs.add(w.id);
+          if (!w.logs?.length) void pollWorkers();
+        }
         renderWorkers();
       });
 
@@ -797,8 +814,19 @@
         });
       }
 
-      container.appendChild(card);
+      next.push(card);
     }
+    for (const [index, card] of next.entries()) {
+      const current = container.children[index];
+      if (card === current) continue;
+      const oldLog = existing.get(card.dataset.workerId)?.querySelector(".log-box");
+      const scroll = oldLog?.scrollTop;
+      if (current?.dataset.workerId === card.dataset.workerId) current.replaceWith(card);
+      else container.insertBefore(card, current || null);
+      const log = card.querySelector(".log-box");
+      if (log && scroll != null) log.scrollTop = scroll;
+    }
+    while (container.children.length > next.length) container.lastElementChild.remove();
   }
 
   async function probeWorkerMonitor(workerId) {
@@ -849,7 +877,7 @@
         <td><strong>${inst.accelerator}</strong></td>
         <td>${inst.machine_shape}</td>
         <td>${badge}</td>
-        <td>${timePrefix} ${fmtDuration(elapsed)}</td>
+        <td>${timePrefix} <span data-started-at="${Number(inst.started_at)}">${fmtDuration(elapsed)}</span></td>
       `;
       tbody.appendChild(tr);
     }
@@ -1021,8 +1049,12 @@
   }
 
   async function pollWorkers() {
+    const version = ++state.pollVersion;
+    state.polling = true;
     try {
-      const res = await api("/api/workers");
+      const ids = [...state.expandedLogs].join(",");
+      const res = await api(`/api/workers?log_workers=${encodeURIComponent(ids)}`);
+      if (version !== state.pollVersion) return;
       const hadBusy = state.workers.some((w) => w.busy);
       state.workers = res.workers;
       state.pool = res.pool;
@@ -1040,6 +1072,8 @@
       }
     } catch {
       // ignore transient error
+    } finally {
+      if (version === state.pollVersion) state.polling = false;
     }
   }
 
@@ -1106,6 +1140,8 @@
   }
 
   function showAuthGate(errMsg = "") {
+    state.pollVersion++;
+    state.polling = false;
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -1160,7 +1196,9 @@
       $("sampleMeta").textContent = "请点击左侧「+ 添加」授权 Google 账号";
     }
     if (!state.pollTimer) {
-      state.pollTimer = setInterval(pollWorkers, 2500);
+      state.pollTimer = setInterval(() => {
+        if (!document.hidden && !state.polling) void pollWorkers();
+      }, 2500);
     }
   }
 
@@ -1667,16 +1705,25 @@
 
     let leaseTargetWorker = null;
     let leaseDurationHours = 3;
+    let leaseSubmitting = false;
 
     function closeLeaseModal() {
+      if (leaseSubmitting) return;
       $("leaseModal").classList.add("hidden");
+      $("leaseDeliveryBox").value = "";
+      $("leaseOpenShareLink").removeAttribute("href");
       leaseTargetWorker = null;
     }
 
     window.openLeaseModal = function openLeaseModal(w) {
       leaseTargetWorker = w;
       const isSsh = w.engine === "ssh";
-      $("leaseModalTitle").textContent = isSsh ? "一键分配 SSH 独立开发机" : "一键分配独占推理 API";
+      const shared = !isSsh && w.active_leases?.length > 0;
+      $("leaseExclusiveChk").checked = !shared;
+      $("leaseExclusiveChk").disabled = isSsh || shared;
+      $("leaseAllowStopChk").checked = !shared;
+      $("leaseAutoStopChk").checked = !shared && leaseDurationHours > 0;
+      $("leaseModalTitle").textContent = isSsh ? "一键分配 SSH 独立开发机" : "一键分配推理 API";
       $("leaseTargetSummary").textContent = `目标实例：${w.actual_gpu || w.requested_gpu} · ${w.id} · ${w.model_alias || w.engine}`;
       $("leaseSshPubkeyWrap").classList.toggle("hidden", !isSsh);
       $("leasePubkeyInput").value = "";
@@ -1689,12 +1736,18 @@
       $("leaseAssigneeInput").select();
     };
 
+    $("leaseExclusiveChk").addEventListener("change", () => {
+      const exclusive = $("leaseExclusiveChk").checked;
+      $("leaseAllowStopChk").checked = exclusive;
+      $("leaseAutoStopChk").checked = exclusive && leaseDurationHours > 0;
+    });
+
     $("leaseDurPills").querySelectorAll("[data-hours]").forEach((btn) => {
       btn.addEventListener("click", () => {
         leaseDurationHours = Number(btn.getAttribute("data-hours") || 0);
         $("leaseDurPills").querySelectorAll("[data-hours]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        $("leaseAutoStopChk").checked = leaseDurationHours > 0;
+        $("leaseAutoStopChk").checked = $("leaseExclusiveChk").checked && leaseDurationHours > 0;
       });
     });
 
@@ -1719,11 +1772,13 @@
     });
 
     $("confirmLeaseBtn").addEventListener("click", async () => {
-      if (!leaseTargetWorker) return;
+      if (!leaseTargetWorker || leaseSubmitting) return;
       const w = leaseTargetWorker;
       const assignee = $("leaseAssigneeInput").value.trim() || "组员A";
       const isSsh = w.engine === "ssh";
       const pubkey = isSsh ? $("leasePubkeyInput").value.trim() : "";
+      const duration = leaseDurationHours;
+      leaseSubmitting = true;
       $("confirmLeaseBtn").disabled = true;
       $("leaseErrorBox").classList.add("hidden");
       try {
@@ -1732,15 +1787,15 @@
           body: JSON.stringify({
             assignee_name: assignee,
             lease_type: isSsh ? "ssh" : "api",
-            duration_hours: leaseDurationHours,
+            duration_hours: duration,
             exclusive: $("leaseExclusiveChk").checked,
             allow_stop: $("leaseAllowStopChk").checked,
-            auto_stop_on_expire: leaseDurationHours > 0 && $("leaseAutoStopChk").checked,
+            auto_stop_on_expire: duration > 0 && $("leaseAutoStopChk").checked,
             ssh_pubkey: pubkey,
           }),
         });
         const c = res.credentials || {};
-        const durText = leaseDurationHours > 0 ? `${leaseDurationHours} 小时独占` : "长期有效";
+        const durText = duration > 0 ? `${duration} 小时` : "长期有效";
         const lines = isSsh
           ? [
               `【专属 GPU 开发机 · ${w.actual_gpu || w.requested_gpu}（${durText}）】`,
@@ -1751,7 +1806,7 @@
               `专属状态页：${c.share_url}`,
             ]
           : [
-              `【专属 GPU API · ${w.actual_gpu || w.requested_gpu}（${durText}）】`,
+              `【${res.lease.exclusive ? "独占" : "共享"} GPU API · ${w.actual_gpu || w.requested_gpu}（${durText}）】`,
               `成员：${assignee}`,
               `Base URL：${c.api_base_url}`,
               `API Key：${c.api_key}`,
@@ -1763,23 +1818,31 @@
         $("leaseOpenShareLink").href = c.share_url || "#";
         $("leaseFormStep").classList.add("hidden");
         $("leaseResultStep").classList.remove("hidden");
+        leaseSubmitting = false;
         try {
           await navigator.clipboard.writeText(delivery);
           showToast("已一键分配并复制交付信息到剪贴板");
         } catch {
           showToast("已一键分配，请点击下方按钮复制交付信息");
         }
-        await refreshState();
+        await pollWorkers();
       } catch (err) {
+        leaseSubmitting = false;
         $("leaseErrorBox").textContent = err.message || "分配失败";
         $("leaseErrorBox").classList.remove("hidden");
         $("confirmLeaseBtn").disabled = false;
       }
     });
 
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.pollTimer && !state.polling) void pollWorkers();
+    });
     state.clockTimer = setInterval(() => {
-      if (state.snapshot?.instances?.length) renderInstances();
-      if (state.workers.some((w) => w.phase === "ready")) renderWorkers();
+      if (document.hidden) return;
+      const now = Math.floor(Date.now() / 1000);
+      for (const el of document.querySelectorAll("[data-started-at]")) {
+        el.textContent = fmtDuration(Math.max(0, now - Number(el.dataset.startedAt)));
+      }
     }, 1000);
   }
 

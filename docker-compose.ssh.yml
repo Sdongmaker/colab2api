@@ -1,0 +1,5 @@
+# Optional SSH lease ports. Set SSH_BIND_IP to a reachable private interface when needed.
+services:
+  colab2api:
+    ports:
+      - "${SSH_BIND_IP:-127.0.0.1}:22100-22199:22100-22199"

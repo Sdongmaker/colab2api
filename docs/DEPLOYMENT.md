@@ -78,6 +78,12 @@ curl -i http://127.0.0.1:38541/v1/models
 
 ---
 
+### Optional SSH lease ports
+
+For SSH workers, run `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d` and keep both file arguments for subsequent updates. The overlay maps ports 22100–22199 one to one, bound only to loopback by default. For remote clients set `SSH_BIND_IP` in `.env` to a reachable private interface and verify the hostname in the generated SSH command. Skip the overlay if these ports are already mapped.
+
+`COLAB_MODEL_ALIAS` supplies the initial model alias. A model profile saved in the panel takes precedence. Running workers keep their original profile.
+
 ## 4. Security Hardening
 
 ### Access Key Auth

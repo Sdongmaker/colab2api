@@ -7,6 +7,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .config import MODEL_ALIAS
 from .db import PanelDatabase
 
 MODEL_SETTING_KEY = "default_model_config"
@@ -24,7 +25,7 @@ SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/-]{0,120}$")
 class ModelProfile:
     preset_id: str = "qwen4-ja-fixed"
     engine: str = "llama_cpp"  # llama_cpp | laya
-    alias: str = "qwen4-ja-fixed"
+    alias: str = MODEL_ALIAS
     repo: str = "soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF"
     filename: str = "Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf"
     revision: str = "2f5b36ccd9a25adb785059b2128309831f3fb795"
@@ -335,17 +336,20 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
 class ModelConfigStore:
     """Loads & persists the active default model profile used for newly launched GPUs."""
 
-    def __init__(self, db: PanelDatabase) -> None:
+    def __init__(self, db: PanelDatabase, *, default_alias: str = MODEL_ALIAS) -> None:
         self.db = db
+        if not SAFE_ALIAS_RE.fullmatch(default_alias):
+            raise ValueError("COLAB_MODEL_ALIAS 格式无效，请检查模型别名。")
+        self.default_profile = ModelProfile(alias=default_alias)
 
     def get_profile(self) -> ModelProfile:
         raw = self.db.get_setting(MODEL_SETTING_KEY, "")
         if not raw:
-            return ModelProfile()
+            return self.default_profile
         try:
             return validate_model_profile(json.loads(raw))
         except Exception:
-            return ModelProfile()
+            return self.default_profile
 
     def save_profile(self, patch: dict[str, Any]) -> ModelProfile:
         # If switching to a built-in preset by preset_id without custom repo/filename overrides, hydrate preset defaults.

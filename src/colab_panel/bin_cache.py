@@ -9,6 +9,7 @@ import re
 import tarfile
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 ARCH_RE = re.compile(r"^sm_[0-9]{2,3}$")
@@ -21,6 +22,13 @@ def validate_arch(arch: str) -> str:
     if not ARCH_RE.fullmatch(arch):
         raise ValueError("无效的 CUDA 架构标识（仅支持 sm_XX 格式）。")
     return arch
+
+
+@lru_cache(maxsize=64)
+def _artifact_digest(path: Path, _inode: int, _size: int, _mtime_ns: int) -> str:
+    """Atomic replacements change the cache key, including after a manual restore."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class BinaryCacheManager:
@@ -57,7 +65,8 @@ class BinaryCacheManager:
         path = self.artifact_path(arch)
         if not path.is_file():
             return None
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        stat = path.stat()
+        digest = _artifact_digest(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         return path, digest
 
     def save_artifact(self, arch: str, data: bytes) -> dict[str, object]:
