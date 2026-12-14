@@ -31,6 +31,11 @@ class ModelProfile:
     revision: str = "2f5b36ccd9a25adb785059b2128309831f3fb795"
     size_bytes: int = 33025704448
     sha256: str = "9eecff9fb72e34b2a8980a7ca1ed6bc319de6d4a6b035b55ac392b9c64e3de58"
+    shard2_size_bytes: int = 0
+    shard2_sha256: str = ""
+    lora_file: str = ""
+    lora_size_bytes: int = 0
+    lora_sha256: str = ""
     offload_pattern: str = r"per_layer_token_embd\.weight=CPU"
     reasoning: str = "on"
     reasoning_effort: str = "low"
@@ -41,7 +46,10 @@ class ModelProfile:
         if self.engine in ("laya", "tts", "flashhead"):
             raw = f"{self.engine}:{self.alias}:{self.repo}:{self.laya_models}".encode()
             return f"prepared-{self.engine}-{hashlib.sha256(raw).hexdigest()[:12]}"
-        raw = f"{self.repo}:{self.revision}:{self.filename}".encode()
+        if self.lora_file:
+            raw = f"{self.repo}:{self.revision}:{self.filename}:{self.lora_file}".encode()
+        else:
+            raw = f"{self.repo}:{self.revision}:{self.filename}".encode()
         return f"prepared-7f6ead10-{hashlib.sha256(raw).hexdigest()[:12]}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -49,6 +57,28 @@ class ModelProfile:
 
 
 MODEL_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "preset_id": "qwen4-atomic-q8",
+        "engine": "llama_cpp",
+        "name": "AtomicChat Qwen4-35B-A3B Uncensored (Q8_0 完全体 + v6 Repair · H100)",
+        "alias": "qwen4-35b-a3b-uncensored",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "filename": "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf",
+        "revision": "dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd",
+        "size_bytes": 38232744224,
+        "sha256": "66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98",
+        "shard2_size_bytes": 21760487616,
+        "shard2_sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+        "lora_file": "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+        "lora_size_bytes": 4006208,
+        "lora_sha256": "3b7dcd443e382f838a2e39a8a20d499bee2adf2f1095d1e99e263975618fb1ae",
+        "offload_pattern": r"per_layer_token_embd\.weight=CPU",
+        "reasoning": "on",
+        "reasoning_effort": "low",
+        "laya_models": "",
+        "recommended_gpus": ["H100"],
+        "note": "8-bit Q8_0 完全体双分片（显存 ~35.6 GiB + 内存 ~20.3 GiB PLE）+ v6 Repair LoRA，H100 80GB 可开 1M 上下文",
+    },
     {
         "preset_id": "qwen4-ja-fixed",
         "engine": "llama_cpp",
@@ -277,6 +307,11 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
     revision = str(data.get("revision") or "main").strip()
     size_bytes = int(data.get("size_bytes") or 0)
     sha256 = str(data.get("sha256") or "").strip().lower()
+    shard2_size_bytes = int(data.get("shard2_size_bytes") or 0)
+    shard2_sha256 = str(data.get("shard2_sha256") or "").strip().lower()
+    lora_file = str(data.get("lora_file") or "").strip().lstrip("/")
+    lora_size_bytes = int(data.get("lora_size_bytes") or 0)
+    lora_sha256 = str(data.get("lora_sha256") or "").strip().lower()
     offload_pattern = str(data.get("offload_pattern") or "").strip()
     reasoning = str(data.get("reasoning") or ("off" if engine != "llama_cpp" else "on")).strip().lower()
     reasoning_effort = str(data.get("reasoning_effort") or ("off" if engine != "llama_cpp" else "low")).strip().lower()
@@ -291,12 +326,18 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
             raise ValueError("HuggingFace 仓库格式须为 owner/repo。")
         if not SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
             raise ValueError("模型文件名须为有效的 .gguf 文件路径。")
+        shard_match = re.search(r"-([0-9]{5})-of-([0-9]{5})\.gguf$", filename)
+        if shard_match and (int(shard_match.group(1)) != 1 or int(shard_match.group(2)) < 1):
+            raise ValueError("多分片 GGUF 请填写第 1 个分片文件名（*-00001-of-0000N.gguf），其余分片将自动连带下载。")
+        if lora_file and (not SAFE_FILENAME_RE.fullmatch(lora_file) or ".." in lora_file):
+            raise ValueError("LoRA 文件名须为有效的 .gguf 文件路径或留空。")
         if not SAFE_REV_RE.fullmatch(revision) or ".." in revision:
             raise ValueError("版本/分支名格式无效。")
-        if size_bytes < 0:
+        if size_bytes < 0 or shard2_size_bytes < 0 or lora_size_bytes < 0:
             raise ValueError("模型体积不能为负数。")
-        if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
-            raise ValueError("SHA-256 校验值须为 64 位十六进制字符串或留空。")
+        for label, digest_val in (("SHA-256", sha256), ("分片 2 SHA-256", shard2_sha256), ("LoRA SHA-256", lora_sha256)):
+            if digest_val and not re.fullmatch(r"[0-9a-f]{64}", digest_val):
+                raise ValueError(f"{label} 校验值须为 64 位十六进制字符串或留空。")
         if len(offload_pattern) > 120 or any(ch in offload_pattern for ch in ("\n", "\r", "'", '"', ";", "`", "$")):
             raise ValueError("层卸载规则包含不允许的字符。")
     else:
@@ -306,6 +347,11 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
             raise ValueError("Laya 模型列表格式无效。")
         size_bytes = 0
         sha256 = ""
+        shard2_size_bytes = 0
+        shard2_sha256 = ""
+        lora_file = ""
+        lora_size_bytes = 0
+        lora_sha256 = ""
         offload_pattern = ""
 
     if reasoning not in ALLOWED_REASONING:
@@ -326,6 +372,11 @@ def validate_model_profile(data: dict[str, Any]) -> ModelProfile:
         revision=revision,
         size_bytes=size_bytes,
         sha256=sha256,
+        shard2_size_bytes=shard2_size_bytes,
+        shard2_sha256=shard2_sha256,
+        lora_file=lora_file,
+        lora_size_bytes=lora_size_bytes,
+        lora_sha256=lora_sha256,
         offload_pattern=offload_pattern,
         reasoning=reasoning,
         reasoning_effort=reasoning_effort,

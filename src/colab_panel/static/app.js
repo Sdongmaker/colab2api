@@ -1053,6 +1053,7 @@
       if (document.activeElement !== $("modelAliasInput")) $("modelAliasInput").value = active.alias || "";
       if (document.activeElement !== $("modelRepoInput")) $("modelRepoInput").value = active.repo || "";
       if (document.activeElement !== $("modelFileInput")) $("modelFileInput").value = active.filename || "";
+      if ($("modelLoraInput") && document.activeElement !== $("modelLoraInput")) $("modelLoraInput").value = active.lora_file || "";
       if (document.activeElement !== $("modelOffloadInput")) $("modelOffloadInput").value = active.offload_pattern || "";
     }
     $("modelStatusText").textContent = `当前：${active.alias}`;
@@ -1652,6 +1653,7 @@
         $("modelAliasInput").value = a.alias || "";
         $("modelRepoInput").value = a.repo || "";
         $("modelFileInput").value = a.filename || "";
+        if ($("modelLoraInput")) $("modelLoraInput").value = a.lora_file || "";
         $("modelOffloadInput").value = a.offload_pattern || "";
       }
     });
@@ -1668,10 +1670,15 @@
         payload.alias = $("modelAliasInput").value.trim();
         payload.repo = $("modelRepoInput").value.trim();
         payload.filename = $("modelFileInput").value.trim();
+        payload.lora_file = $("modelLoraInput") ? $("modelLoraInput").value.trim() : "";
         payload.offload_pattern = $("modelOffloadInput").value.trim();
         payload.revision = "main";
         payload.size_bytes = 0;
         payload.sha256 = "";
+        payload.shard2_size_bytes = 0;
+        payload.shard2_sha256 = "";
+        payload.lora_size_bytes = 0;
+        payload.lora_sha256 = "";
       }
       try {
         const res = await api("/api/model", {

@@ -35,6 +35,8 @@ HEARTBEAT_RETRY_COOLDOWN_SECONDS = 60  # short retry cooldown after a transient 
 HEARTBEAT_RECONNECT_CATCHUP_SECONDS = 300  # immediately send catch-up heartbeat on reconnect if >=5m elapsed
 HEARTBEAT_IDLE_SKIP_SECONDS = 75.0  # skip heartbeat right before natural 10m idle release to avoid racing unassign
 DIRECT_TELEMETRY_INTERVAL_SECONDS = 20  # auto-refresh VRAM/load/temp over direct WS tunnel
+ENTITLEMENT_REJECTION_SETTING_KEY = "rejected_account_gpus"
+ENTITLEMENT_REJECTION_TTL_SECONDS = 12 * 3600  # cache hard accelerator entitlement rejections for 12h
 
 FATAL_BOOTSTRAP_MARKERS = (
     "当前运行时没有 NVIDIA GPU",
@@ -72,6 +74,8 @@ def _allocation_failure(output: str) -> str:
     text = output.lower()
     if "503" in text:
         return "capacity"
+    if _is_accelerator_entitlement_rejection(output):
+        return "entitlement"
     if "429" in text or "quota" in text:
         return "quota"
     if any(marker in text for marker in ("401", "403", "invalid_grant", "unauthorized")):
@@ -81,6 +85,14 @@ def _allocation_failure(output: str) -> str:
     if any(marker in text for marker in ("connection", "proxy", "network")):
         return "network"
     return "other"
+
+
+def _is_accelerator_entitlement_rejection(output: str) -> bool:
+    text = output.lower()
+    return (
+        "backend rejected accelerator" in text
+        or "not have quota or entitlement for this accelerator" in text
+    )
 
 
 def _is_fatal_bootstrap_output(output: str) -> bool:
@@ -239,6 +251,49 @@ class RuntimeManager:
 
     def set_on_worker_offline(self, callback: Callable[[str], None] | None) -> None:
         self._on_worker_offline = callback
+
+    def record_gpu_entitlement_rejection(self, account_id: str, gpu: str, *, now: int | None = None) -> None:
+        """Persist a 12h cooldown for (account_id, gpu) when Colab backend hard-rejects the accelerator."""
+        ts = int(time.time()) if now is None else int(now)
+        gpu_key = str(gpu or "").strip().upper()
+        if not account_id or not gpu_key:
+            return
+        with self._lock:
+            raw = self.db.get_setting(ENTITLEMENT_REJECTION_SETTING_KEY, "{}")
+            try:
+                mapping = json.loads(raw) if raw else {}
+            except Exception:
+                mapping = {}
+            if not isinstance(mapping, dict):
+                mapping = {}
+            acct_map = mapping.get(account_id)
+            if not isinstance(acct_map, dict):
+                acct_map = {}
+            acct_map[gpu_key] = ts
+            mapping[account_id] = acct_map
+            self.db.set_setting(ENTITLEMENT_REJECTION_SETTING_KEY, json.dumps(mapping, ensure_ascii=False))
+
+    def is_gpu_rejected_for_account(self, account_id: str, gpu: str, *, now: int | None = None) -> bool:
+        ts = int(time.time()) if now is None else int(now)
+        gpu_key = str(gpu or "").strip().upper()
+        if not account_id or not gpu_key:
+            return False
+        raw = self.db.get_setting(ENTITLEMENT_REJECTION_SETTING_KEY, "")
+        if not raw:
+            return False
+        try:
+            mapping = json.loads(raw)
+        except Exception:
+            return False
+        if not isinstance(mapping, dict):
+            return False
+        acct_map = mapping.get(account_id)
+        if not isinstance(acct_map, dict):
+            return False
+        recorded_at = acct_map.get(gpu_key)
+        if not isinstance(recorded_at, int | float):
+            return False
+        return (ts - int(recorded_at)) < ENTITLEMENT_REJECTION_TTL_SECONDS
 
     def _hydrate_existing_workers(self) -> None:
         """Load persisted workers from SQLite; durable hunting/running tasks are resumed on startup."""
@@ -1298,6 +1353,23 @@ class RuntimeManager:
                     )
                     st.append_log(f"第 {attempt}{cap_str} 次未抢到（{reason[:120]}）。")
 
+                    if _is_accelerator_entitlement_rejection(alloc_out):
+                        self.record_gpu_entitlement_rejection(rec.account_id, rec.requested_gpu)
+                        err_msg = f"当前账号无 {rec.requested_gpu} 机型准入权限（Colab 后端拒绝该加速器），已停止无效重试。"
+                        with self._lock:
+                            st.hunting = False
+                            st.phase = "failed"
+                            st.error = err_msg
+                            st.message = err_msg
+                            st.append_log(err_msg)
+                        self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="failed")
+                        if self._on_worker_offline is not None:
+                            try:
+                                self._on_worker_offline(rec.id)
+                            except Exception:
+                                pass
+                        return
+
                     with self._lock:
                         if st.paused or st.phase == "stopping":
                             continue
@@ -1364,6 +1436,8 @@ class RuntimeManager:
                                 st.append_log(st.message)
                             self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
                             return
+                        if _is_accelerator_entitlement_rejection(alloc_proc.stdout or ""):
+                            self.record_gpu_entitlement_rejection(rec.account_id, rec.requested_gpu)
                         raise RuntimeError(
                             alloc_proc.stdout.strip() or f"申请 {rec.requested_gpu} 失败（退出码 {alloc_proc.returncode}）。"
                         )
@@ -2014,6 +2088,14 @@ class RuntimeManager:
 
             out_lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
             summary = out_lines[-1][:140] if out_lines else "(empty)"
+            tunnel_live = self.tunnel_hub is not None and self.tunnel_hub.is_connected(worker_id)
+            out_lower = out_text.lower()
+            if not tunnel_live and (
+                f"session '{rec.session_name.lower()}' not found" in out_lower
+                or "not found" in summary.lower()
+            ):
+                self.mark_worker_offline(worker_id, f"Colab 会话已释放或断开（{summary}）")
+                return False
             with self._lock:
                 st = self._states.get(worker_id)
                 if st is not None and st.phase == "ready":

@@ -188,6 +188,11 @@ class UpdateModelRequest(BaseModel):
     revision: str | None = None
     size_bytes: int | None = Field(default=None, ge=0)
     sha256: str | None = None
+    shard2_size_bytes: int | None = Field(default=None, ge=0)
+    shard2_sha256: str | None = None
+    lora_file: str | None = None
+    lora_size_bytes: int | None = Field(default=None, ge=0)
+    lora_sha256: str | None = None
     offload_pattern: str | None = None
     reasoning: str | None = None
     reasoning_effort: str | None = None

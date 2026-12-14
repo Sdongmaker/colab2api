@@ -141,3 +141,97 @@ def test_cluster_counts_only_default_engine_and_keeps_account_limit(runtime: Run
         cluster.stop_cluster(cancel_hunts=True, stop_workers=True)
         cancel_hunt.assert_called_once_with(worker["id"])
         stop_worker.assert_not_called()
+
+
+def test_heartbeat_session_not_found_marks_zombie_worker_offline(runtime: RuntimeManager) -> None:
+    runtime.db.create_worker(
+        worker_id="w_zombie",
+        account_id="primary",
+        session_name="ssh-t4-zombie",
+        requested_gpu="T4",
+        engine="ssh",
+    )
+    runtime.mark_worker_ready_for_test("w_zombie")
+    missing_out = "[colab] Session 'ssh-t4-zombie' not found.\n"
+
+    # If direct WS tunnel is still alive, do not falsely evict on transient CLI error.
+    tunnel_mock = Mock()
+    tunnel_mock.is_connected.return_value = True
+    runtime.tunnel_hub = tunnel_mock
+    with patch("colab_panel.runtime.subprocess.run", return_value=subprocess.CompletedProcess([], 1, missing_out)):
+        assert runtime._send_worker_heartbeat("w_zombie") is False
+    assert runtime.get_worker_status("w_zombie")["phase"] == "ready"
+
+    # Once direct WS tunnel is also disconnected, Session not found immediately evicts the zombie worker.
+    tunnel_mock.is_connected.return_value = False
+    with patch("colab_panel.runtime.subprocess.run", return_value=subprocess.CompletedProcess([], 1, missing_out)):
+        assert runtime._send_worker_heartbeat("w_zombie") is False
+    st = runtime.get_worker_status("w_zombie")
+    assert st["phase"] == "offline"
+    rec = runtime.db.get_worker("w_zombie")
+    assert rec is not None and rec.desired_state == "stopped" and rec.last_phase == "offline"
+
+
+def test_accelerator_entitlement_rejection_stops_hunt_and_cluster_skips_or_downgrades(
+    runtime: RuntimeManager,
+) -> None:
+    runtime.db.upsert_account("limited", "limited@example.org", "limited")
+    runtime.db.record_sample("primary", 2500.0, 0.0, 0)
+    runtime.db.record_sample("limited", 160.0, 0.0, 0)
+
+    rejected_msg = (
+        "[colab] Backend rejected accelerator 'H100'. "
+        "You may not have quota or entitlement for this accelerator on your account.\n"
+    )
+    done = threading.Event()
+    orig_run = runtime._run_start_job
+
+    def wrapped_run(*args):
+        try:
+            orig_run(*args)
+        finally:
+            done.set()
+
+    calls = 0
+
+    def fake_cli(cmd: list[str], **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 1, rejected_msg)
+
+    with (
+        patch.object(runtime, "_run_start_job", side_effect=wrapped_run),
+        patch("colab_panel.runtime.subprocess.run", side_effect=fake_cli),
+    ):
+        w = runtime.hunt_worker("limited", gpu="H100", interval_seconds=10)
+        assert done.wait(5)
+
+    # Stopped immediately after 1 attempt instead of infinite retries!
+    assert calls == 1
+    st = runtime.get_worker_status(w["id"])
+    assert st["phase"] == "failed"
+    assert "准入权限" in (st["error"] or "")
+    assert runtime.is_gpu_rejected_for_account("limited", "H100") is True
+    assert runtime.is_gpu_rejected_for_account("limited", "A100") is False
+
+    # ClusterOrchestrator excludes 'limited' when gpu_priority is H100-only, and downgrades it to A100 when A100 is allowed.
+    vault = Mock(spec=CredentialVault)
+    vault.has_grant.return_value = True
+    cluster = ClusterOrchestrator(runtime.db, vault, runtime)
+    cluster.update_config(
+        {"enabled": True, "target_replicas": 4, "gpu_priority": ["H100"], "max_per_account": 2},
+        reconcile_now=False,
+    )
+    assert cluster.status()["eligible_accounts"] == 1
+    with patch("colab_panel.runtime.threading.Thread.start"):
+        launched_h100 = cluster.reconcile_once()
+    assert len(launched_h100) == 2
+    assert all(item["account_id"] == "primary" and item["requested_gpu"] == "H100" for item in launched_h100)
+
+    cluster.update_config({"gpu_priority": ["H100", "A100"]}, reconcile_now=False)
+    assert cluster.status()["eligible_accounts"] == 2
+    with patch("colab_panel.runtime.threading.Thread.start"):
+        launched_fallback = cluster.reconcile_once()
+    assert len(launched_fallback) == 2
+    assert all(item["account_id"] == "limited" and item["requested_gpu"] == "A100" for item in launched_fallback)
+

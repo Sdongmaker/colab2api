@@ -180,16 +180,24 @@ class ClusterOrchestrator:
         result["stopping_workers"] = stopped
         return result
 
-    def _pick_gpu_for_account(self, cfg: ClusterConfig, balance: float | None) -> str | None:
-        primary = cfg.gpu_priority[0]
-        if balance is None or balance >= cfg.min_balance_cu:
-            return primary
-        # Low/zero balance account: only use free-tier GPU if explicitly listed in priority.
-        if "T4" in cfg.gpu_priority:
-            return "T4"
-        if primary not in PAID_GPUS:
-            return primary
-        return None
+    def _allowed_gpus_for_account(
+        self, cfg: ClusterConfig, balance: float | None, account_id: str = ""
+    ) -> list[str]:
+        low_balance = balance is not None and balance < cfg.min_balance_cu
+        allowed: list[str] = []
+        for g in cfg.gpu_priority:
+            if low_balance and g in PAID_GPUS:
+                continue
+            if account_id and self.runtime.is_gpu_rejected_for_account(account_id, g):
+                continue
+            allowed.append(g)
+        return allowed
+
+    def _pick_gpu_for_account(
+        self, cfg: ClusterConfig, balance: float | None, account_id: str = ""
+    ) -> str | None:
+        allowed = self._allowed_gpus_for_account(cfg, balance, account_id)
+        return allowed[0] if allowed else None
 
     def reconcile_once(self) -> list[dict[str, Any]]:
         """Run one reconcile cycle: launch staggered cross-account hunts up to target_replicas."""
@@ -220,14 +228,16 @@ class ClusterOrchestrator:
 
             # Build candidate list with balance & capacity.
             candidates: list[tuple[str, float | None, str]] = []
+            bal_by_account: dict[str, float | None] = {}
             for acc in accounts:
                 if not self.vault.has_grant(acc.id):
                     continue
                 sample = latest_samples.get(acc.id)
                 bal = float(sample.balance) if sample is not None else None
-                gpu = self._pick_gpu_for_account(cfg, bal)
+                gpu = self._pick_gpu_for_account(cfg, bal, acc.id)
                 if gpu is None:
                     continue
+                bal_by_account[acc.id] = bal
                 candidates.append((acc.id, bal, gpu))
 
             launched: list[dict[str, Any]] = []
@@ -243,9 +253,10 @@ class ClusterOrchestrator:
                 eligible.sort()
                 _, _, chosen_aid, chosen_gpu = eligible[0]
 
-                # Rotate through gpu_priority if multiple paid GPUs are listed and we launch several slots.
-                if len(cfg.gpu_priority) > 1 and chosen_gpu != "T4":
-                    paid_choices = [g for g in cfg.gpu_priority if g in PAID_GPUS]
+                # Rotate through account-allowed paid GPUs if multiple are listed and we launch several slots.
+                acct_gpus = self._allowed_gpus_for_account(cfg, bal_by_account.get(chosen_aid), chosen_aid)
+                if len(acct_gpus) > 1 and chosen_gpu != "T4":
+                    paid_choices = [g for g in acct_gpus if g in PAID_GPUS]
                     if paid_choices:
                         chosen_gpu = paid_choices[(len(active_in_pool) + idx) % len(paid_choices)]
 
@@ -295,7 +306,7 @@ class ClusterOrchestrator:
                     continue
                 sample = latest_samples.get(acc.id)
                 bal = float(sample.balance) if sample is not None else None
-                if self._pick_gpu_for_account(cfg, bal) is not None:
+                if self._pick_gpu_for_account(cfg, bal, acc.id) is not None:
                     eligible_accounts += 1
 
             return {

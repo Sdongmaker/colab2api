@@ -555,7 +555,7 @@ with qwen_idle.activity():
     print("COLABPANEL_REPLY " + json.dumps({{"reply": f"SoulX-FlashHead ({{_h.get('model_type')}}) 渲染服务就绪"}}, ensure_ascii=False), flush=True)
 
 if {tunnel_url!r} and {tunnel_token!r}:
-    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=local_bases)
+    _tunnel_ok = start_direct_tunnel_agent({tunnel_url!r}, {tunnel_token!r}, parallel={parallel!r}, gpu_name=hardware, local_bases=[local_base])
     print("COLABPANEL_TUNNEL " + ("connected" if _tunnel_ok else "pending"), flush=True)
 print("COLABPANEL_STAGE ready", flush=True)
 {monitor_inline}
