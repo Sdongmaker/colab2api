@@ -157,6 +157,26 @@ def build_ingest_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
     return cmd
 
 
+def _has_audio_stream(source: str, ffmpeg_bin: str = "ffmpeg") -> bool:
+    """Probe local files with ffprobe to avoid applying -af adelay to video-only clips."""
+    if not source or not Path(source).is_file():
+        return True  # Assume live RTMP/RTSP/device inputs carry audio unless --no-audio is passed.
+    ffprobe = shutil.which("ffprobe") or str(Path(ffmpeg_bin).with_name("ffprobe" + Path(ffmpeg_bin).suffix))
+    if not shutil.which(ffprobe) and not Path(ffprobe).is_file():
+        return False
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", source],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return "audio" in (res.stdout or "")
+    except Exception:
+        return False
+
+
 def build_output_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
     cmd = [
         cfg.ffmpeg_bin,
@@ -169,7 +189,7 @@ def build_output_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
         "-i", "pipe:0",
     ]
     audio_src = "" if cfg.no_audio else (cfg.audio_input or cfg.input_source)
-    has_audio = bool(audio_src) and not (cfg.benchmark and not cfg.input_source)
+    has_audio = bool(audio_src) and not (cfg.benchmark and not cfg.input_source) and _has_audio_stream(audio_src, cfg.ffmpeg_bin)
     if has_audio:
         if cfg.input_format and not cfg.audio_input:
             cmd.extend(["-f", cfg.input_format])
@@ -179,6 +199,8 @@ def build_output_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
         if delay_ms > 0:
             cmd.extend(["-af", f"adelay={delay_ms}|{delay_ms}"])
         cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
+        if Path(cfg.input_source).is_file():
+            cmd.append("-shortest")
     else:
         cmd.extend(["-map", "0:v:0", "-an"])
 
@@ -313,8 +335,11 @@ async def run_bridge(cfg: BridgeConfig) -> dict[str, Any]:
                 nonlocal session_id
                 pending_meta: dict[str, Any] | None = None
                 while True:
+                    if ingest_done.is_set() and stats.sent_frames > 0 and (stats.recv_frames + stats.dropped_frames) >= stats.sent_frames:
+                        break
+                    wait_s = 2.5 if ingest_done.is_set() else 15.0
                     try:
-                        msg = await asyncio.wait_for(ws.recv(), timeout=15.0)
+                        msg = await asyncio.wait_for(ws.recv(), timeout=wait_s)
                     except TimeoutError:
                         if ingest_done.is_set():
                             break
@@ -386,19 +411,25 @@ async def run_bridge(cfg: BridgeConfig) -> dict[str, Any]:
     finally:
         if ctrl is not None:
             ctrl.shutdown()
-        for proc in (ingest_proc, out_proc):
-            if proc is None:
-                continue
+        if out_proc is not None:
             try:
-                if proc.stdin:
-                    proc.stdin.close()
-                proc.terminate()
-                proc.wait(timeout=5)
+                if out_proc.stdin:
+                    out_proc.stdin.close()
+                out_proc.wait(timeout=10)
             except Exception:
                 try:
-                    proc.kill()
+                    out_proc.terminate()
+                    out_proc.wait(timeout=3)
                 except Exception:
-                    pass
+                    out_proc.kill()
+        try:
+            ingest_proc.terminate()
+            ingest_proc.wait(timeout=5)
+        except Exception:
+            try:
+                ingest_proc.kill()
+            except Exception:
+                pass
 
     final = stats.summary()
     print(f"[JoyAI][FINAL] {json.dumps(final, ensure_ascii=False)}", flush=True)
