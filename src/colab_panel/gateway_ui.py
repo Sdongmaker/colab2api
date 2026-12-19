@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .app import PanelServices
 
 
-_SERVICES = {"llama_cpp": "chat", "laya": "laya", "tts": "tts", "flashhead": "avatar"}
+_SERVICES = {"llama_cpp": "chat", "laya": "laya", "tts": "tts", "flashhead": "avatar", "joyai": "v2v"}
 _PRESETS = {p["alias"]: p["engine"] for p in MODEL_PRESETS}
 _STARTING = {"hunting", "allocating", "preparing", "loading", "reconnecting"}
 
@@ -56,7 +56,7 @@ def model_availability(svc: PanelServices, panel_state: dict[str, Any]) -> list[
 
     def connected(alias: str | None, engine: str | None) -> list[dict[str, Any]]:
         matches = candidates(alias, engine)
-        if engine in ("tts", "flashhead"):
+        if engine in ("tts", "flashhead", "joyai"):
             matches = [w for w in matches if w.get("transport") == "direct_ws"]
         return matches
 
@@ -121,7 +121,7 @@ def model_availability(svc: PanelServices, panel_state: dict[str, Any]) -> list[
                 "routed": routed,
                 "notes": notes,
                 "supports_tts": engine == "flashhead" and has_tts,
-                "can_test": status in ("available", "busy"),
+                "can_test": status in ("available", "busy") and engine != "joyai",
             }
         )
     return result

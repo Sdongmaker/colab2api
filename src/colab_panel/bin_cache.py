@@ -12,7 +12,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-ARCH_RE = re.compile(r"^sm_[0-9]{2,3}$")
+ARCH_RE = re.compile(r"^(?:joyai_)?sm_[0-9]{2,3}$")
 MAX_ARTIFACT_BYTES = 160 * 1024 * 1024  # 160 MiB safety cap
 LLAMA_TAG = "b13019"
 TOKEN_TTL_SECONDS = 1800  # 30 minutes
@@ -20,7 +20,7 @@ TOKEN_TTL_SECONDS = 1800  # 30 minutes
 
 def validate_arch(arch: str) -> str:
     if not ARCH_RE.fullmatch(arch):
-        raise ValueError("无效的 CUDA 架构标识（仅支持 sm_XX 格式）。")
+        raise ValueError("无效的 CUDA 架构标识（仅支持 sm_XX 或 joyai_sm_XX 格式）。")
     return arch
 
 
@@ -59,6 +59,8 @@ class BinaryCacheManager:
 
     def artifact_path(self, arch: str) -> Path:
         validate_arch(arch)
+        if arch.startswith("joyai_"):
+            return self.cache_dir / f"{arch}.tar.gz"
         return self.cache_dir / f"llama-{LLAMA_TAG}-{arch}.tar.gz"
 
     def get_artifact(self, arch: str) -> tuple[Path, str] | None:
@@ -74,18 +76,25 @@ class BinaryCacheManager:
         if not data or len(data) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"缓存包体积无效（上限 {MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB）。")
 
-        # Validate gzip tarball integrity and confirm it contains llama-server without path traversal.
+        # Validate gzip tarball integrity and confirm expected artifact without path traversal.
+        is_joyai = arch.startswith("joyai_")
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
                 names = tf.getnames()
-                has_server = False
+                has_expected = False
                 for member in tf.getmembers():
                     if member.name.startswith("/") or ".." in Path(member.name).parts:
                         raise ValueError("压缩包包含非法路径。")
-                    if Path(member.name).name == "llama-server" and member.isfile():
-                        has_server = True
-                if not has_server:
-                    raise ValueError("压缩包中缺少 llama-server 可执行文件。")
+                    fname = Path(member.name).name
+                    if member.isfile():
+                        if is_joyai and fname.startswith("joyomni_ops") and fname.endswith(".whl"):
+                            has_expected = True
+                        elif not is_joyai and fname == "llama-server":
+                            has_expected = True
+                if not has_expected:
+                    raise ValueError(
+                        "压缩包中缺少 joyomni_ops*.whl 文件。" if is_joyai else "压缩包中缺少 llama-server 可执行文件。"
+                    )
         except tarfile.TarError as exc:
             raise ValueError("上传的不是有效的 tar.gz 压缩包。") from exc
 
@@ -112,6 +121,8 @@ class BinaryCacheManager:
         if not self.cache_dir.is_dir():
             return []
         items: list[dict[str, object]] = []
-        for path in sorted(self.cache_dir.glob(f"llama-{LLAMA_TAG}-sm_*.tar.gz")):
+        for path in sorted(
+            [*self.cache_dir.glob(f"llama-{LLAMA_TAG}-sm_*.tar.gz"), *self.cache_dir.glob("joyai_sm_*.tar.gz")]
+        ):
             items.append({"filename": path.name, "size_bytes": path.stat().st_size})
         return items

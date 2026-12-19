@@ -15,10 +15,10 @@ SAFE_ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$")
 SAFE_REPO_RE = re.compile(r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
 SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._/-]+\.gguf$")
 SAFE_REV_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,80}$")
-ALLOWED_ENGINES = ("llama_cpp", "laya", "tts", "flashhead", "ssh")
+ALLOWED_ENGINES = ("llama_cpp", "laya", "tts", "flashhead", "joyai", "ssh")
 ALLOWED_REASONING = ("on", "off")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off")
-SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/-]{0,120}$")
+SAFE_LAYA_MODELS_RE = re.compile(r"^[a-zA-Z0-9._,:/@=-]{0,120}$")
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,7 @@ class ModelProfile:
 
     @property
     def cache_marker(self) -> str:
-        if self.engine in ("laya", "tts", "flashhead"):
+        if self.engine in ("laya", "tts", "flashhead", "joyai"):
             raw = f"{self.engine}:{self.alias}:{self.repo}:{self.laya_models}".encode()
             return f"prepared-{self.engine}-{hashlib.sha256(raw).hexdigest()[:12]}"
         if self.lora_file:
@@ -216,6 +216,40 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "note": "SoulX-FlashHead 1.3B Lite（LTX VAE 蒸馏版，90+ FPS 超低延迟，单卡可驱动多路直播流）",
     },
     {
+        "preset_id": "joyai-v2v-480p",
+        "engine": "joyai",
+        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (480p 竖屏 24FPS · H100)",
+        "alias": "joyai-v2v-480p",
+        "repo": "jdopensource/JoyAI-Video-Edit",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "480x840@24,pe=none",
+        "recommended_gpus": ["H100"],
+        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时流式换装/换人/换背景（竖屏 480×840 @ 24 FPS，关闭本地 27B PE，H100 80GB 零抖动稳态）",
+    },
+    {
+        "preset_id": "joyai-v2v-720p",
+        "engine": "joyai",
+        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (720p 竖屏 20FPS · H100 高清)",
+        "alias": "joyai-v2v-720p",
+        "repo": "jdopensource/JoyAI-Video-Edit",
+        "filename": "",
+        "revision": "main",
+        "size_bytes": 0,
+        "sha256": "",
+        "offload_pattern": "",
+        "reasoning": "off",
+        "reasoning_effort": "off",
+        "laya_models": "720x1248@20,pe=none",
+        "recommended_gpus": ["H100"],
+        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时高清流式编辑（竖屏 720×1248 @ 20 FPS，稳态显存 ~46.5 GiB，H100 80GB 专属）",
+    },
+    {
         "preset_id": "ssh-dev",
         "engine": "ssh",
         "name": "SSH 独立开发机 (独占 GPU · 支持 VS Code Remote-SSH)",
@@ -287,6 +321,8 @@ def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
         return 6 if g in ("A100", "H100") else 4
     if eng == "flashhead":
         return 2 if g == "H100" else 1
+    if eng == "joyai":
+        return 1
     if eng == "ssh":
         return 1
     if g == "H100":

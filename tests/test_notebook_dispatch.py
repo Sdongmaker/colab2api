@@ -55,6 +55,7 @@ def test_bootstrap_dispatch_for_every_preset(preset: dict) -> None:
         "laya": notebook.build_laya_bootstrap_script,
         "tts": notebook.build_tts_bootstrap_script,
         "flashhead": notebook.build_flashhead_bootstrap_script,
+        "joyai": notebook.build_joyai_bootstrap_script,
         "ssh": notebook.build_ssh_bootstrap_script,
     }[profile.engine]
     shared = {
@@ -72,8 +73,17 @@ def test_bootstrap_dispatch_for_every_preset(preset: dict) -> None:
         "bin_cache_token": "example",
         "verify_mode": "strict",
     }
+    joyai_options = {
+        "bin_cache_url": "https://example.invalid/cache",
+        "bin_cache_token": "example",
+    }
     program = notebook.build_remote_bootstrap_script(**shared, **llama_options)
-    expected = builder(**shared, **llama_options) if profile.engine == "llama_cpp" else builder(**shared)
+    if profile.engine == "llama_cpp":
+        expected = builder(**shared, **llama_options)
+    elif profile.engine == "joyai":
+        expected = builder(**shared, **joyai_options)
+    else:
+        expected = builder(**shared)
     assert program == expected
     assert notebook.IDLE_GUARD_PY in program
     assert notebook.DIRECT_TUNNEL_AGENT_PY in program

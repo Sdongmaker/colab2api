@@ -981,7 +981,7 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "ssh": "ssh"}
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "joyai": "v2v", "ssh": "ssh"}
         prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
 
@@ -1048,7 +1048,7 @@ class RuntimeManager:
 
         short = secrets.token_hex(4)
         worker_id = f"w_{short}"
-        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "ssh": "ssh"}
+        prefix_map = {"laya": "laya", "tts": "tts", "flashhead": "avatar", "joyai": "v2v", "ssh": "ssh"}
         prefix = prefix_map.get(profile.engine, "qwen4")
         session_name = f"{prefix}-{gpu.lower()}-{short}"
         rec = self.db.create_worker(
@@ -1541,6 +1541,7 @@ class RuntimeManager:
                                     "laya": "正在安装并初始化 Laya 决策引擎…",
                                     "tts": "正在安装并初始化 VoxCPM2 语音克隆引擎…",
                                     "flashhead": "正在拉取并初始化 SoulX-FlashHead 实时口型渲染引擎…",
+                                    "joyai": "正在拉取并初始化 JoyAI-Video-Edit 实时换装/换背景引擎（编译 FP8 算子与权重下载）…",
                                 }
                                 st.message = stage_msgs.get(worker_profile.engine, "正在编译 llama.cpp 并下载/校验模型权重…")
                                 st.append_log(st.message)

@@ -663,7 +663,7 @@
       const badgeClass =
         w.engine === "ssh"
           ? "pill-ok"
-          : w.engine === "flashhead"
+          : w.engine === "flashhead" || w.engine === "joyai"
           ? "pill-ok"
           : w.engine === "tts"
           ? "pill-warn"
@@ -703,6 +703,7 @@
             ${canCancelHunt ? `<button class="btn btn-xs btn-danger" data-act="cancel-hunt" type="button">取消抢卡</button>` : ""}
             ${w.phase === "ready" && !hasExclusive ? `<button class="btn btn-xs btn-secondary" data-act="lease" type="button">分配成员</button>` : ""}
             ${leases.map((item) => `<button class="btn btn-xs btn-danger" data-act="revoke-lease" type="button">收回${leases.length > 1 ? " · " + member(item) : "租约"}</button>`).join("")}
+            ${w.phase === "ready" && w.engine === "joyai" ? `<a class="btn btn-xs btn-primary" href="/v1/v2v/${encodeURIComponent(w.id)}/" target="_blank" rel="noopener">V2V 控制台</a>` : ""}
             ${w.phase === "ready" ? `<button class="btn btn-xs btn-secondary" data-act="monitor" type="button" ${canMonitor ? "" : "disabled"}>${state.monitoringBusy.has(w.id) ? "采集中…" : "刷新监控"}</button>` : ""}
             ${canRestart ? `<button class="btn btn-xs btn-primary" data-act="restart" type="button">重连/启动</button>` : ""}
             ${canStop ? `<button class="btn btn-xs btn-danger" data-act="stop" type="button">停止</button>` : ""}

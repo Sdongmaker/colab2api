@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""OBS / RTMP / Camera real-time streaming & audio-delay sync bridge for JoyAI-Video-Edit via Colab2API.
+
+Architecture:
+  [OBS / RTMP / Camera / MP4]
+     ├── Video frames (FFmpeg -> MJPEG @ WxH FPS) ──► WS /v1/v2v/auto/ws (H100 JoyAI v1.1)
+     │                                                        │ edited JPEG frames + t_capture_ms
+     └── Audio track ──► FFmpeg adelay (Audio Sync Delay) ────┴──► FFmpeg H.264/AAC -> RTMP / FLV / MP4
+
+Live prompt / reference-image hot-swap:
+  curl -X POST http://127.0.0.1:8099/prompt \
+       -H "Content-Type: application/json" \
+       -d '{"prompt": "把主播的衣服换成红色汉服，背景换成赛博朋克夜景"}'
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+PRESETS: dict[str, tuple[int, int, int]] = {
+    "480p-v": (480, 840, 24),
+    "480p-h": (840, 480, 24),
+    "720p-v": (720, 1248, 20),
+    "720p-h": (1248, 720, 20),
+}
+
+
+@dataclass
+class BridgeConfig:
+    ws_url: str
+    token: str = ""
+    input_source: str = ""
+    input_format: str = ""
+    output_target: str = ""
+    width: int = 480
+    height: int = 840
+    fps: int = 24
+    prompt: str = "Transform the background into a warm modern studio."
+    ref_image_path: str = ""
+    audio_input: str = ""
+    audio_delay_ms: int = 950
+    no_audio: bool = False
+    output_quality: int = 85
+    kv_reset_frames: int = 0
+    use_pe: bool = False
+    detection_mode: str = "off"
+    control_port: int = 8099
+    benchmark: bool = False
+    benchmark_frames: int = 96
+    ffmpeg_bin: str = "ffmpeg"
+
+
+@dataclass
+class LatencyStats:
+    sent_frames: int = 0
+    recv_frames: int = 0
+    dropped_frames: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+    first_frame_at: float | None = None
+    rtt_ms_window: deque[float] = field(default_factory=lambda: deque(maxlen=240))
+    server_elapsed_window: deque[float] = field(default_factory=lambda: deque(maxlen=60))
+
+    def record_frame(self, t_capture_ms: float | None, server_elapsed: float | None = None) -> None:
+        now = time.monotonic()
+        if self.first_frame_at is None:
+            self.first_frame_at = now
+        self.recv_frames += 1
+        if t_capture_ms is not None:
+            rtt = max(0.0, time.time() * 1000.0 - float(t_capture_ms))
+            if rtt < 30_000.0:
+                self.rtt_ms_window.append(rtt)
+        if server_elapsed is not None and server_elapsed > 0:
+            self.server_elapsed_window.append(float(server_elapsed))
+
+    def summary(self) -> dict[str, Any]:
+        elapsed = max(0.001, time.monotonic() - (self.first_frame_at or self.started_at))
+        fps = self.recv_frames / elapsed if self.recv_frames > 1 else 0.0
+        rtts = sorted(self.rtt_ms_window)
+        p50 = statistics.median(rtts) if rtts else None
+        p95 = rtts[min(len(rtts) - 1, int(len(rtts) * 0.95))] if rtts else None
+        rec_audio_delay = int(round(p50)) if p50 is not None else None
+        return {
+            "sent_frames": self.sent_frames,
+            "recv_frames": self.recv_frames,
+            "dropped_frames": self.dropped_frames,
+            "effective_fps": round(fps, 2),
+            "p50_rtt_ms": round(p50, 1) if p50 is not None else None,
+            "p95_rtt_ms": round(p95, 1) if p95 is not None else None,
+            "recommended_audio_delay_ms": rec_audio_delay,
+        }
+
+
+def encode_ref_image_data_uri(path_str: str) -> str | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到参考图文件：{p}")
+    ext = p.suffix.lower().lstrip(".")
+    mime = "image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def build_start_payload(cfg: BridgeConfig, *, prompt: str | None = None, ref_image_path: str | None = None) -> dict[str, Any]:
+    ref_uri = encode_ref_image_data_uri(cfg.ref_image_path if ref_image_path is None else ref_image_path)
+    payload: dict[str, Any] = {
+        "type": "start",
+        "prompt": cfg.prompt if prompt is None else prompt,
+        "input_codec": "mjpeg",
+        "output_codec": "mjpeg",
+        "output_quality": max(1, min(100, int(cfg.output_quality))),
+        "kv_reset_frames": max(0, int(cfg.kv_reset_frames)),
+        "use_pe": bool(cfg.use_pe),
+        "detection_mode": cfg.detection_mode,
+    }
+    if ref_uri:
+        payload["ref_image"] = ref_uri
+    return payload
+
+
+def build_ingest_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
+    cmd = [cfg.ffmpeg_bin, "-hide_banner", "-loglevel", "warning"]
+    if cfg.benchmark and not cfg.input_source:
+        cmd.extend([
+            "-re",
+            "-f", "lavfi",
+            "-i", f"testsrc2=size={cfg.width}x{cfg.height}:rate={cfg.fps}",
+            "-frames:v", str(max(8, int(cfg.benchmark_frames))),
+        ])
+    else:
+        if cfg.input_format:
+            cmd.extend(["-f", cfg.input_format])
+        if cfg.input_source and Path(cfg.input_source).is_file():
+            cmd.append("-re")
+        cmd.extend(["-i", cfg.input_source])
+        if cfg.benchmark and cfg.benchmark_frames > 0:
+            cmd.extend(["-frames:v", str(int(cfg.benchmark_frames))])
+
+    vf = f"scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,crop={cfg.width}:{cfg.height},fps={cfg.fps}"
+    cmd.extend(["-an", "-vf", vf, "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"])
+    return cmd
+
+
+def build_output_ffmpeg_cmd(cfg: BridgeConfig) -> list[str]:
+    cmd = [
+        cfg.ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-y",
+        "-f", "image2pipe",
+        "-vcodec", "mjpeg",
+        "-framerate", str(cfg.fps),
+        "-i", "pipe:0",
+    ]
+    audio_src = "" if cfg.no_audio else (cfg.audio_input or cfg.input_source)
+    has_audio = bool(audio_src) and not (cfg.benchmark and not cfg.input_source)
+    if has_audio:
+        if cfg.input_format and not cfg.audio_input:
+            cmd.extend(["-f", cfg.input_format])
+        cmd.extend(["-i", audio_src])
+        delay_ms = max(0, int(cfg.audio_delay_ms))
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
+        if delay_ms > 0:
+            cmd.extend(["-af", f"adelay={delay_ms}|{delay_ms}"])
+        cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-an"])
+
+    gop = max(cfg.fps, cfg.fps * 2)
+    cmd.extend([
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-tune", "zerolatency",
+        "-pix_fmt", "yuv420p",
+        "-g", str(gop),
+    ])
+    out = cfg.output_target
+    if out.startswith(("rtmp://", "rtmps://")):
+        cmd.extend(["-f", "flv", out])
+    else:
+        cmd.append(out)
+    return cmd
+
+
+def extract_jpegs(buffer: bytearray) -> list[bytes]:
+    """Extract complete SOI (FFD8) .. EOI (FFD9) JPEG frames from a streaming byte buffer."""
+    frames: list[bytes] = []
+    while True:
+        start = buffer.find(b"\xff\xd8")
+        if start < 0:
+            buffer.clear()
+            break
+        if start > 0:
+            del buffer[:start]
+        end = buffer.find(b"\xff\xd9", 2)
+        if end < 0:
+            break
+        frames.append(bytes(buffer[: end + 2]))
+        del buffer[: end + 2]
+    return frames
+
+
+def _start_control_server(
+    port: int,
+    stats: LatencyStats,
+    loop: asyncio.AbstractEventLoop,
+    prompt_queue: asyncio.Queue[dict[str, Any]],
+    cfg: BridgeConfig,
+) -> ThreadingHTTPServer | None:
+    if port <= 0:
+        return None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, code: int, data: dict[str, Any]) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/stats":
+                self._send_json(200, {"ok": True, "prompt": cfg.prompt, **stats.summary()})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path != "/prompt":
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                new_prompt = str(body.get("prompt") or "").strip()
+                new_ref = body.get("ref_image_path")
+                if not new_prompt:
+                    raise ValueError("prompt 不能为空")
+                payload = build_start_payload(
+                    cfg,
+                    prompt=new_prompt,
+                    ref_image_path=str(new_ref) if new_ref is not None else cfg.ref_image_path,
+                )
+                cfg.prompt = new_prompt
+                if new_ref is not None:
+                    cfg.ref_image_path = str(new_ref)
+                loop.call_soon_threadsafe(prompt_queue.put_nowait, payload)
+                self._send_json(200, {"ok": True, "prompt": new_prompt})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+
+    server = ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
+    threading.Thread(target=server.serve_forever, name="joyai-bridge-ctrl", daemon=True).start()
+    return server
+
+
+async def run_bridge(cfg: BridgeConfig) -> dict[str, Any]:
+    import websockets
+
+    if not shutil.which(cfg.ffmpeg_bin):
+        raise RuntimeError(f"未找到 FFmpeg 可执行文件：{cfg.ffmpeg_bin}，请先安装 FFmpeg 并加入 PATH。")
+
+    stats = LatencyStats()
+    prompt_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    ctrl = _start_control_server(cfg.control_port, stats, loop, prompt_queue, cfg)
+
+    ingest_cmd = build_ingest_ffmpeg_cmd(cfg)
+    ingest_proc = subprocess.Popen(ingest_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_proc: subprocess.Popen[bytes] | None = None
+    if cfg.output_target:
+        out_cmd = build_output_ffmpeg_cmd(cfg)
+        out_proc = subprocess.Popen(out_cmd, stdin=subprocess.PIPE)
+
+    headers: dict[str, str] = {}
+    if cfg.token:
+        headers["Authorization"] = f"Bearer {cfg.token}"
+
+    session_id = ""
+    session_ready = asyncio.Event()
+    ingest_done = asyncio.Event()
+
+    try:
+        async with websockets.connect(
+            cfg.ws_url,
+            additional_headers=headers,
+            max_size=16 * 1024 * 1024,
+            ping_interval=20,
+            ping_timeout=20,
+        ) as ws:
+            await ws.send(json.dumps(build_start_payload(cfg), ensure_ascii=False))
+
+            async def _recv_loop() -> None:
+                nonlocal session_id
+                pending_meta: dict[str, Any] | None = None
+                while True:
+                    try:
+                        msg = await asyncio.wait_for(ws.recv(), timeout=15.0)
+                    except TimeoutError:
+                        if ingest_done.is_set():
+                            break
+                        continue
+                    except Exception:
+                        break
+                    if isinstance(msg, str):
+                        data = json.loads(msg)
+                        mtype = data.get("type")
+                        if mtype == "started":
+                            session_id = str(data.get("session_id") or "")
+                            session_ready.set()
+                            print(f"[JoyAI] 会话已启动 session_id={session_id}", flush=True)
+                        elif mtype == "output_frame":
+                            pending_meta = data
+                        elif mtype == "flow_drop":
+                            stats.dropped_frames += int(data.get("count") or 0)
+                        elif mtype == "error":
+                            print(f"[JoyAI][ERR] {data.get('message')}", file=sys.stderr, flush=True)
+                    elif isinstance(msg, bytes):
+                        meta = pending_meta or {}
+                        pending_meta = None
+                        stats.record_frame(meta.get("t_capture_ms"), meta.get("server_elapsed"))
+                        if out_proc is not None and out_proc.stdin is not None:
+                            try:
+                                out_proc.stdin.write(msg)
+                                out_proc.stdin.flush()
+                            except BrokenPipeError:
+                                break
+                        if stats.recv_frames % 4 == 0 and session_id:
+                            await ws.send(json.dumps({"type": "ack", "session_id": session_id, "recv": stats.recv_frames}))
+                        if stats.recv_frames % max(1, cfg.fps * 2) == 0:
+                            print(f"[JoyAI][STATS] {json.dumps(stats.summary(), ensure_ascii=False)}", flush=True)
+
+            async def _send_loop() -> None:
+                assert ingest_proc.stdout is not None
+                await asyncio.wait_for(session_ready.wait(), timeout=60.0)
+                buf = bytearray()
+                seq = 0
+                while True:
+                    while not prompt_queue.empty():
+                        new_start = prompt_queue.get_nowait()
+                        await ws.send(json.dumps(new_start, ensure_ascii=False))
+                        print(f"[JoyAI] 已热切换提示词：{new_start.get('prompt')}", flush=True)
+                    chunk = await asyncio.to_thread(ingest_proc.stdout.read, 65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    for jpg in extract_jpegs(buf):
+                        seq += 1
+                        stats.sent_frames = seq
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "frame_meta",
+                                    "session_id": session_id,
+                                    "seq": seq,
+                                    "t_capture_ms": time.time() * 1000.0,
+                                }
+                            )
+                        )
+                        await ws.send(jpg)
+                ingest_done.set()
+
+            recv_task = asyncio.create_task(_recv_loop())
+            send_task = asyncio.create_task(_send_loop())
+            await send_task
+            await asyncio.wait_for(recv_task, timeout=20.0)
+    finally:
+        if ctrl is not None:
+            ctrl.shutdown()
+        for proc in (ingest_proc, out_proc):
+            if proc is None:
+                continue
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    final = stats.summary()
+    print(f"[JoyAI][FINAL] {json.dumps(final, ensure_ascii=False)}", flush=True)
+    return final
+
+
+def parse_args(argv: list[str] | None = None) -> BridgeConfig:
+    p = argparse.ArgumentParser(description="JoyAI-Video-Edit OBS/RTMP 实时推流与音画同步桥接工具")
+    p.add_argument("--ws-url", required=True, help="Colab2API V2V WebSocket 地址，如 ws://192.99.35.111:38542/v1/v2v/auto/ws")
+    p.add_argument("--token", default=os.environ.get("COLAB_CHANNEL_KEY", ""), help="渠道 Key 或面板 Access Key（可设环境变量 COLAB_CHANNEL_KEY）")
+    p.add_argument("--preset", choices=tuple(PRESETS.keys()), default="480p-v", help="分辨率预设：480p-v / 720p-v / 480p-h / 720p-h")
+    p.add_argument("--width", type=int, default=0, help="自定义宽度（覆盖 preset）")
+    p.add_argument("--height", type=int, default=0, help="自定义高度（覆盖 preset）")
+    p.add_argument("--fps", type=int, default=0, help="自定义帧率（覆盖 preset）")
+    p.add_argument("--input", dest="input_source", default="", help="输入源（RTMP/RTSP/本地视频/设备名；--benchmark 模式可留空用合成源）")
+    p.add_argument("--input-format", default="", help="FFmpeg 输入格式（如 dshow / v4l2 / flv）")
+    p.add_argument("--audio-input", default="", help="独立音频输入源（默认复用 --input 的音轨）")
+    p.add_argument("--audio-delay-ms", type=int, default=950, help="音频延迟对齐毫秒数（建议按 --benchmark 实测 P50 RTT 设置）")
+    p.add_argument("--no-audio", action="store_true", help="禁用音频混流（纯视频输出）")
+    p.add_argument("--output", dest="output_target", default="", help="输出目标（如 rtmp://推流地址 或 out.mp4；压测模式可留空）")
+    p.add_argument("--prompt", default="把主播衣服换成现代商务西装，背景换成明亮现代直播间。", help="实时换装/换背景指令")
+    p.add_argument("--ref-image", dest="ref_image_path", default="", help="可选参考图路径（用于 RV2V 参考图换装/换人）")
+    p.add_argument("--quality", type=int, default=85, help="输出 JPEG 质量 1-100（默认 85）")
+    p.add_argument("--kv-reset-frames", type=int, default=0, help="每隔 N 帧自动重置 KV 防长播漂移（0 为关闭，如 7200 ≈ 5分钟@24fps）")
+    p.add_argument("--use-pe", action="store_true", help="启用服务端 Prompt Enhancement（需服务端配置 PE）")
+    p.add_argument("--detection-mode", choices=("off", "face", "full"), default="off", help="在场门控模式：off / face / full")
+    p.add_argument("--control-port", type=int, default=8099, help="本地热切换提示词 HTTP 控制端口（0 关闭）")
+    p.add_argument("--benchmark", action="store_true", help="压测模式：统计实测 FPS、P50/P95 延迟并给出音频对齐建议")
+    p.add_argument("--benchmark-frames", type=int, default=96, help="压测总帧数（默认 96 帧）")
+    p.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg 路径")
+    ns = p.parse_args(argv)
+    pw, ph, pfps = PRESETS[ns.preset]
+    return BridgeConfig(
+        ws_url=ns.ws_url,
+        token=ns.token,
+        input_source=ns.input_source,
+        input_format=ns.input_format,
+        output_target=ns.output_target,
+        width=ns.width or pw,
+        height=ns.height or ph,
+        fps=ns.fps or pfps,
+        prompt=ns.prompt,
+        ref_image_path=ns.ref_image_path,
+        audio_input=ns.audio_input,
+        audio_delay_ms=ns.audio_delay_ms,
+        no_audio=ns.no_audio,
+        output_quality=ns.quality,
+        kv_reset_frames=ns.kv_reset_frames,
+        use_pe=ns.use_pe,
+        detection_mode=ns.detection_mode,
+        control_port=ns.control_port,
+        benchmark=ns.benchmark,
+        benchmark_frames=ns.benchmark_frames,
+        ffmpeg_bin=ns.ffmpeg,
+    )
+
+
+def main() -> None:
+    cfg = parse_args()
+    asyncio.run(run_bridge(cfg))
+
+
+if __name__ == "__main__":
+    main()

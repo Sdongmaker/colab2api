@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import gateway_ui, operations, workflows
+from . import gateway_ui, operations, v2v_proxy, workflows
 from .bin_cache import MAX_ARTIFACT_BYTES, BinaryCacheManager
 from .cluster import ClusterOrchestrator
 from .colab_api import ColabAPIClient
@@ -1575,6 +1575,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             f"「{lease.assignee_name}」已通过专属页面请求释放实例 {lease.worker_id}。",
         )
         return {"ok": True}
+
+    # --- JoyAI-Video-Edit Authenticated HTTP & WebSocket V2V Reverse Proxy ---
+    v2v_proxy.install(app, svc)
 
     # --- Channel-Key Authenticated /v1/* Pass-Through for Remote Clients (e.g. Local Live Streamer) ---
 

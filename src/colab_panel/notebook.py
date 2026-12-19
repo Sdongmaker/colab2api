@@ -8,6 +8,7 @@ from .config import MODEL_ALIAS
 from .model_config import ModelProfile
 from .notebook_common import DIRECT_TUNNEL_AGENT_PY, IDLE_GUARD_PY, build_monitor_script
 from .notebook_flashhead import build_flashhead_bootstrap_script
+from .notebook_joyai import build_joyai_bootstrap_script
 from .notebook_laya import build_laya_bootstrap_script
 from .notebook_llama_cpp import DEPLOY_QWEN4_SH, SESSION_INFERENCE_PY, build_llama_cpp_bootstrap_script
 from .notebook_ssh import build_ssh_bootstrap_script
@@ -22,6 +23,7 @@ __all__ = [
     "SESSION_INFERENCE_PY",
     "build_flashhead_bootstrap_script",
     "build_heartbeat_script",
+    "build_joyai_bootstrap_script",
     "build_laya_bootstrap_script",
     "build_llama_cpp_bootstrap_script",
     "build_monitor_script",
@@ -48,6 +50,18 @@ def build_remote_bootstrap_script(
 ) -> str:
     """Build the self-contained Python program executed inside the Colab kernel on startup."""
     profile = model_profile or ModelProfile()
+    if profile.engine == "joyai":
+        return build_joyai_bootstrap_script(
+            requested_gpu=requested_gpu,
+            idle_minutes=idle_minutes,
+            keep_alive=keep_alive,
+            max_concurrency=max_concurrency,
+            bin_cache_url=bin_cache_url,
+            bin_cache_token=bin_cache_token,
+            tunnel_url=tunnel_url,
+            tunnel_token=tunnel_token,
+            model_profile=profile,
+        )
     builder = {
         "laya": build_laya_bootstrap_script,
         "tts": build_tts_bootstrap_script,

@@ -613,3 +613,118 @@ class WorkerTunnelHub:
 
         threading.Thread(target=_accept_loop, name=f"ssh-fwd-{worker_id[:8]}", daemon=True).start()
         return bound_port
+
+    async def open_async_tcp_stream(
+        self,
+        worker_id: str,
+        target_port: int = 18080,
+        *,
+        timeout_seconds: float = 10.0,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a bidirectional asyncio TCP stream tunneled to 127.0.0.1:<target_port> inside the Colab worker."""
+        conn = self._get_conn(worker_id)
+        if conn is None or conn.closed:
+            raise ConnectionError(f"实例 {worker_id} 直连隧道未连接。")
+
+        sock_client, sock_bridge = socket.socketpair()
+        sock_client.setblocking(False)
+        stream_id = secrets.token_hex(8)
+        q = conn.register_pending(stream_id)
+        done = threading.Event()
+        opened_ev = threading.Event()
+        open_error: list[str] = []
+
+        def _cleanup_remote() -> None:
+            done.set()
+            conn.unregister_pending(stream_id)
+            if not conn.closed:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        conn.send_json_locked({"type": "tcp_close", "id": stream_id}),
+                        conn.loop,
+                    )
+                except Exception:
+                    pass
+            try:
+                sock_bridge.close()
+            except OSError:
+                pass
+
+        def _ws_to_local() -> None:
+            try:
+                while not done.is_set():
+                    try:
+                        msg = q.get(timeout=0.5)
+                    except queue.Empty:
+                        if conn.closed:
+                            open_error.append("直连隧道已断开。")
+                            break
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "tcp_opened":
+                        opened_ev.set()
+                    elif mtype == "tcp_data":
+                        opened_ev.set()
+                        raw = msg.get("raw")
+                        if isinstance(raw, (bytes, bytearray)) and raw:
+                            sock_bridge.sendall(raw)
+                    elif mtype in ("tcp_close", "disconnect", "error"):
+                        if mtype == "error" and msg.get("detail"):
+                            open_error.append(str(msg["detail"]))
+                        break
+            except OSError:
+                pass
+            finally:
+                opened_ev.set()
+                done.set()
+                try:
+                    sock_bridge.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def _local_to_ws() -> None:
+            hdr = stream_id.encode("ascii")[:16].ljust(16, b" ") + b"\x03"
+            sock_bridge.settimeout(1.0)
+            try:
+                while not done.is_set() and not conn.closed:
+                    try:
+                        chunk = sock_bridge.recv(32768)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    asyncio.run_coroutine_threadsafe(
+                        conn.send_bytes_locked(hdr + chunk),
+                        conn.loop,
+                    ).result(timeout=15.0)
+            except Exception:
+                pass
+            finally:
+                _cleanup_remote()
+
+        try:
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(
+                    conn.send_json_locked(
+                        {"type": "tcp_open", "id": stream_id, "host": "127.0.0.1", "port": int(target_port)}
+                    ),
+                    conn.loop,
+                )
+            )
+        except Exception as exc:
+            _cleanup_remote()
+            sock_client.close()
+            raise ConnectionError(f"打开远端端口 127.0.0.1:{target_port} 失败：{exc}") from exc
+
+        threading.Thread(target=_ws_to_local, name=f"v2v-w2l-{stream_id[:6]}", daemon=True).start()
+        opened = await asyncio.to_thread(opened_ev.wait, timeout_seconds)
+        if not opened or open_error or done.is_set():
+            _cleanup_remote()
+            sock_client.close()
+            detail = open_error[0] if open_error else f"连接远端 127.0.0.1:{target_port} 超时或被拒绝。"
+            raise ConnectionError(detail)
+
+        threading.Thread(target=_local_to_ws, name=f"v2v-l2w-{stream_id[:6]}", daemon=True).start()
+        return await asyncio.open_connection(sock=sock_client)

@@ -44,7 +44,7 @@ def route_candidates[T](
 ) -> list[T]:
     """Use the same model and sidecar fallback order for routing and panel snapshots."""
     ready = lookup(model, engine)
-    if not ready and model and engine in ("laya", "tts", "flashhead"):
+    if not ready and model and engine in ("laya", "tts", "flashhead", "joyai"):
         ready = lookup(None, engine)
     if not ready and engine == "tts":
         ready = [w for w in lookup(None, "flashhead") if has_sidecar(w)]
@@ -309,13 +309,13 @@ class WorkerPoolDispatcher:
                 return []
             if engine and single.engine != engine and not (engine == "tts" and supports_tts(single)):
                 return []
-            if engine in ("flashhead", "tts") and not self._is_direct(single.id):
+            if engine in ("flashhead", "tts", "joyai") and not self._is_direct(single.id):
                 return []
             return [single]
 
         def lookup(alias: str | None, kind: str | None) -> list[WorkerRecord]:
             ready = self.runtime.get_ready_pool_workers(model=alias, engine=kind)
-            if kind in ("flashhead", "tts"):
+            if kind in ("flashhead", "tts", "joyai"):
                 ready = [w for w in ready if self._is_direct(w.id)]
             return [w for w in ready if not self.is_draining(w.id)]
 

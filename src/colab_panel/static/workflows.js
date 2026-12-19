@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const engines = { llama_cpp: "聊天", laya: "Laya", tts: "语音合成", flashhead: "数字人", ssh: "SSH 开发机" };
+  const engines = { llama_cpp: "聊天", laya: "Laya", tts: "语音合成", flashhead: "数字人", joyai: "实时换装", ssh: "SSH 开发机" };
   const failures = {
     capacity: "暂无库存", timeout: "响应超时", auth: "授权异常", quota: "配额或频率限制",
     network: "网络异常", other: "申请失败",
