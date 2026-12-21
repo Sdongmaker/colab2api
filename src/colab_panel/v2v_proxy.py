@@ -9,13 +9,21 @@ import hmac
 import os
 import re
 import struct
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qsl, quote, urlencode
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from .notebook_joyai import parse_joyai_spec
 
 if TYPE_CHECKING:
     from .app import PanelServices
+    from .db import WorkerLeaseRecord
+
+_STUDIO_HTML_PATH = Path(__file__).resolve().parent / "static" / "v2v_studio.html"
 
 _WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _HOP_HEADERS = frozenset(
@@ -33,53 +41,136 @@ _HOP_HEADERS = frozenset(
     }
 )
 _SAFE_TARGET_RE = re.compile(r"^[a-zA-Z0-9._-]{1,80}$")
+MAX_V2V_HTTP_REQUEST_BYTES = 16 * 1024 * 1024
+MAX_V2V_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_V2V_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _V2VAuthResult:
+    ok: bool
+    mode: str = ""  # "panel" | "channel" | "lease"
+    lease: WorkerLeaseRecord | None = None
+
+
+def _authenticate_v2v(
+    svc: PanelServices, *, headers: dict[str, str], cookies: dict[str, str], query_token: str
+) -> _V2VAuthResult:
+    """Authenticate via Panel Access Key (when enabled), Gateway Channel Key, or active API Lease Key."""
+    if svc.auth.enabled:
+        cookie_val = cookies.get("colab_panel_session")
+        if svc.auth.verify_cookie_value(cookie_val):
+            return _V2VAuthResult(ok=True, mode="panel")
+        panel_hdr = headers.get("x-panel-key", "").strip()
+        if panel_hdr and svc.auth.verify_key(panel_hdr):
+            return _V2VAuthResult(ok=True, mode="panel")
+
+    auth_hdr = headers.get("authorization", "").strip()
+    bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+    candidate_key = bearer or query_token.strip()
+    if not candidate_key:
+        return _V2VAuthResult(ok=False)
+
+    if svc.auth.enabled and svc.auth.verify_key(candidate_key):
+        return _V2VAuthResult(ok=True, mode="panel")
+
+    channel_key = svc.vault.get_or_create_channel_key().encode("utf-8")
+    if hmac.compare_digest(candidate_key.encode("utf-8"), channel_key):
+        return _V2VAuthResult(ok=True, mode="channel")
+
+    if candidate_key.startswith("sk-share-"):
+        key_hash = hashlib.sha256(candidate_key.encode("utf-8")).hexdigest()
+        lease = svc.db.find_active_lease_by_api_key_hash(key_hash)
+        if lease is not None and lease.lease_type == "api":
+            return _V2VAuthResult(ok=True, mode="lease", lease=lease)
+
+    return _V2VAuthResult(ok=False)
 
 
 def _check_v2v_auth(svc: PanelServices, *, headers: dict[str, str], cookies: dict[str, str], query_token: str) -> bool:
-    """Allow either Panel Access Key (cookie/header) or Channel Bearer Key (Authorization / ?token=)."""
-    if not svc.auth.enabled:
-        return True
-    cookie_val = cookies.get("colab_panel_session")
-    if svc.auth.verify_cookie_value(cookie_val):
-        return True
-    panel_hdr = headers.get("x-panel-key", "").strip()
-    if panel_hdr and svc.auth.verify_key(panel_hdr):
-        return True
-    auth_hdr = headers.get("authorization", "").strip()
-    bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-    if bearer and svc.auth.verify_key(bearer):
-        return True
-    candidate_key = bearer or query_token.strip()
-    if candidate_key:
-        if svc.auth.verify_key(candidate_key):
-            return True
-        channel_key = svc.vault.get_or_create_channel_key().encode("utf-8")
-        if hmac.compare_digest(candidate_key.encode("utf-8"), channel_key):
-            return True
-    return False
+    """Boolean compatibility wrapper around _authenticate_v2v."""
+    return _authenticate_v2v(svc, headers=headers, cookies=cookies, query_token=query_token).ok
 
 
-def _resolve_v2v_worker(svc: PanelServices, target: str) -> str:
-    """Resolve 'auto', a JoyAI model alias, or an explicit worker_id to a connected direct-WS worker."""
+def _strip_token_query(raw_query: str) -> str:
+    """Remove authentication ?token= parameter before forwarding query strings to upstream JoyAI."""
+    if not raw_query:
+        return ""
+    pairs = [(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k.lower() != "token"]
+    return urlencode(pairs, doseq=True)
+
+
+def _build_upstream_path(subpath: str, raw_query: str) -> str:
+    """Validate and safely percent-encode upstream request path + query (prevents CRLF/request smuggling)."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in subpath):
+        raise HTTPException(status_code=400, detail="无效的请求路径。")
+    encoded = quote(subpath.lstrip("/"), safe="/:@!$&'()*+,;=-._~")
+    upstream_path = "/" + encoded
+    clean_qs = _strip_token_query(raw_query)
+    if clean_qs:
+        upstream_path = f"{upstream_path}?{clean_qs}"
+    return upstream_path
+
+
+def _resolve_v2v_worker(svc: PanelServices, target: str, auth: _V2VAuthResult | None = None) -> str:
+    """Resolve 'auto', a JoyAI model alias, or an explicit worker_id to a ready, non-draining connected worker."""
     token = target.strip()
     if not _SAFE_TARGET_RE.fullmatch(token):
         raise HTTPException(status_code=400, detail="无效的 V2V 目标标识。")
+
+    dispatcher = svc.gateway.dispatcher
+    if auth is not None and auth.lease is not None:
+        lease = auth.lease
+        rec = svc.runtime.get_ready_worker_by_id(lease.worker_id)
+        if rec is None or rec.engine != "joyai":
+            raise HTTPException(status_code=503, detail="您专属分配的 JoyAI V2V 实例当前未就绪。")
+        if token not in ("auto", rec.id, rec.model_alias):
+            raise HTTPException(status_code=403, detail="无权访问非本租约绑定的 JoyAI V2V 实例。")
+        if dispatcher.is_draining(rec.id):
+            raise HTTPException(status_code=503, detail=f"实例 {rec.id} 正在排空请求。")
+        if not svc.tunnel_hub.is_connected(rec.id):
+            raise HTTPException(status_code=503, detail=f"实例 {rec.id} 直连隧道未连接。")
+        return rec.id
+
     if token == "auto" or token.startswith("joyai-"):
         want_alias = None if token == "auto" else token
         candidates = svc.runtime.get_ready_pool_workers(model=want_alias, engine="joyai")
         if not candidates and want_alias:
             candidates = svc.runtime.get_ready_pool_workers(model=None, engine="joyai")
         for rec in candidates:
-            if svc.tunnel_hub.is_connected(rec.id):
+            if not dispatcher.is_draining(rec.id) and svc.tunnel_hub.is_connected(rec.id):
                 return rec.id
-        raise HTTPException(status_code=503, detail="暂无就绪的 JoyAI-Video-Edit H100 实例。")
+        raise HTTPException(status_code=503, detail="暂无就绪的 JoyAI-Video-Edit 实例。")
 
     rec = svc.db.get_worker(token)
     if rec is None or rec.engine != "joyai":
         raise HTTPException(status_code=404, detail=f"未找到 JoyAI V2V 实例：{token}")
+    active_leases = svc.db.list_leases(worker_id=rec.id, active_only=True)
+    if any(item.exclusive for item in active_leases):
+        raise HTTPException(status_code=403, detail=f"实例 {token} 已分配独占租约，请使用对应租约密钥访问。")
+    if auth is not None and auth.mode == "channel" and not rec.in_pool:
+        raise HTTPException(status_code=403, detail=f"实例 {token} 未加入公共算力池。")
+    if svc.runtime.get_ready_worker_by_id(rec.id) is None:
+        raise HTTPException(status_code=503, detail=f"实例 {token} 当前未就绪。")
+    if dispatcher.is_draining(rec.id):
+        raise HTTPException(status_code=503, detail=f"实例 {token} 正在排空请求。")
     if not svc.tunnel_hub.is_connected(rec.id):
         raise HTTPException(status_code=503, detail=f"实例 {token} 直连隧道未连接。")
     return rec.id
+
+
+def _auth_and_resolve_sync(
+    svc: PanelServices,
+    *,
+    target: str,
+    headers: dict[str, str],
+    cookies: dict[str, str],
+    query_token: str,
+) -> str:
+    auth = _authenticate_v2v(svc, headers=headers, cookies=cookies, query_token=query_token)
+    if not auth.ok:
+        raise HTTPException(status_code=401, detail="需要有效的面板 Access Key、网关渠道 Key 或租约密钥。")
+    return _resolve_v2v_worker(svc, target, auth)
 
 
 def _rewrite_joyai_html(html: str, prefix: str) -> str:
@@ -97,7 +188,35 @@ def _rewrite_joyai_html(html: str, prefix: str) -> str:
     return patched
 
 
-async def _read_http_response(reader: asyncio.StreamReader) -> tuple[int, list[tuple[str, str]], bytes]:
+async def _bounded_request_body(request: Request, limit: int) -> bytes:
+    """Read request body up to limit bytes for both Content-Length and chunked bodies."""
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的 Content-Length。") from exc
+        if length < 0:
+            raise HTTPException(status_code=400, detail="无效的 Content-Length。")
+        if length > limit:
+            raise HTTPException(status_code=413, detail=f"请求体超过上限（{limit} 字节）。")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"请求体超过上限（{limit} 字节）。")
+        if chunk:
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_http_response(
+    reader: asyncio.StreamReader,
+    *,
+    method: str = "GET",
+    max_body_bytes: int = MAX_V2V_HTTP_RESPONSE_BYTES,
+) -> tuple[int, list[tuple[str, str]], bytes]:
     raw_head = await reader.readuntil(b"\r\n\r\n")
     lines = raw_head.decode("iso-8859-1").split("\r\n")
     status_parts = lines[0].split(" ", 2)
@@ -114,25 +233,56 @@ async def _read_http_response(reader: asyncio.StreamReader) -> tuple[int, list[t
         kl = k_s.lower()
         if kl == "transfer-encoding" and "chunked" in v_s.lower():
             chunked = True
-        elif kl == "content-length" and v_s.isdigit():
+        elif kl == "content-length" and v_s.isascii() and v_s.isdigit():
             content_length = int(v_s)
+
+    if method.upper() == "HEAD" or status_code in (204, 304) or 100 <= status_code < 200:
+        return status_code, headers, b""
 
     if chunked:
         chunks: list[bytes] = []
+        total = 0
         while True:
             size_line = await reader.readuntil(b"\r\n")
             chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
             if chunk_size == 0:
-                await reader.readuntil(b"\r\n")
+                while True:
+                    trailer = await reader.readuntil(b"\r\n")
+                    if trailer == b"\r\n":
+                        break
                 break
+            total += chunk_size
+            if total > max_body_bytes:
+                raise ValueError(f"上游响应体超过上限（{max_body_bytes} 字节）。")
             chunks.append(await reader.readexactly(chunk_size))
             await reader.readexactly(2)
         body = b"".join(chunks)
     elif content_length is not None:
+        if content_length > max_body_bytes:
+            raise ValueError(f"上游响应体超过上限（{max_body_bytes} 字节）。")
         body = await reader.readexactly(content_length) if content_length > 0 else b""
     else:
-        body = await reader.read()
+        chunks = []
+        total = 0
+        while True:
+            piece = await reader.read(65536)
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_body_bytes:
+                raise ValueError(f"上游响应体超过上限（{max_body_bytes} 字节）。")
+            chunks.append(piece)
+        body = b"".join(chunks)
     return status_code, headers, body
+
+
+def _xor_mask(data: bytes, mask: bytes) -> bytes:
+    """Fast RFC 6455 XOR masking using C-level big-integer bitwise XOR."""
+    n = len(data)
+    if n == 0:
+        return b""
+    full = (mask * ((n + 3) // 4))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(full, "big")).to_bytes(n, "big")
 
 
 def _encode_ws_client_frame(opcode: int, payload: bytes) -> bytes:
@@ -150,15 +300,19 @@ def _encode_ws_client_frame(opcode: int, payload: bytes) -> bytes:
     mask = os.urandom(4)
     header.extend(mask)
     if payload:
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        return bytes(header) + masked
+        return bytes(header) + _xor_mask(payload, mask)
     return bytes(header)
 
 
-async def _read_ws_server_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+async def _read_ws_server_frame(
+    reader: asyncio.StreamReader,
+    *,
+    max_message_bytes: int = MAX_V2V_WS_MESSAGE_BYTES,
+) -> tuple[int, bytes]:
     """Read one (possibly fragmented) RFC 6455 WebSocket message from an upstream server."""
     fragments: list[bytes] = []
     msg_opcode: int | None = None
+    total = 0
     while True:
         b1, b2 = await reader.readexactly(2)
         fin = bool(b1 & 0x80)
@@ -169,14 +323,19 @@ async def _read_ws_server_frame(reader: asyncio.StreamReader) -> tuple[int, byte
             length = struct.unpack("!H", await reader.readexactly(2))[0]
         elif length == 127:
             length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if length > max_message_bytes:
+            raise ValueError(f"上游 WebSocket 帧超过上限（{max_message_bytes} 字节）。")
         mask_key = await reader.readexactly(4) if masked else b""
         payload = await reader.readexactly(length) if length else b""
         if masked and payload:
-            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            payload = _xor_mask(payload, mask_key)
         if opcode >= 0x08:
             return opcode, payload
         if msg_opcode is None:
             msg_opcode = opcode
+        total += len(payload)
+        if total > max_message_bytes:
+            raise ValueError(f"上游 WebSocket 消息超过上限（{max_message_bytes} 字节）。")
         fragments.append(payload)
         if fin:
             return msg_opcode, b"".join(fragments)
@@ -185,41 +344,45 @@ async def _read_ws_server_frame(reader: asyncio.StreamReader) -> tuple[int, byte
 def install(app: FastAPI, svc: PanelServices) -> None:
     @app.get("/v1/v2v/{target}")
     async def v2v_root_redirect(target: str, request: Request) -> Response:
-        if not _check_v2v_auth(
+        if not _SAFE_TARGET_RE.fullmatch(target.strip()):
+            raise HTTPException(status_code=400, detail="无效的 V2V 目标标识。")
+        auth = await asyncio.to_thread(
+            _authenticate_v2v,
             svc,
             headers={k.lower(): v for k, v in request.headers.items()},
             cookies=dict(request.cookies),
             query_token=request.query_params.get("token", ""),
-        ):
-            raise HTTPException(status_code=401, detail="需要有效的面板 Access Key 或网关渠道 Key。")
+        )
+        if not auth.ok:
+            raise HTTPException(status_code=401, detail="需要有效的面板 Access Key、网关渠道 Key 或租约密钥。")
         qs = f"?{request.url.query}" if request.url.query else ""
-        return RedirectResponse(url=f"/v1/v2v/{target}/{qs}", status_code=307)
+        return RedirectResponse(url=f"/v1/v2v/{target.strip()}/{qs}", status_code=307)
 
     @app.websocket("/v1/v2v/{target}/ws")
     async def v2v_ws_proxy(websocket: WebSocket, target: str) -> None:
-        ok = _check_v2v_auth(
-            svc,
-            headers={k.lower(): v for k, v in websocket.headers.items()},
-            cookies=dict(websocket.cookies),
-            query_token=websocket.query_params.get("token", ""),
-        )
-        if not ok:
-            await websocket.close(code=4401, reason="Unauthorized")
-            return
         try:
-            worker_id = _resolve_v2v_worker(svc, target)
+            worker_id = await asyncio.to_thread(
+                _auth_and_resolve_sync,
+                svc,
+                target=target,
+                headers={k.lower(): v for k, v in websocket.headers.items()},
+                cookies=dict(websocket.cookies),
+                query_token=websocket.query_params.get("token", ""),
+            )
             reader, writer = await svc.tunnel_hub.open_async_tcp_stream(worker_id, target_port=18080, timeout_seconds=12.0)
         except HTTPException as exc:
-            await websocket.close(code=4404 if exc.status_code == 404 else 1013, reason=str(exc.detail)[:120])
+            code = 4401 if exc.status_code == 401 else (4403 if exc.status_code == 403 else (4404 if exc.status_code == 404 else 1013))
+            await websocket.close(code=code, reason=str(exc.detail)[:120])
             return
         except Exception as exc:
             await websocket.close(code=1011, reason=str(exc)[:120])
             return
 
-        # Perform RFC 6455 client upgrade to JoyAI's 127.0.0.1:18080/ws
+        # Perform RFC 6455 client upgrade to JoyAI's 127.0.0.1:18080/ws (strip auth ?token= first)
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         expected_accept = base64.b64encode(hashlib.sha1(ws_key.encode("ascii") + _WS_GUID).digest()).decode("ascii")
-        qs = f"?{websocket.url.query}" if websocket.url.query else ""
+        clean_qs = _strip_token_query(websocket.url.query)
+        qs = f"?{clean_qs}" if clean_qs else ""
         req_bytes = (
             f"GET /ws{qs} HTTP/1.1\r\n"
             "Host: 127.0.0.1:18080\r\n"
@@ -249,6 +412,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
 
         await websocket.accept()
         write_lock = asyncio.Lock()
+        close_code = 1000
 
         async def _send_upstream(opcode: int, data: bytes) -> None:
             async with write_lock:
@@ -256,6 +420,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 await writer.drain()
 
         async def _client_to_upstream() -> None:
+            nonlocal close_code
             try:
                 while True:
                     msg = await websocket.receive()
@@ -263,9 +428,17 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                     if mtype == "websocket.disconnect":
                         break
                     if msg.get("text") is not None:
-                        await _send_upstream(0x01, msg["text"].encode("utf-8"))
+                        raw = msg["text"].encode("utf-8")
+                        if len(raw) > MAX_V2V_WS_MESSAGE_BYTES:
+                            close_code = 1009
+                            break
+                        await _send_upstream(0x01, raw)
                     elif msg.get("bytes") is not None:
-                        await _send_upstream(0x02, msg["bytes"])
+                        raw = msg["bytes"]
+                        if len(raw) > MAX_V2V_WS_MESSAGE_BYTES:
+                            close_code = 1009
+                            break
+                        await _send_upstream(0x02, raw)
             except WebSocketDisconnect:
                 pass
             finally:
@@ -275,6 +448,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                     pass
 
         async def _upstream_to_client() -> None:
+            nonlocal close_code
             try:
                 while True:
                     opcode, payload = await _read_ws_server_frame(reader)
@@ -286,6 +460,8 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                         await _send_upstream(0x0A, payload)
                     elif opcode == 0x08:  # Close
                         break
+            except ValueError:
+                close_code = 1009
             except (asyncio.IncompleteReadError, ConnectionError, OSError, WebSocketDisconnect):
                 pass
 
@@ -297,7 +473,8 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
-                task.exception() if not task.cancelled() else None
+                if not task.cancelled():
+                    task.exception()
         finally:
             try:
                 writer.close()
@@ -305,25 +482,63 @@ def install(app: FastAPI, svc: PanelServices) -> None:
             except Exception:
                 pass
             try:
-                await websocket.close()
+                await websocket.close(code=close_code)
             except Exception:
                 pass
 
-    @app.api_route("/v1/v2v/{target}/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "HEAD"])
-    async def v2v_http_proxy(target: str, subpath: str, request: Request) -> Response:
-        if not _check_v2v_auth(
+    @app.get("/v1/v2v/{target}/studio-meta")
+    async def v2v_studio_meta(target: str, request: Request) -> JSONResponse:
+        worker_id = await asyncio.to_thread(
+            _auth_and_resolve_sync,
             svc,
+            target=target,
             headers={k.lower(): v for k, v in request.headers.items()},
             cookies=dict(request.cookies),
             query_token=request.query_params.get("token", ""),
-        ):
-            raise HTTPException(status_code=401, detail="需要有效的面板 Access Key 或网关渠道 Key。")
+        )
+        rec = svc.db.get_worker(worker_id)
+        status = svc.runtime.get_worker_status(worker_id)
+        tel = status.get("telemetry") or {}
+        idle = tel.get("idle_status") if isinstance(tel, dict) else {}
+        profile = svc.model_store.profile_from_json(rec.model_profile_json if rec else None)
+        width, height, fps, _pe = parse_joyai_spec(profile.laya_models)
+        return JSONResponse(
+            {
+                "worker_id": worker_id,
+                "ready": status.get("phase") == "ready",
+                "requested_gpu": status.get("requested_gpu"),
+                "gpu_name": tel.get("gpu_name") or status.get("actual_gpu") or status.get("requested_gpu"),
+                "vram_used_mb": tel.get("vram_used_mb"),
+                "vram_total_mb": tel.get("vram_total_mb"),
+                "temp_c": tel.get("temp_c"),
+                "keep_alive": bool(status.get("keep_alive")),
+                "remaining_seconds": idle.get("remaining_seconds") if isinstance(idle, dict) else None,
+                "model_alias": status.get("model_alias"),
+                "width": width,
+                "height": height,
+                "fps": fps,
+            }
+        )
 
-        worker_id = _resolve_v2v_worker(svc, target)
-        body = await request.body()
-        upstream_path = "/" + subpath.lstrip("/")
-        if request.url.query:
-            upstream_path = f"{upstream_path}?{request.url.query}"
+    @app.api_route("/v1/v2v/{target}/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "HEAD"])
+    async def v2v_http_proxy(target: str, subpath: str, request: Request) -> Response:
+        worker_id = await asyncio.to_thread(
+            _auth_and_resolve_sync,
+            svc,
+            target=target,
+            headers={k.lower(): v for k, v in request.headers.items()},
+            cookies=dict(request.cookies),
+            query_token=request.query_params.get("token", ""),
+        )
+        prefix = f"/v1/v2v/{target.strip()}"
+        is_classic = subpath.strip("/") == "classic" or request.query_params.get("ui") == "classic"
+        if request.method == "GET" and subpath in ("", "/") and not is_classic and _STUDIO_HTML_PATH.is_file():
+            studio_html = _STUDIO_HTML_PATH.read_text(encoding="utf-8").replace("__V2V_PREFIX__", prefix)
+            return HTMLResponse(content=studio_html, headers={"Cache-Control": "no-store"})
+
+        upstream_subpath = "" if subpath.strip("/") == "classic" else subpath
+        upstream_path = _build_upstream_path(upstream_subpath, request.url.query)
+        body = await _bounded_request_body(request, MAX_V2V_HTTP_REQUEST_BYTES)
 
         try:
             reader, writer = await svc.tunnel_hub.open_async_tcp_stream(worker_id, target_port=18080, timeout_seconds=12.0)
@@ -339,13 +554,25 @@ def install(app: FastAPI, svc: PanelServices) -> None:
             for hk, hv in request.headers.items():
                 if hk.lower() in _HOP_HEADERS or hk.lower() in ("authorization", "cookie", "x-panel-key"):
                     continue
+                if any(ch in hk or ch in hv for ch in ("\r", "\n")):
+                    raise HTTPException(status_code=400, detail="请求头包含非法字符。")
                 req_lines.append(f"{hk}: {hv}")
             if body:
                 req_lines.append(f"Content-Length: {len(body)}")
-            raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1") + body
-            writer.write(raw_req)
+            try:
+                head_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1")
+            except UnicodeEncodeError as exc:
+                raise HTTPException(status_code=400, detail="请求头包含非 Latin-1 字符。") from exc
+            writer.write(head_bytes + body)
             await writer.drain()
-            status_code, resp_headers, resp_body = await asyncio.wait_for(_read_http_response(reader), timeout=60.0)
+            status_code, resp_headers, resp_body = await asyncio.wait_for(
+                _read_http_response(reader, method=request.method),
+                timeout=60.0,
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"JoyAI V2V 上游响应异常：{exc}") from exc
         finally:
@@ -366,8 +593,8 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 continue
             out_headers[hk] = hv
 
-        if subpath in ("", "/") and "text/html" in content_type.lower():
-            rewritten = _rewrite_joyai_html(resp_body.decode("utf-8", errors="replace"), f"/v1/v2v/{target}")
+        if request.method != "HEAD" and upstream_subpath in ("", "/") and "text/html" in content_type.lower():
+            rewritten = _rewrite_joyai_html(resp_body.decode("utf-8", errors="replace"), prefix)
             resp_body = rewritten.encode("utf-8")
 
         return Response(content=resp_body, status_code=status_code, media_type=content_type, headers=out_headers)

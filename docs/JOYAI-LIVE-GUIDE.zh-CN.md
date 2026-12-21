@@ -1,19 +1,19 @@
-# JoyAI-Video-Edit v1.1 直播管线接入与单卡 H100 运维指南
+# JoyAI-Video-Edit v1.1 直播管线接入与单卡 H100 / G4 运维指南
 
-本文档说明如何在 **Colab2API** 中使用单张 **H100 (80GB)** 部署 **JoyAI-Video-Edit v1.1 (`face++`)**，并通过内置 V2V 反向代理 + `scripts/joyai_rtmp_bridge.py` 接入 **OBS / 摄像头 / RTMP 实时直播流**（含音画同步延迟对齐与直播中热切提示词）。
+本文档说明如何在 **Colab2API** 中使用单张 **H100 (80GB)** 或 **G4 (RTX PRO 6000 Blackwell 96GB, `sm_120`)** 部署 **JoyAI-Video-Edit v1.1 (`face++`)**，并通过内置 V2V 反向代理 + `scripts/joyai_rtmp_bridge.py` 接入 **OBS / 摄像头 / RTMP 实时直播流**（含音画同步延迟对齐与直播中热切提示词）。
 
 ---
 
 ## 一、内置预设说明（480p / 720p 竖屏一键切换）
 
-在 Colab2API 控制台 → **启动 GPU → 选择 H100**，下拉模型预设选择：
+在 Colab2API 控制台 → **启动 GPU → 选择 H100 或 G4**，下拉模型预设选择：
 
 | 预设 ID | 分辨率与帧率 | 提示词增强 (PE) | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| `joyai-v2v-480p` | **竖屏 `480×840 @ 24 FPS`** | 关闭本地 27B PE（`pe=none`） | **首选稳态档**：H100 负载余量充裕，零抖动不掉帧，支持随时热切服装/背景 |
-| `joyai-v2v-720p` | **竖屏 `720×1248 @ 20 FPS`** | 关闭本地 27B PE（`pe=none`） | **高清档**：稳态显存 ~46.5 GiB，适合画质优先的竖屏高清直播 |
+| `joyai-v2v-480p` | **竖屏 `480×840 @ 24 FPS`** | 关闭本地 27B PE（`pe=none`） | **首选稳态档**：H100 / G4 负载余量充裕，零抖动不掉帧，支持随时热切服装/背景 |
+| `joyai-v2v-720p` | **竖屏 `720×1248 @ 20 FPS`** | 关闭本地 27B PE（`pe=none`） | **高清档**：稳态显存 ~46.5 GiB，适合 H100 / G4 画质优先的竖屏高清直播 |
 
-> **二进制缓存加速**：首次在 H100 启动时会自动编译 `joyomni_ops`（`sm_90a` Hopper FP8 GEMM）并回传至服务端 `/opt/agyai/data/bin-cache/joyai_sm_90.tar.gz`，后续新开 H100 可直接免编译秒级复用。
+> **二进制缓存加速**：首次在 H100 / G4 启动时会自动编译 `joyomni_ops`（`sm_90a` / `sm_120a` FP8 算子，自动兼容 PyTorch C++20 并在需要时平滑回退至 BF16 轻量版）并回传至服务端数据目录 `./data/bin-cache/joyai_sm_90.tar.gz`（或 `joyai_sm_120.tar.gz`），后续同架构新卡可直接免编译秒级复用。
 
 ---
 
@@ -25,6 +25,8 @@
 * 打开本地摄像头、输入中文/英文换装或换背景指令、上传参考图即可实时看效果。
 
 ### 方式 B：OBS / RTMP 正式直播管线（含音频延迟对齐）
+
+> **本机依赖**：运行 `scripts/joyai_rtmp_bridge.py` 需本机已安装 `ffmpeg`（在 PATH 中）及 `websockets`（可通过 `pip install -e ".[bridge]"` 安装）。
 
 #### 1. 先跑 5 秒基准压测，获取精确音频延迟值
 ```bash

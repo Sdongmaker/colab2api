@@ -27,7 +27,7 @@ ALLOWED_GPUS = ("H100", "A100", "G4", "L4", "T4")
 GPU_HINTS: dict[str, dict[str, str]] = {
     "H100": {"vram": "80 GB", "fit": "recommended", "note": "80 GB 显存，可完整装入 33 GB 模型并留足上下文显存"},
     "A100": {"vram": "40 / 80 GB", "fit": "recommended", "note": "首选卡型，40 GB+ 显存可完整装入 33 GB 模型"},
-    "G4": {"vram": "待实测", "fit": "experimental", "note": "账号可见卡型，需实机核对显存容量与分配情况"},
+    "G4": {"vram": "96 GB", "fit": "recommended", "note": "RTX PRO 6000 Blackwell 96 GB（sm_120），大显存首选，适配大模型与 JoyAI 实时视频编辑"},
     "L4": {"vram": "24 GB", "fit": "warning", "note": "24 GB 显存小于 33 GB 权重，可能需部分层卸载到 CPU 或显存不足"},
     "T4": {"vram": "16 GB", "fit": "warning", "note": "16 GB 显存远小于 33 GB 权重，不适合纯 GPU 运行此模型"},
 }

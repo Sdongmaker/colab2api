@@ -1,0 +1,2166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JoyAI 实时视频编辑 Pro · 角色替换 / 换装 / 换背景</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Ctext x='16' y='21' text-anchor='middle' fill='%23fff' font-family='sans-serif' font-size='14' font-weight='800'%3EJV%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg-0: #090b10;
+      --bg-1: #111520;
+      --bg-2: #181e2e;
+      --bg-3: #222a3f;
+      --line: rgba(148, 163, 184, 0.16);
+      --line-strong: rgba(129, 140, 248, 0.45);
+      --text-0: #f8fafc;
+      --text-1: #cbd5e1;
+      --text-2: #8a99b5;
+      --accent: #6366f1;
+      --accent-2: #06b6d4;
+      --accent-grad: linear-gradient(135deg, #6366f1 0%, #8b5cf6 52%, #06b6d4 100%);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 14px;
+      --radius-sm: 10px;
+    }
+    * { box-sizing: border-box; }
+    :focus-visible { outline: 2px solid #818cf8; outline-offset: 2px; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: radial-gradient(circle at 12% -10%, rgba(99,102,241,0.18), transparent 42%),
+                  radial-gradient(circle at 88% 0%, rgba(6,182,212,0.14), transparent 36%),
+                  var(--bg-0);
+      color: var(--text-0);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 13px;
+      overflow: hidden;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    a { color: inherit; text-decoration: none; }
+
+    /* Top Header */
+    .topbar {
+      height: 56px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(17, 21, 32, 0.9);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+      position: relative;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 190px;
+    }
+    .brand-logo {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: var(--accent-grad);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 14px;
+      box-shadow: 0 4px 16px rgba(99,102,241,0.38);
+    }
+    .brand-title { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; }
+    .brand-sub { font-size: 11px; color: var(--text-2); }
+
+    /* Mode Tabs (Vidu Stream Editing Pro Style) */
+    .mode-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(9, 11, 16, 0.72);
+      border: 1px solid var(--line);
+      padding: 4px;
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+    .mode-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-1);
+      padding: 7px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12.5px;
+      white-space: nowrap;
+      transition: all 0.16s ease;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mode-tab:hover { background: rgba(255,255,255,0.06); color: var(--text-0); }
+    .mode-tab.active {
+      background: var(--accent-grad);
+      color: #fff;
+      box-shadow: 0 3px 12px rgba(99, 102, 241, 0.35);
+    }
+
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .gpu-pill {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(24, 30, 46, 0.9);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      color: var(--text-1);
+      white-space: nowrap;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-2);
+      display: inline-block;
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.8); }
+    .dot.live { background: #ef4444; box-shadow: 0 0 10px rgba(239,68,68,0.9); animation: pulse 1.3s infinite; }
+    .dot.warn { background: var(--warn); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+    .btn-ghost {
+      border: 1px solid var(--line);
+      background: rgba(24, 30, 46, 0.7);
+      color: var(--text-1);
+      padding: 6px 11px;
+      border-radius: 9px;
+      cursor: pointer;
+      font-size: 12px;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn-ghost:hover { border-color: var(--line-strong); color: #fff; background: var(--bg-3); }
+
+    /* Main Workspace */
+    .workspace {
+      height: calc(100vh - 56px);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 390px;
+      overflow: hidden;
+    }
+
+    /* Left Stage */
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      height: 100%;
+      padding: 12px 14px;
+      gap: 10px;
+      overflow: hidden;
+    }
+    .stage-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .seg-group {
+      display: inline-flex;
+      background: var(--bg-1);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-2);
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      transition: all 0.14s ease;
+    }
+    .seg-btn:hover { color: var(--text-0); }
+    .seg-btn.active { background: var(--bg-3); color: #fff; }
+    .toolbar-select {
+      background: var(--bg-1);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 5px 9px;
+      font-size: 12px;
+      max-width: 195px;
+    }
+
+    /* Preview Canvas Stage */
+    .stage-viewport {
+      flex: 1;
+      min-height: 0;
+      background: radial-gradient(circle at 50% 45%, #141a29, #090c13);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 14px;
+    }
+
+    /* Side-by-side layout */
+    .dual-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      height: 100%;
+      width: 100%;
+    }
+    .pane {
+      position: relative;
+      height: 100%;
+      max-height: 100%;
+      aspect-ratio: 480 / 840;
+      background: #05070c;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.09);
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pane-output {
+      border-color: rgba(99, 102, 241, 0.42);
+      box-shadow: 0 18px 50px rgba(99, 102, 241, 0.16);
+    }
+    .pane video, .pane canvas, .pane img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .mirrored { transform: scaleX(-1); }
+
+    .pane-badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(9, 11, 16, 0.72);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.12);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      z-index: 6;
+    }
+    .pane-hud {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(9, 11, 16, 0.75);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.12);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: #a5f3fc;
+      z-index: 6;
+    }
+    .pane-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px;
+      text-align: center;
+      background: rgba(9, 11, 16, 0.62);
+      backdrop-filter: blur(4px);
+      z-index: 5;
+    }
+    .pane-overlay.hidden { display: none; }
+    .ov-ico { font-size: 32px; }
+    .ov-title { font-size: 14px; font-weight: 600; color: #fff; }
+    .ov-desc { font-size: 12px; color: var(--text-1); max-width: 260px; line-height: 1.5; }
+
+    /* Slider Compare Mode */
+    .slider-wrap {
+      display: none;
+      position: relative;
+      height: 100%;
+      aspect-ratio: 480 / 840;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+      background: #05070c;
+      user-select: none;
+    }
+    .slider-wrap canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .slider-divider {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      background: #fff;
+      box-shadow: 0 0 12px rgba(0,0,0,0.9);
+      z-index: 8;
+      cursor: ew-resize;
+    }
+    .slider-knob {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: rgba(15, 23, 42, 0.92);
+      border: 2px solid #fff;
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+      color: #fff;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.6);
+    }
+
+    /* Stage Bottom Control Dock */
+    .stage-dock {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-1);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 9px 14px;
+      flex-wrap: wrap;
+    }
+    .dock-left, .dock-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-primary {
+      border: none;
+      background: var(--accent-grad);
+      color: #fff;
+      font-weight: 700;
+      padding: 9px 18px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      box-shadow: 0 6px 20px rgba(99, 102, 241, 0.35);
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+    .btn-primary:hover { transform: translateY(-1px); opacity: 0.96; }
+    .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+    .btn-danger {
+      border: 1px solid rgba(239,68,68,0.45);
+      background: rgba(239,68,68,0.16);
+      color: #fecaca;
+      font-weight: 700;
+      padding: 9px 16px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .btn-danger:hover { background: rgba(239,68,68,0.28); color: #fff; }
+    .btn-rec-active {
+      border-color: rgba(239,68,68,0.75) !important;
+      background: rgba(239,68,68,0.22) !important;
+      color: #fca5a5 !important;
+    }
+    .metric-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 11.5px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-strip b { color: var(--text-0); font-weight: 600; }
+
+    /* Right Control Panel */
+    .side-panel {
+      height: 100%;
+      background: rgba(17, 21, 32, 0.94);
+      border-left: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .side-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .side-scroll::-webkit-scrollbar { width: 6px; }
+    .side-scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.25); border-radius: 99px; }
+
+    .card {
+      background: rgba(24, 30, 46, 0.72);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .card-sub { font-size: 11px; color: var(--text-2); }
+
+    /* Reference Upload Dropzone */
+    .ref-drop {
+      border: 1.5px dashed rgba(129, 140, 248, 0.35);
+      border-radius: 12px;
+      background: rgba(9, 11, 16, 0.55);
+      padding: 10px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 86px;
+    }
+    .ref-drop:hover, .ref-drop.dragover {
+      border-color: #818cf8;
+      background: rgba(99, 102, 241, 0.12);
+    }
+    .ref-thumb {
+      width: 66px;
+      height: 66px;
+      border-radius: 9px;
+      background: var(--bg-2);
+      border: 1px solid var(--line);
+      overflow: hidden;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      color: var(--text-2);
+      font-size: 22px;
+    }
+    .ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ref-meta { flex: 1; min-width: 0; }
+    .ref-meta-title { font-weight: 600; font-size: 12.5px; margin-bottom: 3px; }
+    .ref-meta-desc { font-size: 11px; color: var(--text-2); line-height: 1.45; }
+    .ref-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    /* Saved Reference Library */
+    .lib-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 7px;
+    }
+    .lib-item {
+      position: relative;
+      aspect-ratio: 1 / 1;
+      border-radius: 9px;
+      overflow: hidden;
+      border: 2px solid transparent;
+      background: var(--bg-0);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .lib-item:hover { transform: translateY(-1px); border-color: rgba(129,140,248,0.5); }
+    .lib-item.selected { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56,189,248,0.28); }
+    .lib-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .lib-del {
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: none;
+      background: rgba(9,11,16,0.82);
+      color: #fff;
+      font-size: 11px;
+      line-height: 1;
+      cursor: pointer;
+      display: none;
+      place-items: center;
+    }
+    .lib-item:hover .lib-del,
+    .lib-item:focus-within .lib-del { display: grid; }
+    @media (pointer: coarse) { .lib-del { display: grid; } }
+    .lib-label {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      padding: 2px 4px;
+      font-size: 10px;
+      background: linear-gradient(transparent, rgba(0,0,0,0.85));
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }
+
+    /* Preset Chips Grid */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 7px;
+    }
+    .preset-chip {
+      text-align: left;
+      border: 1px solid var(--line);
+      background: rgba(9, 11, 16, 0.55);
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .preset-chip:hover { border-color: var(--line-strong); background: rgba(99,102,241,0.12); }
+    .preset-chip.active {
+      border-color: #818cf8;
+      background: rgba(99,102,241,0.2);
+      box-shadow: inset 0 0 0 1px rgba(129,140,248,0.35);
+    }
+    .preset-name { font-weight: 600; font-size: 12px; color: var(--text-0); }
+    .preset-tag { font-size: 10.5px; color: var(--text-2); }
+
+    /* Prompt Box */
+    .prompt-area {
+      width: 100%;
+      min-height: 78px;
+      resize: vertical;
+      background: rgba(9, 11, 16, 0.72);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 9px 11px;
+      line-height: 1.48;
+    }
+    .prompt-area:focus { border-color: #818cf8; }
+
+    /* Side Panel Footer CTA */
+    .side-footer {
+      padding: 12px 16px;
+      border-top: 1px solid var(--line);
+      background: rgba(17, 21, 32, 0.98);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .btn-apply {
+      width: 100%;
+      justify-content: center;
+      padding: 11px 16px;
+      font-size: 13.5px;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-1);
+    }
+
+    /* Collapsible Advanced */
+    details.adv {
+      background: rgba(24, 30, 46, 0.55);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+    }
+    details.adv summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text-1);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .adv-body {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .form-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-1);
+    }
+    .form-row select, .form-row input[type="number"] {
+      background: var(--bg-0);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 4px 8px;
+      width: 130px;
+    }
+    .obs-code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      background: #06080d;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px;
+      color: #93c5fd;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 110px;
+      overflow-y: auto;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid var(--line-strong);
+      color: #fff;
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.2s ease;
+      z-index: 99;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 1020px) {
+      html, body { overflow: auto; height: auto; }
+      .workspace { grid-template-columns: 1fr; height: auto; }
+      .stage-viewport { height: 64vh; }
+      .side-panel { border-left: none; border-top: 1px solid var(--line); }
+      .brand-sub, .gpu-pill { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">JV</div>
+      <div>
+        <div class="brand-title">JoyAI 实时视频编辑 Pro</div>
+        <div class="brand-sub">流式角色替换 · 换装 · 换背景 · 风格迁移</div>
+      </div>
+    </div>
+
+    <nav class="mode-tabs" id="modeTabs" aria-label="编辑模式">
+      <button type="button" class="mode-tab active" data-mode="character-replacement" aria-pressed="true">🎭 角色替换</button>
+      <button type="button" class="mode-tab" data-mode="virtual-tryon" aria-pressed="false">👔 虚拟换装</button>
+      <button type="button" class="mode-tab" data-mode="background-swap" aria-pressed="false">🌆 背景替换</button>
+      <button type="button" class="mode-tab" data-mode="style-transfer" aria-pressed="false">🎨 风格迁移</button>
+      <button type="button" class="mode-tab" data-mode="mixed" aria-pressed="false">✨ 混合编辑</button>
+    </nav>
+
+    <div class="top-right">
+      <div class="gpu-pill" id="gpuPill" title="当前在线 GPU 状态">
+        <span class="dot ok" id="gpuDot"></span>
+        <span id="gpuText">正在连接算力节点…</span>
+      </div>
+      <a class="btn-ghost" id="classicLink" href="__V2V_PREFIX__/classic" title="切换到官方原版调试页面">官方原版</a>
+      <a class="btn-ghost" href="/" title="返回 Colab2API 管理面板">返回面板</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Live Stage -->
+    <section class="stage-col">
+      <div class="stage-toolbar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="seg-group" id="sourceTabs" role="group" aria-label="输入视频源">
+            <button type="button" class="seg-btn active" data-source="camera" aria-pressed="true">📷 摄像头</button>
+            <button type="button" class="seg-btn" data-source="file" aria-pressed="false">🎬 本地视频</button>
+            <button type="button" class="seg-btn" data-source="screen" aria-pressed="false">🖥️ 屏幕窗口</button>
+          </div>
+          <select class="toolbar-select" id="cameraSelect" title="选择摄像头设备" aria-label="选择摄像头设备">
+            <option value="">默认摄像头</option>
+          </select>
+          <input type="file" id="videoFileInput" accept="video/mp4,video/webm,video/quicktime" style="display:none;" />
+          <button type="button" class="btn-ghost" id="pickVideoBtn" style="display:none;">选择 MP4 视频</button>
+          <button type="button" class="btn-ghost" id="mirrorBtn" aria-pressed="true" title="水平镜像开关">🪞 镜像：开</button>
+        </div>
+
+        <div class="seg-group" id="viewTabs" role="group" aria-label="预览布局">
+          <button type="button" class="seg-btn active" data-view="dual" aria-pressed="true">左右对比</button>
+          <button type="button" class="seg-btn" data-view="slider" aria-pressed="false">卷帘对比</button>
+          <button type="button" class="seg-btn" data-view="single" aria-pressed="false">大屏纯净</button>
+        </div>
+      </div>
+
+      <div class="stage-viewport" id="stageViewport">
+        <!-- Dual / Single Mode -->
+        <div class="dual-wrap" id="dualWrap">
+          <div class="pane" id="inputPane">
+            <span class="pane-badge"><span class="dot" id="inDot"></span>原始画面</span>
+            <video id="srcVideo" autoplay playsinline muted class="mirrored"></video>
+            <div class="pane-overlay" id="inputOverlay">
+              <div class="ov-ico">📷</div>
+              <div class="ov-title">等待视频信号接入</div>
+              <div class="ov-desc">点击下方「开始实时编辑」自动开启摄像头，或切换为本地视频 / 屏幕捕获。</div>
+            </div>
+          </div>
+
+          <div class="pane pane-output" id="outputPane">
+            <span class="pane-badge"><span class="dot" id="outDot"></span><span id="outModeBadge">AI 角色替换</span></span>
+            <span class="pane-hud" id="outHud">待机 · 480×840</span>
+            <canvas id="outCanvas" width="480" height="840"></canvas>
+            <div class="pane-overlay" id="outputOverlay">
+              <div class="ov-ico" id="outOvIco">✨</div>
+              <div class="ov-title" id="outOvTitle">准备就绪</div>
+              <div class="ov-desc" id="outOvDesc">在右侧上传角色参考图或选择快捷预设，点击「开始实时编辑」体验实时流式换脸与编辑。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Slider Compare Mode -->
+        <div class="slider-wrap" id="sliderWrap">
+          <canvas id="sliderOutCanvas" width="480" height="840"></canvas>
+          <canvas id="sliderInCanvas" width="480" height="840" style="clip-path: inset(0 50% 0 0);"></canvas>
+          <span class="pane-badge" style="left:10px;">原画面</span>
+          <span class="pane-badge" style="left:auto;right:10px;border-color:rgba(99,102,241,0.5);">AI 实时输出</span>
+          <div class="slider-divider" id="sliderDivider" role="slider" tabindex="0" aria-label="对比分割线位置" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50">
+            <div class="slider-knob">⇄</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Hidden capture canvas -->
+      <canvas id="captureCanvas" width="480" height="840" style="display:none;"></canvas>
+
+      <div class="stage-dock">
+        <div class="dock-left">
+          <button type="button" class="btn-primary" id="startBtn">▶ 开始实时编辑</button>
+          <button type="button" class="btn-danger" id="stopBtn" style="display:none;">⏹ 停止推流</button>
+          <button type="button" class="btn-ghost" id="snapshotBtn" title="保存当前左右对比高清截图">📸 抓拍对比图</button>
+          <button type="button" class="btn-ghost" id="recordBtn" title="实时录制 AI 输出视频并下载">🔴 录制视频</button>
+          <button type="button" class="btn-ghost" id="resetKvBtn" title="重置画面缓存以消除长播漂移">🔄 重置缓存</button>
+        </div>
+
+        <div class="dock-right">
+          <div class="metric-strip">
+            <span>帧率 <b id="mFps">0.0</b> FPS</span>
+            <span>延迟 <b id="mRtt">--</b> ms</span>
+            <span>已出帧 <b id="mFrames">0</b></span>
+            <span>状态 <b id="mState">待机</b></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Control Panel -->
+    <aside class="side-panel">
+      <div class="side-scroll">
+        <!-- Reference Image Card -->
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title" id="refCardTitle">🖼️ 角色参考图（核心驱动）</div>
+            <span class="card-sub" id="refCardTip">支持拖拽 / Ctrl+V 粘贴</span>
+          </div>
+          <div class="ref-drop" id="refDrop" role="button" tabindex="0" aria-label="上传或拖入参考图片">
+            <div class="ref-thumb" id="refThumb">＋</div>
+            <div class="ref-meta">
+              <div class="ref-meta-title" id="refMetaTitle">点击或拖入目标角色/人脸照片</div>
+              <div class="ref-meta-desc" id="refMetaDesc">建议使用光线清晰的正面或半身人像，推流期间更换参考图可秒级热切换角色。</div>
+            </div>
+          </div>
+          <input type="file" id="refFileInput" accept="image/png,image/jpeg,image/webp" style="display:none;" />
+          <div class="ref-actions">
+            <button type="button" class="btn-ghost" id="captureRefBtn">📷 截取当前画面作参考</button>
+            <button type="button" class="btn-ghost" id="clearRefBtn">✕ 清除参考图</button>
+          </div>
+          <div>
+            <div class="card-hd" style="margin-bottom:6px;">
+              <span class="card-sub">本地素材库（点击即选中，推流中可一键热切换）</span>
+              <span class="card-sub" id="libCount">0 张</span>
+            </div>
+            <div class="lib-grid" id="libGrid"></div>
+          </div>
+        </div>
+
+        <!-- Mode Quick Presets -->
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title" id="presetCardTitle">⚡ 一键快捷预设</div>
+            <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-2);cursor:pointer;">
+              <input type="checkbox" id="autoApplyPreset" checked /> 推流中点选即切换
+            </label>
+          </div>
+          <div class="preset-grid" id="presetGrid"></div>
+        </div>
+
+        <!-- Instruction Box -->
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">✍️ 编辑指令（支持中文 / 英文）</div>
+            <span class="card-sub">Ctrl + Enter 立即生效</span>
+          </div>
+          <textarea class="prompt-area" id="promptInput" aria-label="编辑指令" placeholder="例如：把画面中的人物实时替换为参考图中的角色，保持原动作、转头角度、表情、服装与背景不变…"></textarea>
+        </div>
+
+        <!-- Advanced Settings & OBS Command -->
+        <details class="adv">
+          <summary>⚙️ 高级推理参数 & OBS 推流命令 <span>▾</span></summary>
+          <div class="adv-body">
+            <div class="form-row">
+              <span>推流目标帧率</span>
+              <select id="fpsSelect">
+                <option value="24" selected>24 FPS（流畅推荐）</option>
+                <option value="20">20 FPS（均衡）</option>
+                <option value="16">16 FPS（弱网低带宽）</option>
+                <option value="12">12 FPS（极速省流）</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <span>画面传输质量（<span id="qualVal">85</span>）</span>
+              <input type="range" id="qualRange" min="60" max="95" value="85" style="width:130px;" />
+            </div>
+            <div class="form-row">
+              <span>人物检测模式</span>
+              <select id="detectModeSelect">
+                <option value="near" selected>近景人像 / 半身直播（推荐）</option>
+                <option value="full_body">全身出镜模式</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <span>防漂移 KV 重置周期</span>
+              <select id="kvResetSelect">
+                <option value="600">600 帧（约 25 秒）</option>
+                <option value="2400">2400 帧（约 100 秒）</option>
+                <option value="7200" selected>7200 帧（约 5 分钟，长播推荐）</option>
+                <option value="0">关闭自动重置</option>
+              </select>
+            </div>
+            <label class="toggle-row">
+              <span>静态画面防抖（freeze_kv_on_static）</span>
+              <input type="checkbox" id="freezeStaticChk" checked />
+            </label>
+            <div style="margin-top:4px;">
+              <div class="card-hd" style="margin-bottom:5px;">
+                <span class="card-sub">OBS 直播桥接命令（含音画延迟对齐）</span>
+                <button type="button" class="btn-ghost" id="copyObsBtn" style="padding:3px 8px;font-size:11px;">复制命令</button>
+              </div>
+              <div class="obs-code" id="obsCmdBox"></div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="side-footer">
+        <button type="button" class="btn-primary btn-apply" id="applyBtn">⚡ 立即应用 / 直播中热切换</button>
+        <div class="toggle-row" style="font-size:11px;color:var(--text-2);">
+          <span id="footerHint">提示：开启实时推流后，修改参考图或指令可零断连秒级热切换</span>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script>
+    (() => {
+      const V2V_PREFIX = "__V2V_PREFIX__";
+      const WS_URL_TEMPLATE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}__V2V_PREFIX__/ws`;
+      const TOKEN_QS = new URLSearchParams(location.search).get("token") || "";
+      const WS_URL = TOKEN_QS ? `${WS_URL_TEMPLATE}?token=${encodeURIComponent(TOKEN_QS)}` : WS_URL_TEMPLATE;
+      const META_URL = `${V2V_PREFIX}/studio-meta${TOKEN_QS ? `?token=${encodeURIComponent(TOKEN_QS)}` : ""}`;
+      const HEALTH_URL = `${V2V_PREFIX}/health${TOKEN_QS ? `?token=${encodeURIComponent(TOKEN_QS)}` : ""}`;
+
+      // Mode configs modeled on Vidu Stream Editing Pro
+      const MODE_CONFIG = {
+        "character-replacement": {
+          label: "角色替换",
+          badge: "AI 角色替换",
+          refTitle: "🖼️ 角色参考图（换脸 / 换人）",
+          refHint: "点击或拖入目标角色/人脸照片（支持 Ctrl+V）",
+          refDesc: "上传清晰正面或半身角色图，系统将锁定你的动作、表情与转头角度，实时替换为参考角色。",
+          presets: [
+            { name: "参考图真人换脸", tag: "需上传参考图 · 保留原衣背景", needsRef: true, prompt: "Replace the person's face and identity with the person from the reference image, matching every head turn, gaze direction, and facial expression, while keeping the original clothing and background unchanged" },
+            { name: "参考图整人替换", tag: "需上传参考图 · 全形象替换", needsRef: true, prompt: "Replace the subject completely with the character from the reference image including face, hair, and outfit, strictly preserving all head movements, body posture, gestures, and background" },
+            { name: "3D 精致虚拟男主播", tag: "纯指令 · 保留原衣与实景", prompt: "Replace the person's face and head with a stylized 3D animated handsome virtual male streamer wearing sleek black-rimmed glasses and styled hair, matching every head turn and expression while keeping the real clothing and background unchanged" },
+            { name: "二次元元气女主播", tag: "纯指令 · 跨次元形象", prompt: "Replace the subject with a vibrant anime-style young female virtual streamer with long dark hair and expressive eyes, matching all head movements, gestures, and lighting in the same environment" },
+            { name: "欧美电影男主角", tag: "纯指令 · 写实跨人种换脸", prompt: "Replace the person's face and hair with a charismatic European male film actor with short wavy brown hair and natural studio lighting, keeping exact head pose, expression, clothing, and background" },
+            { name: "银发赛博仿生人", tag: "纯指令 · 科幻角色替换", prompt: "Replace the subject with a futuristic silver-haired cyberpunk android with subtle glowing facial seams and lifelike skin, preserving all facial expressions, clothing, and background" },
+          ],
+        },
+        "virtual-tryon": {
+          label: "虚拟换装",
+          badge: "AI 虚拟换装",
+          refTitle: "👔 服装参考图（实时虚拟试穿）",
+          refHint: "点击或拖入目标服装商品图 / 穿搭图",
+          refDesc: "上传平铺服装或模特穿搭参考图，镜头前的人将实时穿上该服饰，褶皱随动作自然贴合。",
+          presets: [
+            { name: "参考图实时试穿", tag: "需上传服装参考图", needsRef: true, prompt: "Change the person's outfit to match the clothing in the reference image accurately, keeping face identity, hair, gestures, foreground occlusions, and background completely natural and unchanged" },
+            { name: "深蓝定制商务西装", tag: "白衬衫 + 真丝领带", prompt: "Change the person's outfit into a sharp tailored dark navy business suit blazer over a crisp white dress shirt with a silk tie, keeping face, hair, expression, and background completely unchanged" },
+            { name: "黑色机车皮衣", tag: "白 T 内搭 · 酷感穿搭", prompt: "Change the person's upper clothing into a sleek black leather biker jacket with metallic zippers over a clean white crewneck t-shirt, keeping face, hair, and background completely unchanged" },
+            { name: "新中式国风立领外套", tag: "盘扣提花 · 东方美学", prompt: "Change the person's outfit into an elegant modern Chinese-style dark emerald silk jacket with traditional frog buttons and subtle embroidery, keeping face, hair, and background unchanged" },
+            { name: "米白针织开衫", tag: "温柔韩系 · 电商带货", prompt: "Change the person's top into a cozy cream-white chunky knit cardigan over a soft beige shirt, natural fabric folds following movement, keeping face and background unchanged" },
+            { name: "潮流机能冲锋衣", tag: "拼接户外风", prompt: "Change the person's jacket into a stylish dark charcoal and orange technical streetwear windbreaker jacket, keeping face identity and background completely unchanged" },
+          ],
+        },
+        "background-swap": {
+          label: "背景替换",
+          badge: "AI 背景替换",
+          refTitle: "🌆 场景参考图（可选）",
+          refHint: "可上传理想直播间 / 风景参考图",
+          refDesc: "上传场景参考图或直接点下方快捷布景，实时抠像并自动匹配人物边缘环境光。",
+          presets: [
+            { name: "赛博霓虹直播间", tag: "紫青氛围灯 · 边缘打光", prompt: "Change the background to a modern cozy cyberpunk neon-lit live streaming studio with soft purple and cyan rim lighting, keeping the person's face, hair, and clothing completely unchanged" },
+            { name: "东京高空日落落地窗", tag: "黄金时刻暖光", prompt: "Change the background to a luxury sunlit Tokyo skyscraper penthouse overlooking the city skyline at golden hour sunset with warm natural light, keeping the person completely unchanged" },
+            { name: "暖光巴黎咖啡馆", tag: "柔焦吊灯 · 氛围感", prompt: "Change the background to a warm softly lit Parisian coffee shop with golden bokeh pendant lights and wooden interior, keeping the person unchanged" },
+            { name: "高级原木直播间", tag: "电商带货 · 明亮质感", prompt: "Change the background to a bright minimalist luxury studio with warm oak wood wall panels, indoor plants, and soft diffused key lighting, keeping the person unchanged" },
+            { name: "阳光海滩椰林", tag: "户外度假风", prompt: "Change the background to a sunny tropical beach with clear blue sky, gentle ocean waves, and swaying palm trees under natural daylight, keeping the person unchanged" },
+            { name: "未来感太空舱", tag: "科幻主题直播", prompt: "Change the background to the sleek observation deck of a futuristic orbital space station overlooking glowing Earth in space, keeping the person unchanged" },
+          ],
+        },
+        "style-transfer": {
+          label: "风格迁移",
+          badge: "AI 风格迁移",
+          refTitle: "🎨 风格参考图（可选）",
+          refHint: "可上传艺术画作 / 视觉风格图",
+          refDesc: "将整段实时视频重塑为 3D 动画、日系二次元、复古胶片或赛博视觉风格，动作帧帧同步。",
+          presets: [
+            { name: "3D 皮克斯动画风", tag: "电影级质感", prompt: "Transform the entire video into a high-end 3D Pixar-style animated film with expressive smooth lighting, rich textures, and vibrant colors while preserving exact motion and expressions" },
+            { name: "日系新海诚动漫", tag: "清透光影 · 2D 动画", prompt: "Transform the video into crisp Japanese anime cel-shaded art style inspired by Makoto Shinkai with luminous atmospheric lighting and clean linework, preserving exact motion" },
+            { name: "港风复古胶片", tag: "90 年代暖绿电影感", prompt: "Apply a moody 1990s Hong Kong cinema 35mm film aesthetic with subtle halation, warm amber highlights, emerald shadows, and fine film grain while keeping subject identity intact" },
+            { name: "赛博朋克霓虹美学", tag: "强对比未来感", prompt: "Restyle the entire scene into high-contrast cyberpunk neon cinema with glowing magenta and teal reflections and crisp futuristic atmosphere, preserving subject motion" },
+            { name: "水彩手绘插画", tag: "艺术创作感", prompt: "Transform the video into a delicate hand-painted watercolor illustration with soft pigment washes and subtle ink contours while preserving smooth temporal motion" },
+            { name: "黑白高级时尚大片", tag: "徕卡单色质感", prompt: "Transform the video into dramatic high-contrast monochrome Leica editorial photography with sculptural studio lighting and silver gelatin tones" },
+          ],
+        },
+        "mixed": {
+          label: "混合编辑",
+          badge: "AI 混合编辑",
+          refTitle: "✨ 综合参考图（角色 / 服装均可）",
+          refHint: "可配合指令同时修改角色、服装与背景",
+          refDesc: "一条指令同时完成「换脸 + 换装 + 换背景」多维编辑，适合沉浸式主题直播。",
+          presets: [
+            { name: "黑皮衣 + 巴黎咖啡馆", tag: "换装 + 换景全套重塑", prompt: "Change the person's outfit into a stylish black leather biker jacket over a white crewneck t-shirt and change the background to a warm softly lit Parisian coffee shop with bokeh lights, keeping face identity and natural motion" },
+            { name: "商务西装 + 总裁落地窗", tag: "精英职场全套", prompt: "Change the outfit into a tailored charcoal business suit with white shirt and change the background to a luxury high-rise executive office overlooking a glowing city skyline at dusk, keeping face identity unchanged" },
+            { name: "参考图换脸 + 霓虹直播间", tag: "换人 + 换景", needsRef: true, prompt: "Replace the person's face and identity with the reference image and change the background to a vibrant neon-lit modern live streaming studio, matching all head movements and expressions" },
+            { name: "国风长袍 + 烟雨江南", tag: "古风主题直播", prompt: "Change the outfit into flowing traditional Chinese white and ink-blue Hanfu robes and transform the background into a misty poetic Jiangnan courtyard with lanterns, keeping face identity and motion natural" },
+            { name: "宇航服 + 星际空间站", tag: "科幻沉浸主题", prompt: "Change the clothing into a sleek white futuristic astronaut suit and change the background to a starship bridge overlooking a glowing nebula, preserving face identity and expressions" },
+            { name: "参考图试穿 + 极简木质棚", tag: "电商直播一键套装", needsRef: true, prompt: "Dress the person in the outfit from the reference image and replace the background with a bright minimalist luxury fashion boutique studio with soft studio lighting, keeping face identity natural" },
+          ],
+        },
+      };
+
+      const WAIT_HINTS = {
+        too_close: ["👕", "距离镜头过近", "请稍微向后退一点，留出肩部与上身空间。"],
+        too_small: ["🔍", "人物画面过小", "请稍微靠近镜头，让人脸占比更清晰。"],
+        face_cut: ["🙂", "人脸未完整入镜", "请调整镜头角度，保持完整头部处于画面内。"],
+        off_center: ["🎯", "人物偏离画面中心", "请将人脸移至画面中央区域。"],
+        settling: ["✋", "正在锁定人物姿态", "请保持自然正视镜头约 0.5 秒以初始化画面…"],
+        no_face: ["👤", "未检测到清晰人脸", "请面向镜头并确保面部光线充足。"],
+        no_person: ["🚫", "画面中未检测到人物", "请进入摄像头拍摄范围内。"],
+        full_body_needed: ["🧍", "当前为全身模式", "请退后至全身入镜，或在高级设置切回「近景人像」。"],
+        pe_running: ["✨", "正在增强指令", "稍候片刻即将开始流式生成…"],
+      };
+
+      // DOM refs
+      const $ = (id) => document.getElementById(id);
+      const srcVideo = $("srcVideo");
+      const outCanvas = $("outCanvas");
+      const outCtx = outCanvas.getContext("2d");
+      const capCanvas = $("captureCanvas");
+      const capCtx = capCanvas.getContext("2d");
+      const sliderInCanvas = $("sliderInCanvas");
+      const sliderOutCanvas = $("sliderOutCanvas");
+      const sliderInCtx = sliderInCanvas.getContext("2d");
+      const sliderOutCtx = sliderOutCanvas.getContext("2d");
+
+      // State
+      let currentMode = new URLSearchParams(location.search).get("mode") || "character-replacement";
+      if (!MODE_CONFIG[currentMode]) currentMode = "character-replacement";
+      let currentSource = "camera";
+      let currentView = "dual";
+      let mirrored = true;
+      let refDataUrl = "";
+      let refName = "";
+      let selectedLibId = null;
+
+      let mediaStream = null;
+      let uploadedVideoUrl = null;
+      let ws = null;
+      let activeSessionId = "";
+      let isStreaming = false;
+      let isStarting = false;
+      let sendTimer = null;
+      let pingTimer = null;
+      let startTimeoutTimer = null;
+      let metaTimer = null;
+      let sliderRaf = null;
+      let seq = 0;
+      let recvFrames = 0;
+      let fpsWindow = [];
+      let rttSamples = [];
+      let pendingMeta = null;
+      let inflightSend = false;
+      let targetWidth = 480;
+      let targetHeight = 840;
+      let mediaRecorder = null;
+      let recStream = null;
+      let recordedChunks = [];
+      let recStartAt = 0;
+      let recTickTimer = null;
+
+      function isSafeImageDataUrl(url) {
+        return typeof url === "string" && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(url);
+      }
+
+      function syncStageAspectRatio(w, h) {
+        if (!w || !h) return;
+        const ratio = `${w} / ${h}`;
+        $("inputPane").style.aspectRatio = ratio;
+        $("outputPane").style.aspectRatio = ratio;
+        $("sliderWrap").style.aspectRatio = ratio;
+      }
+
+      // IndexedDB helper for persistent local Reference Library
+      const DB_NAME = "joyai_studio_refs_v1";
+      const STORE_NAME = "refs";
+      let idb = null;
+      function openDb() {
+        return new Promise((resolve) => {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.createObjectStore(STORE_NAME, { keyPath: "id" });
+            }
+          };
+          req.onsuccess = () => { idb = req.result; resolve(idb); };
+          req.onerror = () => resolve(null);
+        });
+      }
+      function dbGetAll() {
+        if (!idb) return Promise.resolve([]);
+        return new Promise((resolve) => {
+          const tx = idb.transaction(STORE_NAME, "readonly");
+          const req = tx.objectStore(STORE_NAME).getAll();
+          req.onsuccess = () => resolve((req.result || []).sort((a, b) => (b.at || 0) - (a.at || 0)));
+          req.onerror = () => resolve([]);
+        });
+      }
+      function dbPut(item) {
+        if (!idb) return Promise.resolve();
+        return new Promise((resolve) => {
+          const tx = idb.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).put(item);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      }
+      function dbDelete(id) {
+        if (!idb) return Promise.resolve();
+        return new Promise((resolve) => {
+          const tx = idb.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      }
+
+      // Toast
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = $("toast");
+        el.textContent = msg;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+      }
+
+      // Mode rendering
+      function setMode(mode, { keepPrompt = false } = {}) {
+        if (!MODE_CONFIG[mode]) return;
+        currentMode = mode;
+        const url = new URL(location.href);
+        url.searchParams.set("mode", mode);
+        history.replaceState(null, "", url.toString());
+
+        document.querySelectorAll(".mode-tab").forEach((b) => {
+          const active = b.dataset.mode === mode;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        const cfg = MODE_CONFIG[mode];
+        $("outModeBadge").textContent = cfg.badge;
+        $("refCardTitle").textContent = cfg.refTitle;
+        if (!refDataUrl) {
+          $("refMetaTitle").textContent = cfg.refHint;
+          $("refMetaDesc").textContent = cfg.refDesc;
+        }
+        renderPresets(cfg.presets);
+        if (!keepPrompt && cfg.presets.length) {
+          const pick = refDataUrl ? cfg.presets[0] : (cfg.presets.find((p) => !p.needsRef) || cfg.presets[0]);
+          $("promptInput").value = pick.prompt;
+          highlightPreset(pick.name);
+        }
+        updateObsCmd();
+      }
+
+      function highlightPreset(name) {
+        document.querySelectorAll(".preset-chip").forEach((c) => {
+          c.classList.toggle("active", c.dataset.name === name);
+        });
+      }
+
+      function renderPresets(list) {
+        const grid = $("presetGrid");
+        grid.replaceChildren();
+        list.forEach((p) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "preset-chip";
+          btn.dataset.name = p.name;
+          const nameEl = document.createElement("span");
+          nameEl.className = "preset-name";
+          nameEl.textContent = p.name;
+          const tagEl = document.createElement("span");
+          tagEl.className = "preset-tag";
+          tagEl.textContent = p.tag;
+          btn.append(nameEl, tagEl);
+          btn.onclick = () => {
+            $("promptInput").value = p.prompt;
+            highlightPreset(p.name);
+            updateObsCmd();
+            if (p.needsRef && !refDataUrl) {
+              showToast("提示：该预设建议配合上方「参考图」效果最佳");
+            }
+            if (isStreaming && $("autoApplyPreset").checked) {
+              applyLiveChange(`已热切换至「${p.name}」`);
+            }
+          };
+          grid.appendChild(btn);
+        });
+      }
+
+      // Reference image handling
+      function setRefImage(dataUrl, name = "参考图", libId = null) {
+        const safeUrl = isSafeImageDataUrl(dataUrl) ? dataUrl : "";
+        refDataUrl = safeUrl;
+        refName = safeUrl ? (name || "") : "";
+        selectedLibId = safeUrl ? libId : null;
+        const cfg = MODE_CONFIG[currentMode];
+        const thumb = $("refThumb");
+        thumb.replaceChildren();
+        if (refDataUrl) {
+          const img = document.createElement("img");
+          img.src = refDataUrl;
+          img.alt = refName || "参考图";
+          thumb.append(img);
+          $("refMetaTitle").textContent = refName || "已加载参考图";
+          $("refMetaDesc").textContent = "已就绪：点击下方「立即应用 / 热切换」或直接开播生效。";
+        } else {
+          thumb.textContent = "＋";
+          $("refMetaTitle").textContent = cfg.refHint;
+          $("refMetaDesc").textContent = cfg.refDesc;
+        }
+        document.querySelectorAll(".lib-item").forEach((el) => {
+          el.classList.toggle("selected", el.dataset.id === String(selectedLibId));
+        });
+      }
+
+      async function saveAndSelectImageFile(file) {
+        if (!file || !file.type.startsWith("image/")) {
+          showToast("请选择 PNG / JPG / WebP 图片文件");
+          return;
+        }
+        if (file.size > 20 * 1024 * 1024) {
+          showToast("参考图片不能超过 20 MB");
+          return;
+        }
+        let img;
+        try {
+          // Compress oversized images to <= 1024px to keep WS start payload snappy
+          img = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => {
+              const im = new Image();
+              im.onload = () => resolve(im);
+              im.onerror = () => reject(new Error("图片解析失败"));
+              im.src = r.result;
+            };
+            r.onerror = () => reject(new Error("文件读取失败"));
+            r.readAsDataURL(file);
+          });
+        } catch {
+          showToast("图片解析失败，请更换有效的 PNG / JPG / WebP 文件");
+          return;
+        }
+        const maxSide = 1024;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const c = document.createElement("canvas");
+        c.width = Math.max(64, Math.round(img.width * scale));
+        c.height = Math.max(64, Math.round(img.height * scale));
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        const dataUrl = c.toDataURL("image/jpeg", 0.92);
+
+        const id = "ref_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+        const cleanName = (file.name || "粘贴参考图").replace(/\.[^.]+$/, "").slice(0, 14);
+        await dbPut({ id, name: cleanName, dataUrl, at: Date.now() });
+        await renderLibrary();
+        setRefImage(dataUrl, cleanName, id);
+        showToast(`已载入参考图「${cleanName}」`);
+        if (isStreaming && $("autoApplyPreset").checked) {
+          applyLiveChange(`已热切换参考图「${cleanName}」`);
+        }
+      }
+
+      async function renderLibrary() {
+        const items = (await dbGetAll()).filter((item) => isSafeImageDataUrl(item.dataUrl));
+        $("libCount").textContent = `${items.length} 张`;
+        const grid = $("libGrid");
+        grid.replaceChildren();
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.style.cssText = "grid-column:1/-1;font-size:11px;color:var(--text-2);padding:6px 2px;";
+          empty.textContent = "上传或粘贴过的角色/服装图将自动保存在这里，方便直播中一键秒切。";
+          grid.append(empty);
+          return;
+        }
+        items.slice(0, 12).forEach((item) => {
+          const labelText = String(item.name || "参考图");
+          const div = document.createElement("div");
+          div.className = "lib-item" + (item.id === selectedLibId ? " selected" : "");
+          div.dataset.id = item.id;
+          div.tabIndex = 0;
+          div.setAttribute("role", "button");
+          div.setAttribute("aria-label", `选用参考图 ${labelText}`);
+
+          const img = document.createElement("img");
+          img.src = item.dataUrl;
+          img.alt = "";
+          const label = document.createElement("span");
+          label.className = "lib-label";
+          label.textContent = labelText;
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "lib-del";
+          delBtn.title = "删除";
+          delBtn.setAttribute("aria-label", `删除参考图 ${labelText}`);
+          delBtn.textContent = "×";
+          div.append(img, label, delBtn);
+
+          const selectItem = () => {
+            setRefImage(item.dataUrl, labelText, item.id);
+            if (isStreaming && $("autoApplyPreset").checked) {
+              applyLiveChange(`已热切换参考图「${labelText}」`);
+            } else {
+              showToast(`已选中「${labelText}」`);
+            }
+          };
+          div.onclick = (e) => {
+            if (e.target === delBtn) return;
+            selectItem();
+          };
+          div.onkeydown = (e) => {
+            if (e.target !== div) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              selectItem();
+            }
+          };
+          delBtn.onclick = async (e) => {
+            e.stopPropagation();
+            await dbDelete(item.id);
+            if (selectedLibId === item.id) setRefImage("", "", null);
+            await renderLibrary();
+          };
+          grid.appendChild(div);
+        });
+      }
+
+      // View mode (dual / slider / single)
+      function setView(view) {
+        currentView = view;
+        document.querySelectorAll("#viewTabs .seg-btn").forEach((b) => {
+          const active = b.dataset.view === view;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        if (view === "slider") {
+          $("dualWrap").style.display = "none";
+          $("sliderWrap").style.display = "block";
+          startSliderInputMirror();
+        } else {
+          $("sliderWrap").style.display = "none";
+          $("dualWrap").style.display = "flex";
+          $("inputPane").style.display = view === "single" ? "none" : "flex";
+          stopSliderInputMirror();
+        }
+      }
+
+      function drawSourceCroppedTo(ctx, w, h, mirrorFlag) {
+        const vw = srcVideo.videoWidth;
+        const vh = srcVideo.videoHeight;
+        if (!vw || !vh) return false;
+        const srcRatio = vw / vh;
+        const dstRatio = w / h;
+        let sx = 0, sy = 0, sw = vw, sh = vh;
+        if (srcRatio > dstRatio) {
+          sw = vh * dstRatio;
+          sx = (vw - sw) / 2;
+        } else {
+          sh = vw / dstRatio;
+          sy = (vh - sh) / 2;
+        }
+        ctx.save();
+        if (mirrorFlag) {
+          ctx.translate(w, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(srcVideo, sx, sy, sw, sh, 0, 0, w, h);
+        ctx.restore();
+        return true;
+      }
+
+      function startSliderInputMirror() {
+        stopSliderInputMirror();
+        const tick = () => {
+          if (currentView !== "slider") return;
+          drawSourceCroppedTo(sliderInCtx, sliderInCanvas.width, sliderInCanvas.height, mirrored && currentSource === "camera");
+          sliderRaf = requestAnimationFrame(tick);
+        };
+        sliderRaf = requestAnimationFrame(tick);
+      }
+      function stopSliderInputMirror() {
+        if (sliderRaf) cancelAnimationFrame(sliderRaf);
+        sliderRaf = null;
+      }
+
+      // Slider dragging + keyboard control
+      (() => {
+        const wrap = $("sliderWrap");
+        const divider = $("sliderDivider");
+        let dragging = false;
+        let currentPct = 50;
+        const applyPct = (pct) => {
+          currentPct = Math.max(5, Math.min(95, pct));
+          divider.style.left = currentPct + "%";
+          divider.setAttribute("aria-valuenow", String(Math.round(currentPct)));
+          sliderInCanvas.style.clipPath = `inset(0 ${100 - currentPct}% 0 0)`;
+        };
+        const move = (clientX) => {
+          const rect = wrap.getBoundingClientRect();
+          if (!rect.width) return;
+          applyPct(((clientX - rect.left) / rect.width) * 100);
+        };
+        divider.addEventListener("pointerdown", (e) => { dragging = true; divider.setPointerCapture(e.pointerId); });
+        divider.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowLeft") { e.preventDefault(); applyPct(currentPct - 5); }
+          else if (e.key === "ArrowRight") { e.preventDefault(); applyPct(currentPct + 5); }
+          else if (e.key === "Home") { e.preventDefault(); applyPct(5); }
+          else if (e.key === "End") { e.preventDefault(); applyPct(95); }
+        });
+        window.addEventListener("pointermove", (e) => { if (dragging) move(e.clientX); });
+        window.addEventListener("pointerup", () => { dragging = false; });
+        window.addEventListener("pointercancel", () => { dragging = false; });
+        wrap.addEventListener("click", (e) => move(e.clientX));
+      })();
+
+      // Camera enumeration & Media Source management
+      async function refreshCameras() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const cams = devices.filter((d) => d.kind === "videoinput");
+          const sel = $("cameraSelect");
+          const prev = sel.value;
+          sel.innerHTML = "";
+          if (!cams.length) {
+            sel.innerHTML = `<option value="">未检测到摄像头</option>`;
+            return;
+          }
+          cams.forEach((d, idx) => {
+            const opt = document.createElement("option");
+            opt.value = d.deviceId;
+            opt.textContent = d.label || `摄像头 #${idx + 1}`;
+            sel.appendChild(opt);
+          });
+          if (prev && cams.some((c) => c.deviceId === prev)) sel.value = prev;
+        } catch {}
+      }
+
+      function stopMediaSource() {
+        if (mediaStream) {
+          mediaStream.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+          mediaStream = null;
+        }
+        srcVideo.pause();
+        srcVideo.srcObject = null;
+        if (currentSource !== "file") {
+          srcVideo.removeAttribute("src");
+        }
+        $("inDot").className = "dot";
+        $("inputOverlay").classList.remove("hidden");
+      }
+
+      function bindStreamTrackEnd(stream) {
+        stream.getVideoTracks().forEach((track) => {
+          track.onended = () => {
+            if (mediaStream !== stream) return;
+            stopMediaSource();
+            if (isStreaming || isStarting) {
+              stopStreaming(true);
+              setOutputOverlay(true, "📷", "视频信号源已断开", "摄像头或屏幕共享已结束，可重新开始实时编辑。");
+              showToast("视频信号源已停止");
+            }
+          };
+        });
+      }
+
+      async function ensureMediaSource() {
+        if (currentSource === "file") {
+          if (!uploadedVideoUrl) {
+            throw new Error("请先点击「选择 MP4 视频」载入本地测试视频。");
+          }
+          if (mediaStream) {
+            mediaStream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+            mediaStream = null;
+          }
+          srcVideo.classList.remove("mirrored");
+          srcVideo.loop = true;
+          srcVideo.muted = true;
+          if (srcVideo.src !== uploadedVideoUrl) {
+            srcVideo.srcObject = null;
+            srcVideo.src = uploadedVideoUrl;
+          }
+          await srcVideo.play();
+          $("inputOverlay").classList.add("hidden");
+          $("inDot").className = "dot ok";
+          return;
+        }
+
+        if (currentSource === "screen") {
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            throw new Error("当前浏览器环境不支持屏幕捕获（请使用 HTTPS 或 localhost 访问）。");
+          }
+          stopMediaSource();
+          mediaStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 24 }, audio: false });
+          bindStreamTrackEnd(mediaStream);
+          srcVideo.classList.remove("mirrored");
+          srcVideo.srcObject = mediaStream;
+          await srcVideo.play();
+          $("inputOverlay").classList.add("hidden");
+          $("inDot").className = "dot ok";
+          return;
+        }
+
+        // Camera
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("浏览器禁止访问摄像头：请通过 HTTPS 域名或 http://localhost:38542 打开本页。");
+        }
+        const devId = $("cameraSelect").value;
+        const constraints = {
+          audio: false,
+          video: devId
+            ? { deviceId: { exact: devId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }
+            : { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } },
+        };
+        stopMediaSource();
+        mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+        bindStreamTrackEnd(mediaStream);
+        srcVideo.classList.toggle("mirrored", mirrored);
+        srcVideo.srcObject = mediaStream;
+        await srcVideo.play();
+        $("inputOverlay").classList.add("hidden");
+        $("inDot").className = "dot ok";
+        await refreshCameras();
+      }
+
+      // Output overlay helper
+      function setOutputOverlay(show, ico = "✨", title = "", desc = "") {
+        const ov = $("outputOverlay");
+        if (!show) {
+          ov.classList.add("hidden");
+          return;
+        }
+        ov.classList.remove("hidden");
+        $("outOvIco").textContent = ico;
+        $("outOvTitle").textContent = title;
+        $("outOvDesc").textContent = desc;
+      }
+
+      // Build start payload
+      function makeStartPayload(sessionId) {
+        const fps = Number($("fpsSelect").value) || 24;
+        const quality = Number($("qualRange").value) || 85;
+        const kvReset = Number($("kvResetSelect").value);
+        const promptText = ($("promptInput").value || "").trim() || "Keep the person and scene consistent";
+        const payload = {
+          type: "start",
+          session_id: sessionId,
+          prompt: promptText,
+          width: targetWidth,
+          height: targetHeight,
+          num_inference_steps: 2,
+          use_pe: false,
+          detection_mode: $("detectModeSelect").value || "near",
+          seed: 42,
+          kv_reset_frames: Number.isFinite(kvReset) ? kvReset : 7200,
+          output_quality: quality,
+          fps,
+          output_codec: "mjpeg",
+          input_codec: "mjpeg",
+          freeze_kv_on_static: currentSource !== "file" && $("freezeStaticChk").checked,
+          static_diff_thresh: 0.5,
+        };
+        if (currentSource === "file") payload.source = "file";
+        if (refDataUrl) payload.ref_image = refDataUrl;
+        return payload;
+      }
+
+      function newSessionId() {
+        return "s_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      }
+
+      function sendStartNow() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        activeSessionId = newSessionId();
+        pendingMeta = null;
+        seq = 0;
+        ws.send(JSON.stringify(makeStartPayload(activeSessionId)));
+      }
+
+      function applyLiveChange(toastText = "已发送热切换指令…") {
+        if (!isStreaming || !ws || ws.readyState !== WebSocket.OPEN) {
+          startStreaming();
+          return;
+        }
+        sendStartNow();
+        showToast(toastText);
+      }
+
+      function stopFrameLoop() {
+        if (sendTimer) clearInterval(sendTimer);
+        sendTimer = null;
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = null;
+        if (startTimeoutTimer) clearTimeout(startTimeoutTimer);
+        startTimeoutTimer = null;
+        inflightSend = false;
+      }
+
+      function startFrameLoop() {
+        stopFrameLoop();
+        const fps = Number($("fpsSelect").value) || 24;
+        const intervalMs = Math.max(33, Math.round(1000 / fps));
+        const quality = Math.max(0.55, Math.min(0.95, (Number($("qualRange").value) || 85) / 100));
+
+        sendTimer = setInterval(() => {
+          if (!ws || ws.readyState !== WebSocket.OPEN || !activeSessionId || inflightSend) return;
+          if (ws.bufferedAmount > 512 * 1024) return;
+          const ok = drawSourceCroppedTo(capCtx, targetWidth, targetHeight, mirrored && currentSource === "camera");
+          if (!ok) return;
+          inflightSend = true;
+          const tCapture = Date.now();
+          const curSeq = ++seq;
+          const sid = activeSessionId;
+          capCanvas.toBlob((blob) => {
+            inflightSend = false;
+            if (!blob || !ws || ws.readyState !== WebSocket.OPEN || sid !== activeSessionId) return;
+            try {
+              ws.send(JSON.stringify({ session_id: sid, type: "frame_meta", seq: curSeq, t_capture_ms: tCapture }));
+              ws.send(blob);
+            } catch {}
+          }, "image/jpeg", quality);
+        }, intervalMs);
+
+        pingTimer = setInterval(() => {
+          if (!ws || ws.readyState !== WebSocket.OPEN || !activeSessionId) return;
+          try {
+            ws.send(JSON.stringify({ session_id: activeSessionId, type: "ping", t: Date.now(), recv: recvFrames }));
+          } catch {}
+        }, 2000);
+      }
+
+      function updateMetricsUi() {
+        const now = Date.now();
+        fpsWindow = fpsWindow.filter((t) => now - t <= 3000);
+        const fps = fpsWindow.length >= 2 ? (fpsWindow.length - 1) / ((fpsWindow[fpsWindow.length - 1] - fpsWindow[0]) / 1000) : 0;
+        const sortedRtt = [...rttSamples].sort((a, b) => a - b);
+        const p50 = sortedRtt.length ? sortedRtt[Math.floor(sortedRtt.length / 2)] : null;
+        $("mFps").textContent = fps.toFixed(1);
+        $("mRtt").textContent = p50 !== null ? Math.round(p50) : "--";
+        $("mFrames").textContent = String(recvFrames);
+        $("outHud").textContent = isStreaming
+          ? `LIVE · ${fps.toFixed(1)} FPS · ${p50 !== null ? Math.round(p50) + "ms" : "首帧预热"}`
+          : `待机 · ${targetWidth}×${targetHeight}`;
+      }
+
+      async function startStreaming() {
+        if (isStarting || isStreaming) return;
+        isStarting = true;
+        $("startBtn").disabled = true;
+        $("mState").textContent = "连接中…";
+        setOutputOverlay(true, "⏳", "正在接入算力节点…", "正在打开视频源并建立实时 WebSocket 隧道");
+
+        try {
+          await ensureMediaSource();
+        } catch (err) {
+          isStarting = false;
+          $("startBtn").disabled = false;
+          $("mState").textContent = "信号源错误";
+          setOutputOverlay(true, "⚠️", "无法获取视频信号", err.message || String(err));
+          showToast(err.message || "打开视频源失败");
+          return;
+        }
+
+        recvFrames = 0;
+        fpsWindow = [];
+        rttSamples = [];
+        let hadWsError = false;
+        const socket = new WebSocket(WS_URL);
+        ws = socket;
+        socket.binaryType = "arraybuffer";
+
+        if (startTimeoutTimer) clearTimeout(startTimeoutTimer);
+        startTimeoutTimer = setTimeout(() => {
+          if (ws !== socket || !isStarting) return;
+          hadWsError = true;
+          const msg = "连接算力节点超时，请确认 GPU 实例在线后重试";
+          showToast(msg);
+          setOutputOverlay(true, "⏱️", "连接超时", msg);
+          stopStreaming(true);
+        }, 20000);
+
+        socket.onmessage = async (event) => {
+          if (ws !== socket) return;
+          if (typeof event.data === "string") {
+            let msg;
+            try { msg = JSON.parse(event.data); } catch { return; }
+            if (msg.session_id && activeSessionId && msg.session_id !== activeSessionId) return;
+
+            if (msg.type === "queue_position") {
+              if (startTimeoutTimer) { clearTimeout(startTimeoutTimer); startTimeoutTimer = null; }
+              setOutputOverlay(true, "⏳", "正在排队等待 GPU 会话", `前方队列：${msg.ahead ?? msg.position ?? 0}`);
+              return;
+            }
+            if (msg.type === "session_granted") {
+              if (startTimeoutTimer) { clearTimeout(startTimeoutTimer); startTimeoutTimer = null; }
+              sendStartNow();
+              setOutputOverlay(true, "⚡", "GPU 已授权，正在初始化编辑上下文…", "约 0.5–1.5 秒输出首帧");
+              return;
+            }
+            if (msg.type === "started") {
+              if (startTimeoutTimer) { clearTimeout(startTimeoutTimer); startTimeoutTimer = null; }
+              if (Number(msg.width) > 0 && Number(msg.height) > 0) {
+                targetWidth = Number(msg.width);
+                targetHeight = Number(msg.height);
+                capCanvas.width = outCanvas.width = sliderInCanvas.width = sliderOutCanvas.width = targetWidth;
+                capCanvas.height = outCanvas.height = sliderInCanvas.height = sliderOutCanvas.height = targetHeight;
+                syncStageAspectRatio(targetWidth, targetHeight);
+                updateObsCmd();
+              }
+              isStarting = false;
+              isStreaming = true;
+              $("startBtn").style.display = "none";
+              $("startBtn").disabled = false;
+              $("stopBtn").style.display = "inline-flex";
+              $("outDot").className = "dot live";
+              $("mState").textContent = "实时推流中";
+              setOutputOverlay(false);
+              startFrameLoop();
+              updateMetricsUi();
+              return;
+            }
+            if (msg.type === "output_frame") {
+              pendingMeta = msg;
+              return;
+            }
+            if (msg.type === "chunk_done") {
+              try { ws.send(JSON.stringify({ session_id: activeSessionId, type: "ack", recv: recvFrames })); } catch {}
+              return;
+            }
+            if (msg.type === "waiting_face" || msg.type === "no_person") {
+              const info = WAIT_HINTS[msg.reason] || WAIT_HINTS.no_face;
+              setOutputOverlay(true, info[0], info[1], info[2]);
+              return;
+            }
+            if (msg.type === "session_reset") {
+              showToast("已自动刷新画面上下文");
+              return;
+            }
+            if (msg.type === "error") {
+              hadWsError = true;
+              const errMsg = msg.message || "远端推理服务返回错误";
+              showToast(errMsg);
+              setOutputOverlay(true, "❌", "推理异常", errMsg);
+              stopStreaming(true);
+              return;
+            }
+            return;
+          }
+
+          // Binary JPEG output frame
+          if (!isStreaming) return;
+          const meta = pendingMeta;
+          pendingMeta = null;
+          setOutputOverlay(false);
+          recvFrames += 1;
+          if (recvFrames % 4 === 0) {
+            try { ws.send(JSON.stringify({ session_id: activeSessionId, type: "ack", recv: recvFrames })); } catch {}
+          }
+          const now = Date.now();
+          fpsWindow.push(now);
+          if (meta && meta.t_capture_ms) {
+            const rtt = Math.max(0, now - Number(meta.t_capture_ms));
+            rttSamples.push(rtt);
+            if (rttSamples.length > 60) rttSamples.shift();
+          }
+          try {
+            const blob = new Blob([event.data], { type: "image/jpeg" });
+            const bmp = await createImageBitmap(blob);
+            try {
+              if (ws === socket && isStreaming) {
+                outCtx.drawImage(bmp, 0, 0, outCanvas.width, outCanvas.height);
+                if (currentView === "slider") {
+                  sliderOutCtx.drawImage(bmp, 0, 0, sliderOutCanvas.width, sliderOutCanvas.height);
+                }
+              }
+            } finally {
+              bmp.close();
+            }
+          } catch {}
+          updateMetricsUi();
+        };
+
+        socket.onerror = () => {
+          if (ws !== socket) return;
+          hadWsError = true;
+          showToast("WebSocket 连接失败，请确认已登录面板且 GPU 实例在线");
+        };
+
+        socket.onclose = (ev) => {
+          if (ws !== socket) return;
+          const abnormal = hadWsError || isStarting || (ev.code && ev.code !== 1000 && ev.code !== 1005);
+          if (abnormal) {
+            const authHint = ev.code === 4401 || ev.code === 1008
+              ? "鉴权未通过或登录已过期，请返回面板重新登录后重试。"
+              : (ev.reason || `实时连接已断开（代码 ${ev.code || "异常"}），请确认 GPU 实例在线后重试。`);
+            setOutputOverlay(true, "⚠️", "实时连接已中断", authHint);
+            stopStreaming(true);
+          } else {
+            stopStreaming(false);
+          }
+        };
+      }
+
+      function stopStreaming(keepOverlay = false, { releaseMedia = false } = {}) {
+        stopFrameLoop();
+        if (mediaRecorder && mediaRecorder.state === "recording") toggleRecording();
+        if (ws) {
+          const old = ws;
+          ws = null;
+          try {
+            if (old.readyState === WebSocket.OPEN && activeSessionId) {
+              old.send(JSON.stringify({ session_id: activeSessionId, type: "stop" }));
+            }
+            old.close();
+          } catch {}
+        }
+        if (releaseMedia || currentSource === "screen") {
+          stopMediaSource();
+        }
+        isStarting = false;
+        isStreaming = false;
+        activeSessionId = "";
+        pendingMeta = null;
+        $("startBtn").style.display = "inline-flex";
+        $("startBtn").disabled = false;
+        $("stopBtn").style.display = "none";
+        $("outDot").className = "dot";
+        $("mState").textContent = "已停止";
+        if (!keepOverlay) {
+          setOutputOverlay(true, "✨", "推流已停止", "随时可重新点击「开始实时编辑」继续体验。");
+        }
+        updateMetricsUi();
+      }
+
+      // Snapshot side-by-side PNG download
+      function downloadSnapshot() {
+        if (recvFrames === 0) {
+          showToast("暂无已生成的 AI 画面可供抓拍");
+          return;
+        }
+        const c = document.createElement("canvas");
+        c.width = targetWidth * 2;
+        c.height = targetHeight;
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#090b10";
+        ctx.fillRect(0, 0, c.width, c.height);
+        drawSourceCroppedTo(ctx, targetWidth, targetHeight, mirrored && currentSource === "camera");
+        ctx.drawImage(outCanvas, targetWidth, 0, targetWidth, targetHeight);
+        const a = document.createElement("a");
+        a.href = c.toDataURL("image/png");
+        a.download = `joyai_${currentMode}_${Date.now()}.png`;
+        a.click();
+        showToast("已保存高清左右对比截图");
+      }
+
+      function cleanupRecorderUi() {
+        clearInterval(recTickTimer);
+        recTickTimer = null;
+        if (recStream) {
+          recStream.getTracks().forEach((t) => t.stop());
+          recStream = null;
+        }
+        mediaRecorder = null;
+        const btn = $("recordBtn");
+        btn.classList.remove("btn-rec-active");
+        btn.textContent = "🔴 录制视频";
+      }
+
+      // Local recording via MediaRecorder
+      function toggleRecording() {
+        const btn = $("recordBtn");
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          try { mediaRecorder.stop(); } catch { cleanupRecorderUi(); }
+          return;
+        }
+        if (!isStreaming) {
+          showToast("请先开启实时编辑推流后再录制");
+          return;
+        }
+        if (typeof MediaRecorder === "undefined" || !outCanvas.captureStream) {
+          showToast("当前浏览器不支持画布录制");
+          return;
+        }
+        recordedChunks = [];
+        recStream = outCanvas.captureStream(Number($("fpsSelect").value) || 24);
+        const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
+        const rec = new MediaRecorder(recStream, mime ? { mimeType: mime, videoBitsPerSecond: 4_000_000 } : undefined);
+        mediaRecorder = rec;
+        rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
+        rec.onerror = () => {
+          cleanupRecorderUi();
+          showToast("录制发生异常，已停止录制");
+        };
+        rec.onstop = () => {
+          const chunks = recordedChunks;
+          recordedChunks = [];
+          cleanupRecorderUi();
+          if (!chunks.length) return;
+          const blob = new Blob(chunks, { type: mime || "video/webm" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `joyai_${currentMode}_${Date.now()}.webm`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          showToast("录制完成，视频已自动下载");
+        };
+        rec.start(250);
+        recStartAt = Date.now();
+        btn.classList.add("btn-rec-active");
+        recTickTimer = setInterval(() => {
+          const sec = Math.floor((Date.now() - recStartAt) / 1000);
+          btn.textContent = `⏹ 停止录制 (${sec}s)`;
+        }, 500);
+        showToast("开始录制实时输出视频…");
+      }
+
+      // Fetch live GPU telemetry from studio-meta
+      async function refreshGpuMeta() {
+        try {
+          const r = await fetch(META_URL, { cache: "no-store" });
+          if (r.status === 401 || r.status === 403) {
+            $("gpuDot").className = "dot warn";
+            $("gpuText").textContent = "鉴权已失效 · 请重新登录";
+            return;
+          }
+          if (!r.ok) {
+            $("gpuDot").className = "dot warn";
+            $("gpuText").textContent = `算力节点暂不可用 (${r.status})`;
+            return;
+          }
+          const d = await r.json();
+          const gpuShort = String(d.gpu_name || d.requested_gpu || "GPU")
+            .replace("NVIDIA ", "")
+            .replace(" Server Edition", "");
+          const vramTxt = d.vram_total_mb ? `${(d.vram_used_mb / 1024).toFixed(1)}/${(d.vram_total_mb / 1024).toFixed(0)}G` : "";
+          const keepTxt = d.keep_alive ? "常驻在线" : (d.remaining_seconds != null ? `余 ${Math.ceil(d.remaining_seconds / 60)}分` : "在线");
+          $("gpuDot").className = d.ready ? "dot ok" : "dot warn";
+          $("gpuText").textContent = `${gpuShort}${vramTxt ? " · " + vramTxt : ""} · ${keepTxt}`;
+          if (d.width && d.height && !isStreaming) {
+            targetWidth = Number(d.width);
+            targetHeight = Number(d.height);
+            capCanvas.width = outCanvas.width = sliderInCanvas.width = sliderOutCanvas.width = targetWidth;
+            capCanvas.height = outCanvas.height = sliderInCanvas.height = sliderOutCanvas.height = targetHeight;
+            syncStageAspectRatio(targetWidth, targetHeight);
+            updateMetricsUi();
+            updateObsCmd();
+          }
+        } catch {
+          $("gpuDot").className = "dot warn";
+          $("gpuText").textContent = "算力状态检查失败";
+        }
+      }
+
+      function updateObsCmd() {
+        const prompt = ($("promptInput").value || "")
+          .replace(/\r?\n/g, " ")
+          .replace(/([\\"`$])/g, "\\$1");
+        const wsPub = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${V2V_PREFIX}/ws`;
+        const sortedRtt = [...rttSamples].sort((a, b) => a - b);
+        const delay = sortedRtt.length ? Math.round(sortedRtt[Math.floor(sortedRtt.length / 2)]) : 855;
+        const preset = targetWidth >= 700 ? "720p-v" : "480p-v";
+        $("obsCmdBox").textContent =
+`python scripts/joyai_rtmp_bridge.py \\
+  --ws-url "${wsPub}" \\
+  --token "<你的Access Key或渠道Key>" \\
+  --preset ${preset} \\
+  --input "rtmp://127.0.0.1:1935/live/obs" \\
+  --audio-delay-ms ${delay} \\
+  --kv-reset-frames ${$("kvResetSelect").value} \\
+  --prompt "${prompt}" \\
+  --output "rtmp://<直播间推流地址>/<推流码>"`;
+      }
+
+      // Event bindings
+      document.querySelectorAll(".mode-tab").forEach((b) => {
+        b.onclick = () => setMode(b.dataset.mode);
+      });
+      document.querySelectorAll("#viewTabs .seg-btn").forEach((b) => {
+        b.onclick = () => setView(b.dataset.view);
+      });
+      document.querySelectorAll("#sourceTabs .seg-btn").forEach((b) => {
+        b.onclick = () => {
+          const prevSource = currentSource;
+          currentSource = b.dataset.source;
+          document.querySelectorAll("#sourceTabs .seg-btn").forEach((x) => {
+            const active = x === b;
+            x.classList.toggle("active", active);
+            x.setAttribute("aria-pressed", String(active));
+          });
+          $("cameraSelect").style.display = currentSource === "camera" ? "" : "none";
+          $("pickVideoBtn").style.display = currentSource === "file" ? "" : "none";
+          $("mirrorBtn").style.display = currentSource === "camera" ? "" : "none";
+          if (prevSource !== currentSource && mediaStream && !isStreaming) {
+            stopMediaSource();
+          }
+          if (currentSource === "file" && !uploadedVideoUrl) $("videoFileInput").click();
+        };
+      });
+
+      $("cameraSelect").onchange = async () => {
+        if (currentSource === "camera" && mediaStream) {
+          try { await ensureMediaSource(); showToast("已切换摄像头设备"); } catch (e) { showToast(e.message); }
+        }
+      };
+      $("pickVideoBtn").onclick = () => $("videoFileInput").click();
+      $("videoFileInput").onchange = async (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        const nextUrl = URL.createObjectURL(f);
+        const prevUrl = uploadedVideoUrl;
+        uploadedVideoUrl = nextUrl;
+        $("pickVideoBtn").textContent = `🎬 ${f.name.slice(0, 14)}`;
+        try {
+          await ensureMediaSource();
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          showToast(`已载入本地视频：${f.name}`);
+        } catch (err) {
+          URL.revokeObjectURL(nextUrl);
+          uploadedVideoUrl = prevUrl;
+          showToast("本地视频加载失败：" + (err?.message || "不支持的视频格式"));
+        }
+      };
+      $("mirrorBtn").onclick = () => {
+        mirrored = !mirrored;
+        $("mirrorBtn").textContent = `🪞 镜像：${mirrored ? "开" : "关"}`;
+        $("mirrorBtn").setAttribute("aria-pressed", String(mirrored));
+        srcVideo.classList.toggle("mirrored", mirrored && currentSource === "camera");
+      };
+
+      // Ref upload / drag / paste / capture
+      $("refDrop").onclick = () => $("refFileInput").click();
+      $("refDrop").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          $("refFileInput").click();
+        }
+      });
+      $("refFileInput").onchange = (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (f) saveAndSelectImageFile(f);
+        e.target.value = "";
+      };
+      $("refDrop").addEventListener("dragover", (e) => { e.preventDefault(); $("refDrop").classList.add("dragover"); });
+      $("refDrop").addEventListener("dragleave", () => $("refDrop").classList.remove("dragover"));
+      $("refDrop").addEventListener("drop", (e) => {
+        e.preventDefault();
+        $("refDrop").classList.remove("dragover");
+        const f = e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) saveAndSelectImageFile(f);
+      });
+      window.addEventListener("paste", (e) => {
+        const items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        for (const it of items) {
+          if (it.type && it.type.startsWith("image/")) {
+            const f = it.getAsFile();
+            if (f) { saveAndSelectImageFile(f); break; }
+          }
+        }
+      });
+      $("clearRefBtn").onclick = () => {
+        setRefImage("", "", null);
+        showToast("已清除参考图");
+        if (isStreaming && $("autoApplyPreset").checked) applyLiveChange("已清除参考图并热更新");
+      };
+      $("captureRefBtn").onclick = async () => {
+        const ok = drawSourceCroppedTo(capCtx, targetWidth, targetHeight, mirrored && currentSource === "camera");
+        if (!ok) {
+          showToast("请先开启摄像头或加载本地视频后再截帧");
+          return;
+        }
+        const dataUrl = capCanvas.toDataURL("image/jpeg", 0.92);
+        const id = "ref_cap_" + Date.now();
+        const label = "实拍截帧";
+        await dbPut({ id, name: label, dataUrl, at: Date.now() });
+        await renderLibrary();
+        setRefImage(dataUrl, label, id);
+        showToast("已截取当前画面并加入素材库");
+      };
+
+      $("startBtn").onclick = startStreaming;
+      $("stopBtn").onclick = () => stopStreaming(false, { releaseMedia: true });
+      $("applyBtn").onclick = () => applyLiveChange("已热切换角色 / 指令，正在实时生效…");
+      $("resetKvBtn").onclick = () => {
+        if (!isStreaming) { showToast("当前未在推流"); return; }
+        applyLiveChange("已重置画面缓存");
+      };
+      $("snapshotBtn").onclick = downloadSnapshot;
+      $("recordBtn").onclick = toggleRecording;
+
+      $("promptInput").addEventListener("input", updateObsCmd);
+      $("promptInput").addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          applyLiveChange("快捷键触发热切换…");
+        }
+      });
+      $("qualRange").oninput = () => {
+        $("qualVal").textContent = $("qualRange").value;
+        if (isStreaming && ws && ws.readyState === WebSocket.OPEN && activeSessionId) {
+          try { ws.send(JSON.stringify({ session_id: activeSessionId, type: "set_output_quality", value: Number($("qualRange").value) })); } catch {}
+        }
+      };
+      $("fpsSelect").onchange = () => { if (isStreaming) startFrameLoop(); };
+      $("kvResetSelect").onchange = updateObsCmd;
+      $("copyObsBtn").onclick = async () => {
+        const text = $("obsCmdBox").textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("OBS 桥接命令已复制到剪贴板");
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          let ok = false;
+          try { ok = document.execCommand("copy"); } catch {}
+          ta.remove();
+          showToast(ok ? "OBS 桥接命令已复制到剪贴板" : "复制失败，请手动选中复制");
+        }
+      };
+
+      function cleanupAll() {
+        stopStreaming(true, { releaseMedia: true });
+        stopSliderInputMirror();
+        if (metaTimer) { clearInterval(metaTimer); metaTimer = null; }
+        if (recTickTimer) { clearInterval(recTickTimer); recTickTimer = null; }
+        if (uploadedVideoUrl) { URL.revokeObjectURL(uploadedVideoUrl); uploadedVideoUrl = null; }
+      }
+      window.addEventListener("pagehide", cleanupAll);
+      window.addEventListener("beforeunload", cleanupAll);
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) refreshGpuMeta();
+      });
+
+      // Init
+      (async () => {
+        if (TOKEN_QS) $("classicLink").href = `${V2V_PREFIX}/classic?token=${encodeURIComponent(TOKEN_QS)}`;
+        await openDb();
+        await renderLibrary();
+        setMode(currentMode);
+        refreshCameras();
+        refreshGpuMeta();
+        metaTimer = setInterval(() => { if (!document.hidden) refreshGpuMeta(); }, 15000);
+        // Probe health silently
+        try {
+          const hr = await fetch(HEALTH_URL, { cache: "no-store" });
+          if (hr.ok) {
+            const hd = await hr.json();
+            if (hd.ok && hd.runtime_loaded) $("mState").textContent = "算力就绪";
+          }
+        } catch {}
+      })();
+    })();
+  </script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Build the JoyAI-Video-Edit real-time streaming V2V bootstrap program for a Colab H100 kernel."""
+"""Build the JoyAI-Video-Edit real-time streaming V2V bootstrap program for a Colab H100/G4 kernel."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def build_joyai_bootstrap_script(
     tunnel_token: str = "",
     model_profile: ModelProfile | None = None,
 ) -> str:
-    """Build self-contained Colab H100 bootstrap script for JoyAI-Video-Edit v1.1 streaming V2V."""
+    """Build self-contained Colab H100/G4 bootstrap script for JoyAI-Video-Edit v1.1 streaming V2V."""
     profile = model_profile or ModelProfile(
         preset_id="joyai-v2v-480p",
         engine="joyai",
@@ -84,7 +84,7 @@ else:
     qwen_idle.configure(idle_minutes * 60, keep_alive=keep_alive_enabled)
 
 if not shutil.which("nvidia-smi"):
-    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 H100 后启动。")
+    raise RuntimeError("当前运行时没有 NVIDIA GPU。请重新选择 H100 或 G4 后启动。")
 hardware = subprocess.check_output(
     ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
     text=True,
@@ -108,9 +108,11 @@ try:
     ).strip().splitlines()[0].replace(".", "").strip()
 except Exception:
     compute_cap = "90"
+if not compute_cap.isascii() or not compute_cap.isdigit():
+    compute_cap = "90"
 
 if vram_mib > 0 and vram_mib < 28000:
-    raise RuntimeError(f"JoyAI-Video-Edit 至少需要 32GB+ 显存（推荐 H100 80GB），当前仅 {{vram_mib}} MiB。")
+    raise RuntimeError(f"JoyAI-Video-Edit 至少需要 32GB+ 显存（推荐 H100 80GB / G4 96GB），当前仅 {{vram_mib}} MiB。")
 
 root = Path("/content/joyai-v2v")
 root.mkdir(parents=True, exist_ok=True)
@@ -165,8 +167,41 @@ def model_is_ready(headers=None):
         return False
 
 
+def _safe_extract_tar(tgz_path, dest_dir):
+    dest_root = Path(dest_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if len(members) > 256:
+            raise ValueError("缓存压缩包条目数过多。")
+        safe_members = []
+        total_bytes = 0
+        for member in members:
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise ValueError(f"缓存压缩包包含不允许的特殊文件：{{member.name}}")
+            norm_name = member.name.replace("\\\\", "/")
+            if norm_name.startswith("/") or ".." in Path(norm_name).parts:
+                raise ValueError(f"缓存压缩包包含非法路径：{{member.name}}")
+            target = (dest_root / norm_name).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"缓存压缩包路径越界：{{member.name}}")
+            total_bytes += max(0, int(member.size))
+            if total_bytes > 512 * 1024 * 1024:
+                raise ValueError("缓存压缩包解压体积超限。")
+            safe_members.append(member)
+        try:
+            tf.extractall(dest_root, members=safe_members, filter="data")
+        except TypeError:
+            tf.extractall(dest_root, members=safe_members)
+
+
 def _ensure_joyomni_ops(repo_dir):
+    nofp8_marker = root / "joyomni_ops.nofp8"
     if importlib.util.find_spec("joyomni_ops") is not None:
+        if nofp8_marker.is_file():
+            env["JOYOMNI_FP8_IMG"] = "0"
+            env["JOYOMNI_FP8_TXT"] = "0"
+            return False
         return True
     arch_key = f"joyai_sm_{{compute_cap}}"
     wheel_dir = root / "wheels"
@@ -183,14 +218,14 @@ def _ensure_joyomni_ops(repo_dir):
             )
             if r.ok and len(r.content) > 1024:
                 cache_tgz.write_bytes(r.content)
-                with tarfile.open(cache_tgz, "r:gz") as tf:
-                    tf.extractall(wheel_dir)
+                _safe_extract_tar(cache_tgz, wheel_dir)
                 whls = sorted(wheel_dir.glob("joyomni_ops*.whl"))
                 if whls:
                     subprocess.run(
                         [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", str(whls[-1])],
                         check=True,
                     )
+                    nofp8_marker.unlink(missing_ok=True)
                     print(f"命中服务端 joyomni_ops 缓存（{{arch_key}}），免编译安装完成！", flush=True)
                     return True
         except Exception as exc:
@@ -199,13 +234,28 @@ def _ensure_joyomni_ops(repo_dir):
             cache_tgz.unlink(missing_ok=True)
 
     ops_dir = repo_dir / "deploy" / "joyomni_ops"
+    # PyTorch >= 2.13 / CUDA 13.0 headers require C++20; patch upstream setup.py (-std=c++17 -> -std=c++20).
+    setup_py = ops_dir / "setup.py"
+    if setup_py.is_file():
+        _setup_txt = setup_py.read_text(encoding="utf-8")
+        _patched_setup = _setup_txt.replace('"-std=c++17"', '"-std=c++20"').replace("'-std=c++17'", "'-std=c++20'")
+        if _patched_setup != _setup_txt:
+            setup_py.write_text(_patched_setup, encoding="utf-8")
+            print("已自动适配 PyTorch C++20：将 joyomni_ops/setup.py 编译标准更新为 -std=c++20。", flush=True)
+
     cutlass_dir = root / "cutlass"
-    if not cutlass_dir.exists():
+    if not (cutlass_dir / "include").is_dir():
+        shutil.rmtree(cutlass_dir, ignore_errors=True)
         print("正在拉取 CUTLASS (dcf215af) 用于编译 joyomni_ops FP8 算子…", flush=True)
         subprocess.run(["git", "clone", "--quiet", "https://github.com/NVIDIA/cutlass.git", str(cutlass_dir)], check=True)
         subprocess.run(["git", "-C", str(cutlass_dir), "checkout", "--quiet", "dcf215af"], check=True)
 
-    cuda_arch = f"{{compute_cap}}a" if int(compute_cap[:2]) >= 90 else compute_cap
+    cuda_arch = f"{{compute_cap}}a" if int(compute_cap) >= 90 else compute_cap
+    try:
+        _nvcc_ver = subprocess.check_output(["nvcc", "--version"], text=True).strip().splitlines()[-1]
+        print(f"检测到 CUDA 编译环境：{{_nvcc_ver}} · 目标架构 sm_{{cuda_arch}}", flush=True)
+    except Exception:
+        pass
     build_env = {{
         **env,
         "JOYOMNI_OPS_CUTLASS_DIR": str(cutlass_dir),
@@ -214,7 +264,7 @@ def _ensure_joyomni_ops(repo_dir):
     }}
     print(f"开始编译 joyomni_ops（sm_{{cuda_arch}}，首次完成后将自动回传缓存）…", flush=True)
     wheel_res = subprocess.run(
-        [sys.executable, "-m", "pip", "wheel", "--no-build-isolation", "--no-deps", "-w", str(wheel_dir), str(ops_dir)],
+        [sys.executable, "-m", "pip", "wheel", "-v", "--no-build-isolation", "--no-deps", "-w", str(wheel_dir), str(ops_dir)],
         env=build_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -227,6 +277,7 @@ def _ensure_joyomni_ops(repo_dir):
                 [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", str(whls[-1])],
                 check=True,
             )
+            nofp8_marker.unlink(missing_ok=True)
             if bin_cache_url and bin_cache_token:
                 try:
                     with tarfile.open(cache_tgz, "w:gz") as tf:
@@ -246,13 +297,24 @@ def _ensure_joyomni_ops(repo_dir):
             return True
 
     print("FP8 算子编译未成功，降级为 BF16 轻量版 joyomni_ops（JOYOMNI_OPS_NO_FP8=1）…", flush=True)
-    print((wheel_res.stdout or "")[-2000:], flush=True)
-    nofp8_env = {{**env, "JOYOMNI_OPS_NO_FP8": "1"}}
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(ops_dir)],
+    _wout = wheel_res.stdout or ""
+    _eidx = _wout.lower().find("error:")
+    print((_wout[max(0, _eidx - 300):_eidx + 2500] if _eidx >= 0 else _wout[-2500:]), flush=True)
+    shutil.rmtree(ops_dir / "build", ignore_errors=True)
+    nofp8_env = {{**env, "JOYOMNI_OPS_NO_FP8": "1", "JOYOMNI_OPS_CUDA_ARCHS": cuda_arch, "MAX_JOBS": str(os.cpu_count() or 8)}}
+    nofp8_res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-v", "--no-build-isolation", "--no-deps", str(ops_dir)],
         env=nofp8_env,
-        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
+    if nofp8_res.returncode != 0:
+        _nout = nofp8_res.stdout or ""
+        _nidx = _nout.lower().find("error:")
+        print((_nout[max(0, _nidx - 300):_nidx + 2500] if _nidx >= 0 else _nout[-2500:]), flush=True)
+        raise RuntimeError(f"BF16 轻量版 joyomni_ops 编译失败（rc={{nofp8_res.returncode}}）。")
+    nofp8_marker.write_text("1\\n", encoding="utf-8")
     env["JOYOMNI_FP8_IMG"] = "0"
     env["JOYOMNI_FP8_TXT"] = "0"
     return False
@@ -279,9 +341,11 @@ def ensure_joyai_server():
     for mod, pkg in (
         ("diffusers", "diffusers>=0.34.0"),
         ("accelerate", "accelerate>=1.4.0"),
+        ("peft", "peft>=0.15.0"),
         ("einops", "einops>=0.8.0"),
         ("cv2", "opencv-python-headless"),
         ("av", "av>=13.0.0"),
+        ("imageio_ffmpeg", "imageio-ffmpeg>=0.5.0"),
         ("fastapi", "fastapi>=0.115.0"),
         ("uvicorn", "uvicorn[standard]>=0.34.0"),
         ("websockets", "websockets>=14.0"),
@@ -371,9 +435,12 @@ def ensure_joyai_server():
         "--width", str(joyai_width),
         "--height", str(joyai_height),
         "--fps", str(joyai_fps),
+        "--pe-backend", joyai_pe_backend,
         "--host", "127.0.0.1",
         "--port", "18080",
     ]
+    if joyai_pe_backend == "none":
+        cmd.append("--no-use-pe")
     if face_onnx.is_file():
         cmd.extend(["--face-detector-onnx", str(face_onnx)])
 

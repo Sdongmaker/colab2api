@@ -76,13 +76,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "on",
         "reasoning_effort": "low",
         "laya_models": "",
-        "recommended_gpus": ["H100"],
-        "note": "8-bit Q8_0 完全体双分片（显存 ~35.6 GiB + 内存 ~20.3 GiB PLE）+ v6 Repair LoRA，H100 80GB 可开 1M 上下文",
+        "recommended_gpus": ["H100", "G4"],
+        "note": "8-bit Q8_0 完全体双分片（显存 ~35.6 GiB + 内存 ~20.3 GiB PLE）+ v6 Repair LoRA，H100 80GB / G4 96GB 可开 1M 上下文",
     },
     {
         "preset_id": "qwen4-ja-fixed",
         "engine": "llama_cpp",
-        "name": "Qwen4-35B-A3B Uncensored (MXFP4 · A100/H100)",
+        "name": "Qwen4-35B-A3B Uncensored (MXFP4 · A100/H100/G4)",
         "alias": "qwen4-ja-fixed",
         "repo": "soyaakinohara/Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF",
         "filename": "Qwen4-35B-A3B-Uncensored-ja-fixed-MXFP4-GGUF.gguf",
@@ -93,8 +93,8 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "on",
         "reasoning_effort": "low",
         "laya_models": "",
-        "recommended_gpus": ["A100", "H100"],
-        "note": "35B-A3B MoE（MXFP4 ~33 GB，A100 40GB 可开 1M 上下文）",
+        "recommended_gpus": ["A100", "H100", "G4"],
+        "note": "35B-A3B MoE（MXFP4 ~33 GB，A100 40GB / H100 / G4 可开 1M 上下文）",
     },
     {
         "preset_id": "qwen4-35b-a3b-official",
@@ -110,7 +110,7 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "on",
         "reasoning_effort": "low",
         "laya_models": "",
-        "recommended_gpus": ["A100", "H100"],
+        "recommended_gpus": ["A100", "H100", "G4"],
         "note": "官方原版通用/代码能力，支持 1M 上下文与自动识别文件大小",
     },
     {
@@ -127,7 +127,7 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "",
-        "recommended_gpus": ["T4", "L4", "A100", "H100"],
+        "recommended_gpus": ["T4", "L4", "A100", "H100", "G4"],
         "note": "Qwen3-14B 官方 Q4_K_M (~9.0 GB，T4/L4 全层满血入显存，关闭思考链首字延迟极低)",
     },
     {
@@ -144,8 +144,8 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "auto",
-        "recommended_gpus": ["T4", "L4", "A100", "H100"],
-        "note": "多卡型自适应多副本运行 Laya v0.5 Vega-U（T4×2 / L4×3 / A100×4-6 / H100×6 进程池，支持 new-api 与 /v1/systemone）",
+        "recommended_gpus": ["T4", "L4", "A100", "H100", "G4"],
+        "note": "多卡型自适应多副本运行 Laya v0.5 Vega-U（T4×2 / L4×3 / A100×4-6 / H100·G4×6 进程池，支持 new-api 与 /v1/systemone）",
     },
     {
         "preset_id": "laya-multilingual",
@@ -178,13 +178,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "",
-        "recommended_gpus": ["L4", "A100", "H100"],
+        "recommended_gpus": ["L4", "A100", "H100", "G4"],
         "note": "OpenBMB VoxCPM2 2B（48kHz 流式语音合成 + 中/日/英零样本声音克隆，显存 ~8 GB）",
     },
     {
         "preset_id": "flashhead-pro",
         "engine": "flashhead",
-        "name": "SoulX-FlashHead Pro 实时口型渲染 (H100 专属)",
+        "name": "SoulX-FlashHead Pro 实时口型渲染 (H100/G4 专属)",
         "alias": "flashhead-pro",
         "repo": "Soul-AILab/SoulX-FlashHead-1_3B",
         "filename": "",
@@ -195,13 +195,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "pro",
-        "recommended_gpus": ["H100"],
-        "note": "SoulX-FlashHead 1.3B Pro（Wan 2.1 VAE 高画质 + LOSSY_ACCEL 加速，H100 实时流式输出）",
+        "recommended_gpus": ["H100", "G4"],
+        "note": "SoulX-FlashHead 1.3B Pro（Wan 2.1 VAE 高画质 + LOSSY_ACCEL 加速，H100 / G4 实时流式输出）",
     },
     {
         "preset_id": "flashhead-lite",
         "engine": "flashhead",
-        "name": "SoulX-FlashHead Lite 极速口型渲染 (L4/A100/H100)",
+        "name": "SoulX-FlashHead Lite 极速口型渲染 (L4/A100/H100/G4)",
         "alias": "flashhead-lite",
         "repo": "Soul-AILab/SoulX-FlashHead-1_3B",
         "filename": "",
@@ -212,13 +212,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "lite",
-        "recommended_gpus": ["L4", "A100", "H100"],
+        "recommended_gpus": ["L4", "A100", "H100", "G4"],
         "note": "SoulX-FlashHead 1.3B Lite（LTX VAE 蒸馏版，90+ FPS 超低延迟，单卡可驱动多路直播流）",
     },
     {
         "preset_id": "joyai-v2v-480p",
         "engine": "joyai",
-        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (480p 竖屏 24FPS · H100)",
+        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (480p 竖屏 24FPS · H100/G4)",
         "alias": "joyai-v2v-480p",
         "repo": "jdopensource/JoyAI-Video-Edit",
         "filename": "",
@@ -229,13 +229,13 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "480x840@24,pe=none",
-        "recommended_gpus": ["H100"],
-        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时流式换装/换人/换背景（竖屏 480×840 @ 24 FPS，关闭本地 27B PE，H100 80GB 零抖动稳态）",
+        "recommended_gpus": ["H100", "G4"],
+        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时流式换装/换人/换背景（竖屏 480×840 @ 24 FPS，关闭本地 27B PE，支持 H100 80GB / G4 RTX PRO 6000 96GB）",
     },
     {
         "preset_id": "joyai-v2v-720p",
         "engine": "joyai",
-        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (720p 竖屏 20FPS · H100 高清)",
+        "name": "JoyAI-Video-Edit v1.1 实时换装/换背景 (720p 竖屏 20FPS · H100/G4 高清)",
         "alias": "joyai-v2v-720p",
         "repo": "jdopensource/JoyAI-Video-Edit",
         "filename": "",
@@ -246,8 +246,8 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "720x1248@20,pe=none",
-        "recommended_gpus": ["H100"],
-        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时高清流式编辑（竖屏 720×1248 @ 20 FPS，稳态显存 ~46.5 GiB，H100 80GB 专属）",
+        "recommended_gpus": ["H100", "G4"],
+        "note": "JoyAI-Video-Edit v1.1 (face++) 16B FP8 实时高清流式编辑（竖屏 720×1248 @ 20 FPS，稳态显存 ~46.5 GiB，支持 H100 80GB / G4 96GB）",
     },
     {
         "preset_id": "ssh-dev",
@@ -263,7 +263,7 @@ MODEL_PRESETS: tuple[dict[str, Any], ...] = (
         "reasoning": "off",
         "reasoning_effort": "off",
         "laya_models": "",
-        "recommended_gpus": ["T4", "L4", "A100", "H100"],
+        "recommended_gpus": ["T4", "L4", "A100", "H100", "G4"],
         "note": "干净 Ubuntu + GPU + SSH 反向隧道，可直接分发给组员独占使用，不暴露任何 Google 账号或面板信息",
     },
 )
@@ -292,11 +292,11 @@ def recommended_laya_replicas_for(gpu: str, vram_mib: int = 0) -> int:
     if vram_mib > 0:
         return 1
     g = str(gpu or "").upper()
-    if g == "H100":
+    if g in ("H100", "G4"):
         return 6
     if g == "A100":
         return 4
-    if g in ("L4", "G4"):
+    if g == "L4":
         return 3
     if g == "T4":
         return 2
@@ -308,28 +308,28 @@ def recommended_concurrency_for(gpu: str, engine: str = "llama_cpp") -> int:
     eng = str(engine or "").lower()
     g = str(gpu or "").upper()
     if eng == "laya":
-        if g == "H100":
+        if g in ("H100", "G4"):
             return 32
         if g == "A100":
             return 24
-        if g in ("L4", "G4"):
+        if g == "L4":
             return 18
         if g == "T4":
             return 12
         return 6
     if eng == "tts":
-        return 6 if g in ("A100", "H100") else 4
+        return 6 if g in ("A100", "H100", "G4") else 4
     if eng == "flashhead":
-        return 2 if g == "H100" else 1
+        return 2 if g in ("H100", "G4") else 1
     if eng == "joyai":
         return 1
     if eng == "ssh":
         return 1
-    if g == "H100":
+    if g in ("H100", "G4"):
         return 6
     if g == "A100":
         return 4
-    if g in ("L4", "G4"):
+    if g == "L4":
         return 2
     return 1
 

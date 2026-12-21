@@ -203,6 +203,12 @@ def test_v2v_http_and_ws_proxy_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
             assert r_h.status_code == 200 and r_h.json()["engine"] == "joyai"
             r_html = client.get("/v1/v2v/w_joyai1/", headers={"X-Panel-Key": "panel-secret"})
             assert r_html.status_code == 200 and "${location.host}/v1/v2v/w_joyai1/ws" in r_html.text
+            assert "JoyAI 实时视频编辑 Pro" in r_html.text and "character-replacement" in r_html.text
+            r_classic = client.get("/v1/v2v/w_joyai1/classic", headers={"X-Panel-Key": "panel-secret"})
+            assert r_classic.status_code == 200 and "${location.host}/v1/v2v/w_joyai1/ws" in r_classic.text
+            assert "window.fetch=function" in r_classic.text
+            r_meta = client.get("/v1/v2v/w_joyai1/studio-meta", headers={"X-Panel-Key": "panel-secret"})
+            assert r_meta.status_code == 200 and r_meta.json()["worker_id"] == "w_joyai1" and r_meta.json()["ready"] is True
             # 3. Full-duplex WebSocket text + binary JPEG relay
             with client.websocket_connect(f"/v1/v2v/auto/ws?token={channel_key}") as ws:
                 ws.send_text(json.dumps({"type": "start", "prompt": "红色汉服"}))
