@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 class Preferences(BaseModel):
@@ -49,20 +49,39 @@ class Insights:
         self.sampling = threading.Lock()
         self.result = None
         self.synced = 0.0
+        self._generation = 0
+        self._cached_gen = -1
         self.refresh = None
         self.thread = None
 
     def preferences(self):
-        return Preferences.model_validate_json(self.svc.db.get_setting("usage_preferences", "{}"))
+        raw = self.svc.db.get_setting("usage_preferences", "{}")
+        try:
+            return Preferences.model_validate_json(raw or "{}")
+        except (ValueError, ValidationError):
+            logging.getLogger(__name__).warning("Invalid usage_preferences JSON; falling back to defaults")
+            return Preferences()
 
     def inbox(self):
-        return json.loads(self.svc.db.get_setting("usage_inbox", "[]"))
+        raw = self.svc.db.get_setting("usage_inbox", "[]")
+        try:
+            parsed = json.loads(raw or "[]")
+            return parsed if isinstance(parsed, list) else []
+        except (ValueError, TypeError):
+            return []
+
+    def invalidate(self) -> None:
+        """Invalidate the short-lived refresh coalesce cache after any state mutation."""
+        self._generation += 1
+        self.synced = 0.0
 
     def coalesce(self, refresh: Callable) -> dict:
         # A simultaneous browser refresh should not multiply calls to Colab.
         with self.sampling:
-            if self.result is None or time.monotonic() - self.synced > 3:
+            gen = self._generation
+            if self.result is None or self._cached_gen != gen or time.monotonic() - self.synced > 3:
                 self.result = refresh()
+                self._cached_gen = gen
                 self.synced = time.monotonic()
             return self.result
 
@@ -115,9 +134,18 @@ class Insights:
                 logging.getLogger(__name__).exception("Usage sampling failed")
 
     def start(self):
+        if self.thread is not None and self.thread.is_alive():
+            return
         self.stop.clear()
         self.thread = threading.Thread(target=self.run, name="cu-sampler", daemon=True)
         self.thread.start()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        self.stop.set()
+        thread = self.thread
+        self.thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
 
     def install(self, app: FastAPI, refresh: Callable):
         self.refresh = refresh

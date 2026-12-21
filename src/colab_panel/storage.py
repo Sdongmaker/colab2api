@@ -9,6 +9,7 @@ import re
 import secrets
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -95,13 +96,15 @@ class WindowsDPAPIStore:
             raise RuntimeError("Windows DPAPI (pywin32) 在当前环境不可用。")
         path.parent.mkdir(parents=True, exist_ok=True)
         encrypted = win32crypt.CryptProtectData(data, description, None, None, None, flags)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp_file:
-            temp_path = Path(tmp_file.name)
-            tmp_file.write(encrypted)
+        temp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp_file:
+                temp_path = Path(tmp_file.name)
+                tmp_file.write(encrypted)
             os.replace(temp_path, path)
         finally:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     def delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)
@@ -135,15 +138,17 @@ class FernetFileStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         _chmod_private(path.parent, 0o700)
         encrypted = self._fernet.encrypt(data)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp_file:
-            temp_path = Path(tmp_file.name)
-            tmp_file.write(encrypted)
+        temp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp_file:
+                temp_path = Path(tmp_file.name)
+                tmp_file.write(encrypted)
             _chmod_private(temp_path, 0o600)
             os.replace(temp_path, path)
             _chmod_private(path, 0o600)
         finally:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     def delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)
@@ -160,6 +165,9 @@ class CredentialVault:
         master_key: str = "",
     ) -> None:
         self.data_root = data_root
+        self._key_lock = threading.Lock()
+        self._cached_channel_key: str | None = None
+        self._cached_internal_secret: str | None = None
         if store is not None:
             self.store = store
         elif master_key:
@@ -185,6 +193,9 @@ class CredentialVault:
     def channel_key_path(self) -> Path:
         return self.data_root / f"new-api-channel{self._ext()}"
 
+    def internal_secret_path(self) -> Path:
+        return self.data_root / f"internal-signing{self._ext()}"
+
     def has_grant(self, account_id: str) -> bool:
         return self.grant_path(account_id).exists()
 
@@ -209,25 +220,47 @@ class CredentialVault:
                 pass
 
     def get_or_create_channel_key(self) -> str:
-        """Load or lazily generate the encrypted New API channel Bearer key."""
-        key_path = self.channel_key_path()
-        existing = self.store.load_bytes(key_path, flags=0)
-        if existing:
-            return existing.decode("utf-8")
-        value = ("sk-" + secrets.token_urlsafe(32)).encode("utf-8")
-        self.store.save_bytes(value, key_path, description="New API channel", flags=0)
-        return value.decode("utf-8")
+        """Load or lazily generate the encrypted New API channel Bearer key (cached in memory)."""
+        with self._key_lock:
+            if self._cached_channel_key is not None:
+                return self._cached_channel_key
+            key_path = self.channel_key_path()
+            existing = self.store.load_bytes(key_path, flags=0)
+            if existing:
+                self._cached_channel_key = existing.decode("utf-8")
+                return self._cached_channel_key
+            value = "sk-" + secrets.token_urlsafe(32)
+            self.store.save_bytes(value.encode("utf-8"), key_path, description="New API channel", flags=0)
+            self._cached_channel_key = value
+            return value
 
     def set_channel_key(self, key_value: str) -> None:
         clean = key_value.strip()
         if not clean:
             raise ValueError("渠道 Key 不能为空。")
-        self.store.save_bytes(
-            clean.encode("utf-8"),
-            self.channel_key_path(),
-            description="New API channel",
-            flags=0,
-        )
+        with self._key_lock:
+            self.store.save_bytes(
+                clean.encode("utf-8"),
+                self.channel_key_path(),
+                description="New API channel",
+                flags=0,
+            )
+            self._cached_channel_key = clean
+
+    def get_or_create_internal_secret(self) -> str:
+        """Load or lazily generate a dedicated internal HMAC signing secret (isolated from channel_key)."""
+        with self._key_lock:
+            if self._cached_internal_secret is not None:
+                return self._cached_internal_secret
+            secret_path = self.internal_secret_path()
+            existing = self.store.load_bytes(secret_path, flags=0)
+            if existing:
+                self._cached_internal_secret = existing.decode("utf-8")
+                return self._cached_internal_secret
+            value = secrets.token_urlsafe(32)
+            self.store.save_bytes(value.encode("utf-8"), secret_path, description="Panel internal signing", flags=0)
+            self._cached_internal_secret = value
+            return value
 
     def export_encrypted_bundle(self, transfer_secret: str, accounts: list[dict[str, Any]]) -> bytes:
         """Export OAuth client config, channel key, and all account grants into a Fernet-encrypted bundle."""

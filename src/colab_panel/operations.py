@@ -60,7 +60,19 @@ def _session(request: Request, response: Response | None = None) -> bytes:
     )
     if not identity and response is not None:
         identity = secrets.token_urlsafe(24)
-        response.set_cookie("panel_stop_session", identity, path=STOP_PATH, httponly=True, samesite="strict")
+        peer = request.client.host if request.client else ""
+        is_https = request.url.scheme == "https" or (
+            peer in ("127.0.0.1", "::1", "localhost")
+            and request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            "panel_stop_session",
+            identity,
+            path=STOP_PATH,
+            httponly=True,
+            samesite="strict",
+            secure=is_https,
+        )
     return hashlib.sha256((identity or "").encode()).digest()
 
 

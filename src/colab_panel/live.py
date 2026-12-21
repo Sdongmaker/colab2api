@@ -81,62 +81,103 @@ class PanelEvents:
         self.seq = 0
         self.latest = None
         self.listeners: set[asyncio.Queue] = set()
-        self.producer = None
+        self.producer: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closed = False
 
     def frame(self, kind: str, payload: dict) -> str:
         data = json.dumps(dict(epoch=self.epoch, seq=self.seq, kind=kind, data=payload),
                           ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         return f"data: {data}\n\n"
 
+    def shutdown(self) -> None:
+        """Unblock all active SSE listeners immediately so reload/shutdown does not stall."""
+        self._closed = True
+
+        def _close_all() -> None:
+            if self.producer is not None and not self.producer.done():
+                self.producer.cancel()
+            for q in list(self.listeners):
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            if loop.is_running():
+                loop.call_soon_threadsafe(_close_all)
+        except RuntimeError:
+            pass
+
     async def run(self) -> None:
-        while self.listeners:
-            try:
-                current = await asyncio.to_thread(self.snapshot)
-                diff = changes(self.latest or {}, current)
-                if diff or self.latest is None:
-                    self.seq += 1
-                    full = self.frame("snapshot", current)
-                    delta = self.frame("delta", diff) if self.latest is not None else full
-                    self.latest = current
-                    for queue in self.listeners:
+        my_task = asyncio.current_task()
+        try:
+            while self.listeners and not self._closed and self.producer is my_task:
+                try:
+                    current = await asyncio.to_thread(self.snapshot)
+                    if self._closed or self.producer is not my_task:
+                        return
+                    diff = changes(self.latest or {}, current)
+                    if diff or self.latest is None:
+                        self.seq += 1
+                        full = self.frame("snapshot", current)
+                        delta = self.frame("delta", diff) if self.latest is not None else full
+                        self.latest = current
+                        for queue in list(self.listeners):
+                            if queue.full():
+                                while not queue.empty():
+                                    queue.get_nowait()
+                                queue.put_nowait(full)
+                            else:
+                                queue.put_nowait(delta)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Panel feed unavailable")
+                    for queue in list(self.listeners):
                         if queue.full():
-                            while not queue.empty():
-                                queue.get_nowait()
-                            queue.put_nowait(full)
-                        else:
-                            queue.put_nowait(delta)
-            except Exception:
-                logging.getLogger(__name__).exception("Panel feed unavailable")
-                for queue in self.listeners:
-                    if queue.full():
-                        queue.get_nowait()
-                    queue.put_nowait(None)
-                return
-            await asyncio.sleep(self.interval)
+                            queue.get_nowait()
+                        queue.put_nowait(None)
+                    return
+                await asyncio.sleep(self.interval)
+        except asyncio.CancelledError:
+            return
 
     async def messages(self, valid: Callable[[], bool]) -> AsyncIterator[str]:
+        if self._closed:
+            return
+        self._loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=4)
         self.listeners.add(queue)
         if self.latest is not None:
             queue.put_nowait(self.frame("snapshot", self.latest))
-        if not self.producer or self.producer.done():
+        if self.producer is None or self.producer.done() or self.producer.cancelling():
             self.producer = asyncio.create_task(self.run())
         deadline = time.monotonic() + 900
         try:
-            while time.monotonic() < deadline:
+            while not self._closed and time.monotonic() < deadline:
                 try:
                     frame = await asyncio.wait_for(queue.get(), timeout=15)
                 except TimeoutError:
                     frame = self.frame("heartbeat", {})
-                if frame is None or not valid():
+                if self._closed or frame is None or not valid():
                     break
                 yield frame
         finally:
             self.listeners.discard(queue)
             if not self.listeners:
-                self.producer.cancel()
+                if self.producer is not None and not self.producer.done():
+                    self.producer.cancel()
                 self.latest = None
 
     def response(self, request: Request, svc: Any) -> StreamingResponse:
-        stream = self.messages(lambda: not svc._reload_in_progress and svc.auth.is_authenticated(request))
+        stream = self.messages(lambda: not self._closed and not svc._reload_in_progress and svc.auth.is_authenticated(request))
         return StreamingResponse(stream, media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})

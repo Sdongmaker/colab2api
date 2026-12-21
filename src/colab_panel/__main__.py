@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from dataclasses import replace
 
@@ -13,6 +15,26 @@ import uvicorn
 
 from .app import PanelServices, create_app
 from .config import AppConfig
+
+_WIN_RELOAD_EXIT_CODE = 75
+_WIN_WORKER_ENV = "_COLAB_PANEL_WIN_WORKER"
+
+
+def _reload_argv() -> list[str]:
+    """Strip one-shot --open when respawning after hot-reload."""
+    return [arg for arg in sys.argv[1:] if arg != "--open"]
+
+
+def _run_windows_supervisor() -> None:
+    """Keep the parent Windows console attached and let sockets close before respawning."""
+    argv = list(sys.argv[1:])
+    env = {**os.environ, _WIN_WORKER_ENV: "1"}
+    while True:
+        res = subprocess.run([sys.executable, "-m", "colab_panel", *argv], env=env, check=False)
+        if res.returncode != _WIN_RELOAD_EXIT_CODE:
+            sys.exit(res.returncode)
+        argv = _reload_argv()
+        time.sleep(0.2)
 
 
 def main() -> None:
@@ -22,6 +44,10 @@ def main() -> None:
     parser.add_argument("--gateway-port", type=int, default=None, help="OpenAI 网关端口（默认 38541）")
     parser.add_argument("--open", action="store_true", help="启动后自动在默认浏览器打开控制面板")
     args = parser.parse_args()
+
+    if sys.platform == "win32" and os.environ.get(_WIN_WORKER_ENV) != "1":
+        _run_windows_supervisor()
+        return
 
     default_cfg = AppConfig.default()
     config = replace(
@@ -72,7 +98,9 @@ def main() -> None:
 
     if reload_requested.is_set():
         print("已完成断点保存与排空，正在原地热重载新版本代码…", flush=True)
-        os.execv(sys.executable, [sys.executable, "-m", "colab_panel", *sys.argv[1:]])
+        if sys.platform == "win32":
+            sys.exit(_WIN_RELOAD_EXIT_CODE)
+        os.execv(sys.executable, [sys.executable, "-m", "colab_panel", *_reload_argv()])
 
 
 if __name__ == "__main__":

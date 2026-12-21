@@ -1,14 +1,16 @@
 """SQLite persistence layer supporting multi-account & multi-GPU worker pools."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .config import DEFAULT_GPU, DEFAULT_IDLE_MINUTES
 
@@ -94,6 +96,43 @@ class _PanelRows:
     samples: dict[str, SampleRecord]
     settings: dict[str, str]
     active_leases: list[WorkerLeaseRecord]
+    worker_details: dict[str, tuple[str, bool]]
+
+
+class _ScopedConnection:
+    """Transaction-scoped facade over a reused SQLite connection that rejects post-exit use."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._closed = False
+
+    def _require_open(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        return self._conn
+
+    def close(self) -> None:
+        self._closed = True
+
+    def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+        return self._require_open().execute(sql, parameters)
+
+    def executemany(self, sql: str, seq_of_parameters: Any) -> sqlite3.Cursor:
+        return self._require_open().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script: str) -> sqlite3.Cursor:
+        return self._require_open().executescript(sql_script)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+        return self._require_open().cursor(*args, **kwargs)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._require_open().in_transaction
+
+    @property
+    def total_changes(self) -> int:
+        return self._require_open().total_changes
 
 
 class PanelDatabase:
@@ -103,23 +142,66 @@ class PanelDatabase:
         self.db_path = db_path
         self._panel_rows = ContextVar[_PanelRows | None]("panel_rows", default=None)
         self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._active_conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
+        self._dir_ready = False
         # Serialize external side effects (SSH RPCs, auto-stop) without holding a SQLite write lock.
         self._lease_locks = tuple(threading.Lock() for _ in range(64))
         self.init_db()
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection cleanly (auto-reopens if used later)."""
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+            self._dir_ready = False
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     @contextmanager
     def panel_reads(self) -> Iterator[None]:
         """Share rows only across the read-only serializers of one panel request."""
         # Release the repository lock before consulting runtime, cluster or gateway locks.
-        with self._lock:
-            with closing(self._connect()) as db:
-                settings = dict(db.execute("SELECT key, value FROM settings"))
+        with self.transaction() as db:
+            ts = int(time.time())
+            settings = dict(db.execute("SELECT key, value FROM settings"))
+            accounts = {a.id: a for a in self._query_accounts(db)}
+            workers = [
+                self._row_to_worker(row)
+                for row in db.execute("SELECT * FROM workers ORDER BY created_at DESC").fetchall()
+            ]
+            samples = self._query_latest_samples(db)
+            active_leases = [
+                self._row_to_lease(r)
+                for r in db.execute(
+                    """
+                    SELECT * FROM worker_leases
+                    WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY created_at DESC
+                    """,
+                    (ts,),
+                ).fetchall()
+            ]
+            worker_details = {
+                str(row["worker_id"]): (str(row["name"] or ""), bool(row["pinned"]))
+                for row in db.execute("SELECT worker_id, name, pinned FROM worker_details").fetchall()
+            }
             rows = _PanelRows(
-                accounts={a.id: a for a in self.list_accounts()},
-                workers=self.list_workers(),
-                samples=self.latest_samples_by_account(),
+                accounts=accounts,
+                workers=workers,
+                samples=samples,
                 settings=settings,
-                active_leases=self.list_leases(active_only=True),
+                active_leases=active_leases,
+                worker_details=worker_details,
             )
         token = self._panel_rows.set(rows)
         try:
@@ -131,19 +213,67 @@ class PanelDatabase:
         return self._lease_locks[hash(worker_id) % len(self._lease_locks)]
 
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=15)
+        if not self._dir_ready or not self.db_path.parent.exists():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._dir_ready = True
+        conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Commit or roll back before closing the connection and releasing the repository lock."""
-        with self._lock, closing(self._connect()) as db, db:
-            yield db
+    def transaction(self) -> Iterator[Any]:
+        """Commit or roll back before releasing the scoped handle and repository lock."""
+        with self._lock:
+            ephemeral = "_connect" in self.__dict__ and self._tx_depth == 0
+            if ephemeral:
+                conn = self._connect()
+                self._active_conn = conn
+            elif self._tx_depth > 0 and self._active_conn is not None:
+                conn = self._active_conn
+            else:
+                if self._conn is None:
+                    self._conn = self._connect()
+                conn = self._conn
+                self._active_conn = conn
+
+            self._tx_depth += 1
+            depth = self._tx_depth
+            scoped = _ScopedConnection(conn)
+            savepoint: str | None = None
+            if depth > 1 and conn.in_transaction:
+                savepoint = f"sp_{depth}"
+                conn.execute(f"SAVEPOINT {savepoint}")
+            try:
+                yield scoped
+            except BaseException:
+                if savepoint is not None:
+                    try:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    except sqlite3.Error:
+                        pass
+                elif depth == 1 and conn.in_transaction:
+                    conn.rollback()
+                raise
+            else:
+                if savepoint is not None:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                elif depth == 1 and conn.in_transaction:
+                    conn.commit()
+            finally:
+                scoped.close()
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._active_conn = None
+                    if ephemeral:
+                        conn.close()
 
     def init_db(self) -> None:
         with self.transaction() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(
                 f"""
                 CREATE TABLE IF NOT EXISTS accounts(
@@ -159,6 +289,7 @@ class PanelDatabase:
                     count INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS sample_time ON samples(account, at);
+                CREATE INDEX IF NOT EXISTS sample_at ON samples(at);
                 CREATE TABLE IF NOT EXISTS running(
                     account TEXT,
                     ref TEXT,
@@ -212,6 +343,22 @@ class PanelDatabase:
                 CREATE INDEX IF NOT EXISTS worker_leases_worker ON worker_leases(worker_id);
                 CREATE INDEX IF NOT EXISTS worker_leases_keyhash ON worker_leases(api_key_hash);
                 CREATE INDEX IF NOT EXISTS worker_leases_viewhash ON worker_leases(view_token_hash);
+                CREATE INDEX IF NOT EXISTS worker_leases_active ON worker_leases(revoked_at, expires_at, worker_id);
+                CREATE TABLE IF NOT EXISTS worker_details(
+                    worker_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    hunt_history TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TRIGGER IF NOT EXISTS clear_worker_details AFTER DELETE ON workers
+                BEGIN
+                    DELETE FROM worker_details WHERE worker_id = OLD.id;
+                END;
+                CREATE TABLE IF NOT EXISTS deployment_claims(
+                    id TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS deployment_claims_created ON deployment_claims(created_at);
                 """
             )
             # Idempotent schema migrations for accounts.
@@ -285,38 +432,65 @@ class PanelDatabase:
             model_profile_json=str(row["model_profile_json"] or "") if "model_profile_json" in keys else "",
         )
 
+    @staticmethod
+    def _row_to_account(row: sqlite3.Row) -> AccountRecord:
+        return AccountRecord(
+            id=row["id"],
+            label=row["label"],
+            subject=row["subject"],
+            alias=str(row["alias"] or ""),
+            idle_minutes=int(row["idle_minutes"]),
+            keep_alive=bool(row["keep_alive"]),
+            preferred_gpu=str(row["preferred_gpu"]),
+            proxy_url=str(row["proxy_url"] or ""),
+        )
+
+    @classmethod
+    def _query_accounts(cls, db: Any) -> list[AccountRecord]:
+        rows = db.execute(
+            """
+            SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
+                   COALESCE(a.proxy_url, '') AS proxy_url,
+                   COALESCE(p.idle_minutes, ?) AS idle_minutes,
+                   COALESCE(p.keep_alive, 0) AS keep_alive,
+                   COALESCE(p.preferred_gpu, ?) AS preferred_gpu
+            FROM accounts a
+            LEFT JOIN account_prefs p ON p.account = a.id
+            ORDER BY CASE WHEN COALESCE(a.alias, '') != '' THEN a.alias ELSE a.label END COLLATE NOCASE, a.id
+            """,
+            (DEFAULT_IDLE_MINUTES, DEFAULT_GPU),
+        ).fetchall()
+        return [cls._row_to_account(row) for row in rows]
+
+    @staticmethod
+    def _query_latest_samples(db: Any) -> dict[str, SampleRecord]:
+        rows = db.execute(
+            """
+            SELECT s.account, s.at, s.balance, s.rate, s.count
+            FROM accounts a
+            JOIN samples s ON s.rowid = (
+                SELECT rowid FROM samples WHERE account = a.id
+                ORDER BY at DESC, rowid DESC LIMIT 1
+            )
+            """
+        ).fetchall()
+        return {
+            str(row["account"]): SampleRecord(
+                at=int(row["at"]),
+                balance=float(row["balance"]),
+                rate=float(row["rate"]),
+                count=int(row["count"]),
+            )
+            for row in rows
+        }
+
     # --- Accounts ---
 
     def list_accounts(self) -> list[AccountRecord]:
         if (snapshot := self._panel_rows.get()) is not None:
             return list(snapshot.accounts.values())
         with self.transaction() as db:
-            rows = db.execute(
-                """
-                SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
-                       COALESCE(a.proxy_url, '') AS proxy_url,
-                       COALESCE(p.idle_minutes, ?) AS idle_minutes,
-                       COALESCE(p.keep_alive, 0) AS keep_alive,
-                       COALESCE(p.preferred_gpu, ?) AS preferred_gpu
-                FROM accounts a
-                LEFT JOIN account_prefs p ON p.account = a.id
-                ORDER BY CASE WHEN COALESCE(a.alias, '') != '' THEN a.alias ELSE a.label END COLLATE NOCASE, a.id
-                """,
-                (DEFAULT_IDLE_MINUTES, DEFAULT_GPU),
-            ).fetchall()
-            return [
-                AccountRecord(
-                    id=row["id"],
-                    label=row["label"],
-                    subject=row["subject"],
-                    alias=str(row["alias"] or ""),
-                    idle_minutes=int(row["idle_minutes"]),
-                    keep_alive=bool(row["keep_alive"]),
-                    preferred_gpu=str(row["preferred_gpu"]),
-                    proxy_url=str(row["proxy_url"] or ""),
-                )
-                for row in rows
-            ]
+            return self._query_accounts(db)
 
     def get_account(self, account_id: str) -> AccountRecord | None:
         if (snapshot := self._panel_rows.get()) is not None:
@@ -335,25 +509,24 @@ class PanelDatabase:
                 """,
                 (DEFAULT_IDLE_MINUTES, DEFAULT_GPU, account_id),
             ).fetchone()
-            if row is None:
-                return None
-            return AccountRecord(
-                id=row["id"],
-                label=row["label"],
-                subject=row["subject"],
-                alias=str(row["alias"] or ""),
-                idle_minutes=int(row["idle_minutes"]),
-                keep_alive=bool(row["keep_alive"]),
-                preferred_gpu=str(row["preferred_gpu"]),
-                proxy_url=str(row["proxy_url"] or ""),
-            )
+            return self._row_to_account(row) if row is not None else None
 
     def find_account_by_subject(self, subject: str) -> AccountRecord | None:
         with self.transaction() as db:
-            row = db.execute("SELECT id FROM accounts WHERE subject = ?", (subject,)).fetchone()
-            if row is None:
-                return None
-            return self.get_account(row["id"])
+            row = db.execute(
+                """
+                SELECT a.id, a.label, a.subject, COALESCE(a.alias, '') AS alias,
+                       COALESCE(a.proxy_url, '') AS proxy_url,
+                       COALESCE(p.idle_minutes, ?) AS idle_minutes,
+                       COALESCE(p.keep_alive, 0) AS keep_alive,
+                       COALESCE(p.preferred_gpu, ?) AS preferred_gpu
+                FROM accounts a
+                LEFT JOIN account_prefs p ON p.account = a.id
+                WHERE a.subject = ?
+                """,
+                (DEFAULT_IDLE_MINUTES, DEFAULT_GPU, subject),
+            ).fetchone()
+            return self._row_to_account(row) if row is not None else None
 
     def upsert_account(self, account_id: str, label: str, subject: str | None) -> AccountRecord:
         with self.transaction() as db:
@@ -440,11 +613,16 @@ class PanelDatabase:
 
     def delete_account(self, account_id: str) -> None:
         with self.transaction() as db:
+            db.execute(
+                "DELETE FROM worker_leases WHERE worker_id IN (SELECT id FROM workers WHERE account_id = ?)",
+                (account_id,),
+            )
             for table in ("running", "samples", "account_prefs"):
                 db.execute(f"DELETE FROM {table} WHERE account = ?", (account_id,))
             db.execute("DELETE FROM workers WHERE account_id = ?", (account_id,))
             db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-            current_channel = self.get_setting("channel_account", "")
+            row = db.execute("SELECT value FROM settings WHERE key = 'channel_account'").fetchone()
+            current_channel = str(row["value"]) if row else ""
             if current_channel == account_id:
                 nxt = db.execute("SELECT id FROM accounts ORDER BY label COLLATE NOCASE LIMIT 1").fetchone()
                 next_id = str(nxt["id"]) if nxt else ""
@@ -606,6 +784,7 @@ class PanelDatabase:
 
     def delete_worker(self, worker_id: str) -> None:
         with self.transaction() as db:
+            db.execute("DELETE FROM worker_leases WHERE worker_id = ?", (worker_id,))
             db.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
 
     # --- Samples & Observed Running ---
@@ -646,25 +825,7 @@ class PanelDatabase:
         if (snapshot := self._panel_rows.get()) is not None:
             return snapshot.samples.copy()
         with self.transaction() as db:
-            rows = db.execute(
-                """
-                SELECT s.account, s.at, s.balance, s.rate, s.count
-                FROM accounts a
-                JOIN samples s ON s.rowid = (
-                    SELECT rowid FROM samples WHERE account = a.id
-                    ORDER BY at DESC, rowid DESC LIMIT 1
-                )
-                """
-            ).fetchall()
-            return {
-                str(row["account"]): SampleRecord(
-                    at=int(row["at"]),
-                    balance=float(row["balance"]),
-                    rate=float(row["rate"]),
-                    count=int(row["count"]),
-                )
-                for row in rows
-            }
+            return self._query_latest_samples(db)
 
     def sync_observed_running(self, account_id: str, live_refs: set[str], now: int) -> dict[str, int]:
         """Track first-observed timestamps for active endpoints and prune ended ones."""
@@ -944,3 +1105,51 @@ class PanelDatabase:
                 (ts,),
             ).fetchall()
             return [self._row_to_lease(r) for r in rows]
+
+    # --- Worker Display Details & Deployment Idempotency Claims ---
+
+    def list_worker_details(self) -> dict[str, tuple[str, bool]]:
+        if (snapshot := self._panel_rows.get()) is not None:
+            return snapshot.worker_details.copy()
+        with self.transaction() as db:
+            return {
+                str(row["worker_id"]): (str(row["name"] or ""), bool(row["pinned"]))
+                for row in db.execute("SELECT worker_id, name, pinned FROM worker_details").fetchall()
+            }
+
+    def list_hunt_histories(self) -> dict[str, list[dict[str, Any]]]:
+        with self.transaction() as db:
+            return {
+                str(row["worker_id"]): json.loads(row["hunt_history"])
+                for row in db.execute(
+                    "SELECT worker_id, hunt_history FROM worker_details WHERE hunt_history != '[]'"
+                ).fetchall()
+            }
+
+    def set_hunt_history(self, worker_id: str, history: list[dict[str, Any]]) -> None:
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO worker_details(worker_id, hunt_history) VALUES (?, ?)
+                   ON CONFLICT(worker_id) DO UPDATE SET hunt_history = excluded.hunt_history""",
+                (worker_id, json.dumps(history)),
+            )
+
+    def update_worker_details(self, worker_id: str, name: str | None, pinned: bool | None) -> bool:
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM workers WHERE id = ?", (worker_id,)).fetchone():
+                return False
+            db.execute("INSERT OR IGNORE INTO worker_details(worker_id) VALUES (?)", (worker_id,))
+            db.execute(
+                "UPDATE worker_details SET name=COALESCE(?,name), pinned=COALESCE(?,pinned) WHERE worker_id=?",
+                (name.strip() if name is not None else None, pinned, worker_id),
+            )
+            return True
+
+    def claim_deployment_nonce(self, nonce: str, *, now: int | None = None, ttl_seconds: int = 86400) -> bool:
+        ts = int(time.time()) if now is None else int(now)
+        with self.transaction() as db:
+            db.execute("DELETE FROM deployment_claims WHERE created_at < ?", (ts - ttl_seconds,))
+            return bool(
+                db.execute("INSERT OR IGNORE INTO deployment_claims(id, created_at) VALUES (?, ?)", (nonce, ts)).rowcount
+            )

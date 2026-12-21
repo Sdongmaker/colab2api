@@ -5,14 +5,16 @@ import asyncio
 import hashlib
 import hmac
 import http.client
+import logging
 import os
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,7 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import gateway_ui, operations, v2v_proxy, workflows
+from . import __version__, gateway_ui, operations, v2v_proxy, workflows
 from .bin_cache import MAX_ARTIFACT_BYTES, BinaryCacheManager
 from .cluster import ClusterOrchestrator
 from .colab_api import ColabAPIClient
@@ -44,6 +46,9 @@ SESSION_COOKIE_NAME = "colab_panel_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_FAILURES = 10
+LOGIN_MAX_TRACKED_IPS = 4096
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+logger = logging.getLogger(__name__)
 
 CALLBACK_HELPER_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -182,6 +187,7 @@ class HotReloadRequest(BaseModel):
 
 class UpdateModelRequest(BaseModel):
     preset_id: str | None = None
+    engine: str | None = None
     alias: str | None = None
     repo: str | None = None
     filename: str | None = None
@@ -196,6 +202,7 @@ class UpdateModelRequest(BaseModel):
     offload_pattern: str | None = None
     reasoning: str | None = None
     reasoning_effort: str | None = None
+    laya_models: str | None = None
 
 
 class UpdateWorkerPolicyRequest(BaseModel):
@@ -238,7 +245,7 @@ class PanelAuthManager:
         seed = f"colab-panel-session:{self._access_key}:{master_key}".encode()
         self._signing_key = hashlib.sha256(seed).digest()
         self._lock = threading.Lock()
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -285,20 +292,44 @@ class PanelAuthManager:
         cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
         return self.verify_cookie_value(cookie_val)
 
+    def _prune_failures_locked(self, now: float) -> None:
+        expired_ips: list[str] = []
+        for ip, bucket in self._failures.items():
+            while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
+                bucket.popleft()
+            if not bucket:
+                expired_ips.append(ip)
+        for ip in expired_ips:
+            self._failures.pop(ip, None)
+
     def check_rate_limit(self, client_ip: str) -> bool:
         now = time.monotonic()
         with self._lock:
-            bucket = self._failures[client_ip]
+            bucket = self._failures.get(client_ip)
+            if bucket is None:
+                return True
             while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
                 bucket.popleft()
+            if not bucket:
+                self._failures.pop(client_ip, None)
+                return True
             return len(bucket) < LOGIN_MAX_FAILURES
 
     def record_failure(self, client_ip: str) -> None:
         now = time.monotonic()
         with self._lock:
-            bucket = self._failures[client_ip]
-            while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
-                bucket.popleft()
+            if len(self._failures) >= LOGIN_MAX_TRACKED_IPS:
+                self._prune_failures_locked(now)
+            bucket = self._failures.get(client_ip)
+            if bucket is None:
+                while len(self._failures) >= LOGIN_MAX_TRACKED_IPS:
+                    self._failures.popitem(last=False)
+                bucket = deque()
+                self._failures[client_ip] = bucket
+            else:
+                while bucket and now - bucket[0] > LOGIN_WINDOW_SECONDS:
+                    bucket.popleft()
+                self._failures.move_to_end(client_ip)
             bucket.append(now)
 
     def clear_failures(self, client_ip: str) -> None:
@@ -326,14 +357,24 @@ class PanelServices:
         self.vault = vault or CredentialVault(self.config.data_root, master_key=self.config.master_key)
         self.oauth = oauth or OAuthManager(self.config, self.db, self.vault)
         self.colab = colab or ColabAPIClient(self.config, self.db, self.vault)
+        fallback_secret_fn = getattr(
+            self.vault,
+            "get_or_create_internal_secret",
+            self.vault.get_or_create_channel_key,
+        )
+        base_signing_secret = (
+            self.config.master_key
+            or self.config.access_key
+            or fallback_secret_fn()
+        )
         self.bin_cache = BinaryCacheManager(
             self.config.bin_cache_dir,
-            signing_secret=self.config.master_key or self.config.access_key or "local-dev-cache",
+            signing_secret=f"bin-cache:{base_signing_secret}",
         )
         self.notifier = BarkNotifier(self.config, self.db)
         self.model_store = ModelConfigStore(self.db, default_alias=self.config.model_alias)
         self.tunnel_hub = WorkerTunnelHub(
-            signing_secret=self.config.master_key or self.config.access_key or "local-dev-tunnel",
+            signing_secret=f"worker-tunnel:{base_signing_secret}",
         )
         self.runtime = runtime or RuntimeManager(
             self.config,
@@ -359,6 +400,8 @@ class PanelServices:
         )
         self.runtime.set_on_worker_offline(lambda _wid: self.cluster.trigger_reconcile())
         self.auth = PanelAuthManager(self.config.access_key, self.config.master_key)
+        self.events: PanelEvents | None = None
+        self._insights: Insights | None = None
         self.started_at = int(time.time())
         self._reload_lock = threading.Lock()
         self._reload_in_progress = False
@@ -400,6 +443,8 @@ class PanelServices:
                     return  # The in-flight request still owns its node.
                 self.cluster.shutdown()
                 self.runtime.checkpoint_for_reload()
+                if self.events is not None:
+                    self.events.shutdown()
                 cb()
                 exiting = True
             finally:
@@ -457,10 +502,17 @@ class PanelServices:
             self.gateway.start()
 
     def shutdown(self) -> None:
+        if self.events is not None:
+            self.events.shutdown()
+        if self._insights is not None:
+            self._insights.shutdown()
         self.cluster.shutdown()
         self.runtime.checkpoint_for_reload()
         self.runtime.shutdown()
+        if hasattr(self.tunnel_hub, "shutdown"):
+            self.tunnel_hub.shutdown()
         self.tunnel.close_channel()
+        self.db.close()
 
 
 def _mask_proxy(proxy_url: str) -> str:
@@ -483,11 +535,39 @@ def _mask_key(key: str) -> str:
     return f"{key[:6]}...{key[-4:]}"
 
 
+def _trusted_proxies() -> frozenset[str]:
+    raw = os.environ.get("COLAB_TRUSTED_PROXIES", "").strip()
+    if not raw:
+        return _LOOPBACK_HOSTS
+    extra = {item.strip() for item in raw.split(",") if item.strip()}
+    return _LOOPBACK_HOSTS | extra
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else ""
+    trusted = _trusted_proxies()
+    if peer in trusted:
+        raw_xff = request.headers.get("X-Forwarded-For", "")
+        if raw_xff:
+            hops = [part.strip() for part in raw_xff.split(",") if part.strip()]
+            for hop in reversed(hops):
+                if hop not in trusted:
+                    return hop
+            if hops:
+                return hops[0]
+    return peer or "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    return peer in _trusted_proxies() and request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+
+@lru_cache(maxsize=64)
+def _static_asset_digest(path: Path, _size: int, _mtime_ns: int) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:10]
 
 
 async def _bounded_body(request: Request, limit: int) -> bytes:
@@ -514,6 +594,7 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
 def create_app(services: PanelServices | None = None) -> FastAPI:
     svc = services or PanelServices()
     insights = Insights(svc)
+    svc._insights = insights
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -522,12 +603,12 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         try:
             yield
         finally:
-            insights.stop.set()
+            insights.shutdown()
             svc.shutdown()
 
     app = FastAPI(
         title="Colab Qwen 多账号多 GPU 并发控制面板",
-        version="0.3.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.state.services = svc
@@ -549,6 +630,13 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             )
         else:
             response = await call_next(request)
+            if (
+                is_api
+                and request.method in ("POST", "PUT", "PATCH", "DELETE")
+                and path != "/api/accounts/refresh-all"
+                and response.status_code < 400
+            ):
+                insights.invalidate()
 
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -631,7 +719,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         for asset_path in STATIC_DIR.iterdir():
             asset = asset_path.name
             if asset_path.suffix in {".js", ".css"} and f"/static/{asset}" in html:
-                digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:10]
+                st = asset_path.stat()
+                digest = _static_asset_digest(asset_path, st.st_size, st.st_mtime_ns)
                 html = html.replace(f"/static/{asset}", f"/static/{asset}?v={digest}")
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
@@ -668,10 +757,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             svc.auth.record_failure(ip)
             raise HTTPException(status_code=401, detail="访问密钥不正确。")
         svc.auth.clear_failures(ip)
-        is_https = (
-            request.url.scheme == "https"
-            or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
-        )
+        is_https = _is_https_request(request)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=svc.auth.issue_cookie_value(),
@@ -776,9 +862,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "total_active_instances": total_instances,
         }
 
-    def _serialize_channel(*, pool: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _serialize_channel(*, pool: dict[str, Any] | None = None, include_key: bool = True) -> dict[str, Any]:
         tunnel_status = svc.tunnel.status(pool=pool)
-        key = svc.vault.get_or_create_channel_key()
         active_id = svc.db.get_channel_account()
         active_acc = svc.db.get_account(active_id)
 
@@ -798,7 +883,7 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         default_alias = svc.model_store.get_profile().alias
         if default_alias and default_alias not in aliases:
             aliases.insert(0, default_alias)
-        return {
+        result = {
             **tunnel_status,
             "state": state,
             "provider": provider,
@@ -811,8 +896,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             "routing_mode": svc.db.get_routing_mode(),
             "active_account_id": active_id,
             "active_account_label": active_acc.label if active_acc else active_id,
-            "key_masked": _mask_key(key),
         }
+        if include_key:
+            result["key_masked"] = _mask_key(svc.vault.get_or_create_channel_key())
+        return result
 
     @app.get("/api/system/status")
     def system_status() -> dict[str, Any]:
@@ -836,12 +923,13 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             svc.model_store.save_profile(payload.model_dump(exclude_none=True))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "ok": True,
-            "model": svc.model_store.serialize(),
-            "channel": _serialize_channel(),
-            "message": "已保存默认模型配置，下次开卡生效。",
-        }
+        with svc.db.panel_reads():
+            return {
+                "ok": True,
+                "model": svc.model_store.serialize(),
+                "channel": _serialize_channel(),
+                "message": "已保存默认模型配置，下次开卡生效。",
+            }
 
     @app.get("/api/state")
     def get_state(log_workers: str | None = None) -> dict[str, Any]:
@@ -864,14 +952,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         with svc.db.panel_reads():
             return _panel_state(account_id, requested)
 
-    def _panel_state(account_id: str | None = None, log_workers: set[str] | None = None) -> dict[str, Any]:
+    def _panel_state(
+        account_id: str | None = None,
+        log_workers: set[str] | None = None,
+        *,
+        include_key: bool = True,
+    ) -> dict[str, Any]:
         workers, pool = _serialize_workers(log_workers=log_workers)
         accounts = _serialize_accounts(workers)
         state = {
             "workers": workers,
             "pool": pool,
             "cluster": svc.cluster.status(workers=workers),
-            "channel": _serialize_channel(pool=pool),
+            "channel": _serialize_channel(pool=pool, include_key=include_key),
             "accounts": accounts,
             "summary": _accounts_summary(accounts),
         }
@@ -883,9 +976,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
 
     def _live_state():
         with svc.db.panel_reads():
-            return public_state(_panel_state(log_workers=set()))
+            return public_state(_panel_state(log_workers=set(), include_key=False))
 
     events = PanelEvents(_live_state)
+    svc.events = events
     app.state.events = events
 
     @app.get("/api/events")
@@ -922,16 +1016,17 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
                 for aid, snap_data in ex.map(lambda a: _fetch_one(a.id), all_accounts):
                     snapshots[aid] = snap_data
 
-        workers, pool = _serialize_workers()
-        accounts = _serialize_accounts()
-        return {
-            "ok": True,
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-            "snapshots": snapshots,
-            "workers": workers,
-            "pool": pool,
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            accounts = _serialize_accounts(workers)
+            return {
+                "ok": True,
+                "accounts": accounts,
+                "summary": _accounts_summary(accounts),
+                "snapshots": snapshots,
+                "workers": workers,
+                "pool": pool,
+            }
 
     @app.put("/api/accounts/{account_id}/alias")
     def set_account_alias(account_id: str, payload: UpdateAliasRequest) -> dict[str, Any]:
@@ -939,13 +1034,14 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             updated = svc.db.set_account_alias(account_id, payload.alias)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        accounts = _serialize_accounts()
-        return {
-            "ok": True,
-            "account": {"id": updated.id, "label": updated.label, "alias": updated.alias, "display_name": updated.display_name},
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-        }
+        with svc.db.panel_reads():
+            accounts = _serialize_accounts()
+            return {
+                "ok": True,
+                "account": {"id": updated.id, "label": updated.label, "alias": updated.alias, "display_name": updated.display_name},
+                "accounts": accounts,
+                "summary": _accounts_summary(accounts),
+            }
 
     @app.put("/api/accounts/{account_id}/proxy")
     def set_account_proxy(account_id: str, payload: UpdateProxyRequest) -> dict[str, Any]:
@@ -955,17 +1051,18 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        accounts = _serialize_accounts()
-        return {
-            "ok": True,
-            "account": {
-                "id": updated.id,
-                "has_proxy": bool(updated.proxy_url),
-                "proxy_masked": _mask_proxy(updated.proxy_url),
-            },
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-        }
+        with svc.db.panel_reads():
+            accounts = _serialize_accounts()
+            return {
+                "ok": True,
+                "account": {
+                    "id": updated.id,
+                    "has_proxy": bool(updated.proxy_url),
+                    "proxy_masked": _mask_proxy(updated.proxy_url),
+                },
+                "accounts": accounts,
+                "summary": _accounts_summary(accounts),
+            }
 
     # --- Cluster Target Orchestrator Endpoints ---
 
@@ -979,16 +1076,17 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             cluster = svc.cluster.update_config(payload.model_dump(exclude_none=True))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        accounts = _serialize_accounts()
-        return {
-            "ok": True,
-            "cluster": cluster,
-            "workers": workers,
-            "pool": pool,
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            accounts = _serialize_accounts(workers)
+            return {
+                "ok": True,
+                "cluster": cluster,
+                "workers": workers,
+                "pool": pool,
+                "accounts": accounts,
+                "summary": _accounts_summary(accounts),
+            }
 
     @app.post("/api/cluster/stop")
     def stop_cluster(payload: StopClusterRequest | None = None) -> dict[str, Any]:
@@ -997,16 +1095,17 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             cancel_hunts=req.cancel_hunts, stop_workers=req.stop_workers,
             stop_worker=lambda wid: operations.request_stop(svc, wid),
         )
-        workers, pool = _serialize_workers()
-        accounts = _serialize_accounts()
-        return {
-            "ok": True,
-            "cluster": cluster,
-            "workers": workers,
-            "pool": pool,
-            "accounts": accounts,
-            "summary": _accounts_summary(accounts),
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            accounts = _serialize_accounts(workers)
+            return {
+                "ok": True,
+                "cluster": cluster,
+                "workers": workers,
+                "pool": pool,
+                "accounts": accounts,
+                "summary": _accounts_summary(accounts),
+            }
 
     operations.install(app, svc, _panel_state)
     workflows.install(app, svc)
@@ -1029,38 +1128,84 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             )
         except OAuthFlowError as exc:
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message}) from exc
-        return {
-            "account": {
-                "id": result.account.id,
-                "label": result.account.label,
-                "idle_minutes": result.account.idle_minutes,
-                "keep_alive": result.account.keep_alive,
-                "preferred_gpu": result.account.preferred_gpu,
-            },
-            "is_duplicate": result.is_duplicate,
-            "message": result.message,
-            "accounts": _serialize_accounts(),
-        }
+        with svc.db.panel_reads():
+            return {
+                "account": {
+                    "id": result.account.id,
+                    "label": result.account.label,
+                    "idle_minutes": result.account.idle_minutes,
+                    "keep_alive": result.account.keep_alive,
+                    "preferred_gpu": result.account.preferred_gpu,
+                },
+                "is_duplicate": result.is_duplicate,
+                "message": result.message,
+                "accounts": _serialize_accounts(),
+            }
 
     @app.delete("/api/accounts/{account_id}")
     def delete_account(account_id: str) -> dict[str, Any]:
         try:
             if svc.db.get_account(account_id) is None:
                 raise KeyError("账号不存在。")
+            acct_workers = svc.runtime.list_workers(account_id=account_id, log_workers=set())
+            acct_wids = {w["id"] for w in acct_workers}
+            if acct_wids:
+                active_leases = [
+                    item for item in svc.db.list_leases(active_only=True) if item.worker_id in acct_wids
+                ]
+                if active_leases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该账号下仍有有效租约，请先收回租约再删除账号。",
+                    )
+                per_worker = svc.gateway.pool_stats().get("per_worker", {})
+                has_grant = svc.vault.has_grant(account_id)
+                for w in acct_workers:
+                    wid = w["id"]
+                    phase = w.get("phase")
+                    if int(per_worker.get(wid, {}).get("in_flight", 0)) > 0:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="该账号下仍有在途推理请求，请等待完成并停卡后再删除账号。",
+                        )
+                    if (
+                        w.get("busy")
+                        or w.get("hunting")
+                        or w.get("paused")
+                        or phase in ("hunting", "allocating", "preparing", "loading", "stopping", "reconnecting", "paused")
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="该账号下仍有运行中或抢卡中的实例，请先停止并释放后再删除账号。",
+                        )
+                    if phase == "ready" and has_grant:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="该账号下仍有运行中的 GPU 实例，请先停卡释放后再删除账号，避免持续消耗 CU。",
+                        )
+                for wid in acct_wids:
+                    svc.tunnel_hub.close_worker_tunnel(wid)
+                    svc.tunnel_hub.close_ssh_forwarder(wid)
+                with svc.runtime._lock:
+                    for wid in acct_wids:
+                        svc.runtime._states.pop(wid, None)
             svc.vault.delete_grant(account_id)
             svc.db.delete_account(account_id)
+        except HTTPException:
+            raise
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {
-            "ok": True,
-            "accounts": _serialize_accounts(),
-            "workers": workers,
-            "pool": pool,
-            "channel": _serialize_channel(),
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {
+                "ok": True,
+                "accounts": _serialize_accounts(workers),
+                "workers": workers,
+                "pool": pool,
+                "channel": _serialize_channel(pool=pool),
+            }
 
     @app.get("/api/accounts/{account_id}/snapshot")
     def account_snapshot(account_id: str) -> dict[str, Any]:
@@ -1068,18 +1213,19 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             snap = svc.colab.fetch_snapshot(account_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        acc = svc.db.get_account(account_id)
-        workers, pool = _serialize_workers(account_id=account_id)
-        return {
-            **snap,
-            "policy": {
-                "idle_minutes": acc.idle_minutes if acc else 10,
-                "keep_alive": acc.keep_alive if acc else False,
-                "preferred_gpu": acc.preferred_gpu if acc else "A100",
-            },
-            "workers": workers,
-            "pool": pool,
-        }
+        with svc.db.panel_reads():
+            acc = svc.db.get_account(account_id)
+            workers, pool = _serialize_workers(account_id=account_id)
+            return {
+                **snap,
+                "policy": {
+                    "idle_minutes": acc.idle_minutes if acc else 10,
+                    "keep_alive": acc.keep_alive if acc else False,
+                    "preferred_gpu": acc.preferred_gpu if acc else "A100",
+                },
+                "workers": workers,
+                "pool": pool,
+            }
 
     @app.put("/api/accounts/{account_id}/policy")
     def update_account_policy(account_id: str, payload: UpdateAccountPolicyRequest) -> dict[str, Any]:
@@ -1117,14 +1263,15 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {
-            "worker": worker,
-            "workers": workers,
-            "pool": pool,
-            "channel": _serialize_channel(),
-            "accounts": _serialize_accounts(),
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {
+                "worker": worker,
+                "workers": workers,
+                "pool": pool,
+                "channel": _serialize_channel(pool=pool),
+                "accounts": _serialize_accounts(workers),
+            }
 
     @app.post("/api/accounts/{account_id}/hunt")
     def hunt_worker(account_id: str, payload: HuntWorkerRequest, request: Request) -> dict[str, Any]:
@@ -1146,14 +1293,15 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {
-            "worker": worker,
-            "workers": workers,
-            "pool": pool,
-            "channel": _serialize_channel(),
-            "accounts": _serialize_accounts(),
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {
+                "worker": worker,
+                "workers": workers,
+                "pool": pool,
+                "channel": _serialize_channel(pool=pool),
+                "accounts": _serialize_accounts(workers),
+            }
 
     @app.post("/api/workers/{worker_id}/cancel-hunt")
     def cancel_hunt(worker_id: str) -> dict[str, Any]:
@@ -1163,8 +1311,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts(workers)}
 
     # --- Bark Push Notification Endpoints ---
 
@@ -1197,8 +1346,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts(workers)}
 
     def _notify_bark_async(title: str, body: str) -> None:
         if not svc.notifier.get_base_url():
@@ -1223,8 +1373,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         gpu_label = (rec_before.actual_gpu or rec_before.requested_gpu) if rec_before else worker_id
         _notify_bark_async("GPU 已请求停卡", f"{gpu_label}（{worker_id}）等待释放确认")
-        workers, pool = _serialize_workers()
-        return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {"worker": worker, "workers": workers, "pool": pool, "accounts": _serialize_accounts(workers)}
 
     @app.put("/api/workers/{worker_id}/policy")
     def update_worker_policy(worker_id: str, payload: UpdateWorkerPolicyRequest) -> dict[str, Any]:
@@ -1242,8 +1393,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {**res, "workers": workers, "pool": pool}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {**res, "workers": workers, "pool": pool}
 
     @app.post("/api/workers/{worker_id}/monitor")
     def monitor_worker(worker_id: str) -> dict[str, Any]:
@@ -1253,8 +1405,9 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {**res, "workers": workers, "pool": pool}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {**res, "workers": workers, "pool": pool}
 
     @app.delete("/api/workers/{worker_id}")
     def remove_worker(worker_id: str) -> dict[str, Any]:
@@ -1264,14 +1417,16 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {"ok": True, "workers": workers, "pool": pool, "accounts": _serialize_accounts()}
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {"ok": True, "workers": workers, "pool": pool, "accounts": _serialize_accounts(workers)}
 
     # --- Channel & Routing Endpoints ---
 
     @app.get("/api/channel")
     def get_channel() -> dict[str, Any]:
-        return _serialize_channel()
+        with svc.db.panel_reads():
+            return _serialize_channel()
 
     @app.post("/api/channel/key/reveal")
     def reveal_channel_key() -> dict[str, Any]:
@@ -1283,7 +1438,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
             svc.db.set_channel_account(payload.account_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"ok": True, "channel": _serialize_channel(), "accounts": _serialize_accounts()}
+        with svc.db.panel_reads():
+            return {"ok": True, "channel": _serialize_channel(), "accounts": _serialize_accounts()}
 
     @app.put("/api/channel/routing")
     def set_routing_mode(payload: SetRoutingModeRequest) -> dict[str, Any]:
@@ -1293,14 +1449,15 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
                 svc.db.set_channel_account(payload.account_id)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        workers, pool = _serialize_workers()
-        return {
-            "ok": True,
-            "channel": _serialize_channel(),
-            "accounts": _serialize_accounts(),
-            "workers": workers,
-            "pool": pool,
-        }
+        with svc.db.panel_reads():
+            workers, pool = _serialize_workers()
+            return {
+                "ok": True,
+                "channel": _serialize_channel(pool=pool),
+                "accounts": _serialize_accounts(workers),
+                "workers": workers,
+                "pool": pool,
+            }
 
     @app.post("/api/channel/open")
     def open_channel() -> dict[str, Any]:
@@ -1583,8 +1740,10 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
 
     @app.api_route("/v1/{subpath:path}", methods=["GET", "POST"])
     async def proxy_gateway_v1(subpath: str, request: Request) -> Response:
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in subpath):
+            raise HTTPException(status_code=400, detail="Invalid gateway request path.")
         if not svc.gateway.is_running or svc.gateway.bound_port is None:
-            svc.gateway.start()
+            await asyncio.to_thread(svc.gateway.start)
         gw_port = svc.gateway.bound_port
         if gw_port is None:
             raise HTTPException(status_code=503, detail="Inference gateway is not running.")
@@ -1614,7 +1773,8 @@ def create_app(services: PanelServices | None = None) -> FastAPI:
         try:
             conn, resp = await asyncio.to_thread(_open_upstream)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Gateway proxy error: {exc}") from exc
+            logger.warning("Gateway proxy error for %s: %s", target_path.split("?", 1)[0], type(exc).__name__)
+            raise HTTPException(status_code=502, detail="Gateway proxy error: upstream unavailable.") from exc
 
         status_code = resp.status
         out_headers: dict[str, str] = {"Cache-Control": "no-store, no-transform"}

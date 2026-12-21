@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
-from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -23,56 +21,22 @@ class WorkerWorkflows:
 
     def __init__(self, db: PanelDatabase) -> None:
         self.db = db
-        with self.db._lock, closing(self.db._connect()) as conn, conn:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS worker_details(
-                    worker_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL DEFAULT '',
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    hunt_history TEXT NOT NULL DEFAULT '[]'
-                );
-                CREATE TRIGGER IF NOT EXISTS clear_worker_details AFTER DELETE ON workers
-                BEGIN
-                    DELETE FROM worker_details WHERE worker_id = OLD.id;
-                END;
-                CREATE TABLE IF NOT EXISTS deployment_claims(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
-            """)
 
     def history(self) -> dict[str, list[dict[str, Any]]]:
-        with self.db._lock, closing(self.db._connect()) as conn:
-            return {
-                row["worker_id"]: json.loads(row["hunt_history"])
-                for row in conn.execute("SELECT worker_id, hunt_history FROM worker_details WHERE hunt_history != '[]'")
-            }
+        return self.db.list_hunt_histories()
 
     def record(self, worker_id: str, history: list[dict[str, Any]]) -> None:
-        with self.db._lock, closing(self.db._connect()) as conn, conn:
-            conn.execute(
-                """INSERT INTO worker_details(worker_id, hunt_history) VALUES (?, ?)
-                   ON CONFLICT(worker_id) DO UPDATE SET hunt_history = excluded.hunt_history""",
-                (worker_id, json.dumps(history)),
-            )
+        self.db.set_hunt_history(worker_id, history)
 
     def update(self, worker_id: str, name: str | None, pinned: bool | None) -> None:
-        with self.db._lock, closing(self.db._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if not conn.execute("SELECT 1 FROM workers WHERE id = ?", (worker_id,)).fetchone():
-                raise HTTPException(404, "找不到实例")
-            conn.execute("INSERT OR IGNORE INTO worker_details(worker_id) VALUES (?)", (worker_id,))
-            conn.execute(
-                "UPDATE worker_details SET name=COALESCE(?,name), pinned=COALESCE(?,pinned) WHERE worker_id=?",
-                (name.strip() if name is not None else None, pinned, worker_id),
-            )
+        if not self.db.update_worker_details(worker_id, name, pinned):
+            raise HTTPException(404, "找不到实例")
 
 
 def enrich(svc: PanelServices, workers: list[dict[str, Any]]) -> None:
     if not workers:
         return
-    with svc.db._lock, closing(svc.db._connect()) as conn:
-        details = {
-            row["worker_id"]: (row["name"], bool(row["pinned"]))
-            for row in conn.execute("SELECT worker_id, name, pinned FROM worker_details")
-        }
+    details = svc.db.list_worker_details()
     for worker in workers:
         worker["name"], worker["pinned"] = details.get(worker["id"], ("", False))
 
@@ -84,11 +48,8 @@ def claim_deployment(svc: PanelServices, request: Request) -> None:
         return
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,96}", nonce):
         raise HTTPException(400, "无效的提交标识")
-    now = int(time.time())
-    with svc.db._lock, closing(svc.db._connect()) as conn, conn:
-        conn.execute("DELETE FROM deployment_claims WHERE created_at < ?", (now - 86400,))
-        if not conn.execute("INSERT OR IGNORE INTO deployment_claims VALUES (?, ?)", (nonce, now)).rowcount:
-            raise HTTPException(409, "这次部署已提交，请刷新检查任务状态")
+    if not svc.db.claim_deployment_nonce(nonce):
+        raise HTTPException(409, "这次部署已提交，请刷新检查任务状态")
 
 
 class WorkerDetails(BaseModel):
@@ -167,16 +128,29 @@ def install(app: FastAPI, svc: PanelServices) -> None:
         if not name:
             raise HTTPException(400, "请输入模板名称")
         item = {"name": name, "config": resolve(payload.config)}
-        with svc.db._lock:
-            templates = [t for t in catalog()["templates"] if t["name"] != name]
+        with svc.db.transaction() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'deployment_templates'").fetchone()
+            existing = json.loads(str(row["value"])) if row else []
+            templates = [t for t in existing if t["name"] != name]
             if len(templates) >= 50:
                 raise HTTPException(409, "最多保存 50 个模板")
-            svc.db.set_setting("deployment_templates", json.dumps([item, *templates], ensure_ascii=False))
-            return catalog()
+            updated = [item, *templates]
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('deployment_templates', ?)",
+                (json.dumps(updated, ensure_ascii=False),),
+            )
+            last_row = db.execute("SELECT value FROM settings WHERE key = 'last_deployment'").fetchone()
+            return {"templates": updated, "last": json.loads(str(last_row["value"])) if last_row else None}
 
     @app.delete("/api/deployment-templates")
     def remove(name: str) -> dict[str, Any]:
-        with svc.db._lock:
-            templates = [t for t in catalog()["templates"] if t["name"] != name]
-            svc.db.set_setting("deployment_templates", json.dumps(templates, ensure_ascii=False))
-            return catalog()
+        with svc.db.transaction() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'deployment_templates'").fetchone()
+            existing = json.loads(str(row["value"])) if row else []
+            updated = [t for t in existing if t["name"] != name]
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('deployment_templates', ?)",
+                (json.dumps(updated, ensure_ascii=False),),
+            )
+            last_row = db.execute("SELECT value FROM settings WHERE key = 'last_deployment'").fetchone()
+            return {"templates": updated, "last": json.loads(str(last_row["value"])) if last_row else None}
