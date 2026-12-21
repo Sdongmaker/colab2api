@@ -136,6 +136,7 @@ import concurrent.futures as _tcf
 import hashlib as _thashlib
 import json as _tjson
 import os as _tos
+import re as _tre
 import secrets as _tsecrets
 import shutil as _tshutil
 import socket as _tsocket
@@ -147,6 +148,10 @@ import time as _ttime
 from pathlib import Path as _TPath
 from urllib.parse import urlsplit as _turlsplit
 import requests as _trequests
+
+_ALLOWED_TCP_HOSTS = frozenset(("127.0.0.1", "localhost"))
+_ALLOWED_TCP_PORTS = frozenset((18080, 22222))
+_SAFE_SSH_USER_RE = _tre.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
 def _collect_local_monitor():
@@ -364,6 +369,37 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
     _lb_lock = _tthreading.Lock()
     _lb_inflight = [0] * len(targets)
     _lb_cursor = [0]
+    _active_lock = _tthreading.Lock()
+    _active_resps = {}
+    _cancelled_ids = set()
+
+    def _register_resp(req_id, resp):
+        with _active_lock:
+            if req_id in _cancelled_ids:
+                _cancelled_ids.discard(req_id)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return False
+            _active_resps[req_id] = resp
+            return True
+
+    def _unregister_resp(req_id):
+        with _active_lock:
+            _active_resps.pop(req_id, None)
+            _cancelled_ids.discard(req_id)
+
+    def _cancel_req(req_id):
+        with _active_lock:
+            resp = _active_resps.pop(req_id, None)
+            if resp is None:
+                _cancelled_ids.add(req_id)
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _pick_target():
         if len(targets) == 1:
@@ -403,6 +439,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     stream=True,
                     timeout=(5, 300),
                 ) as resp:
+                    if not _register_resp(req_id, resp):
+                        return
                     ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
                     if resp.ok and body.get("stream"):
                         for line in resp.iter_lines(chunk_size=1):
@@ -424,6 +462,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
             except Exception:
                 pass
+        finally:
+            _unregister_resp(req_id)
 
     def _handle_systemone(ws, req_id, body):
         t_idx, t_base = _pick_target()
@@ -435,6 +475,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     headers=_auth_headers(),
                     timeout=(5, 180),
                 ) as resp:
+                    if not _register_resp(req_id, resp):
+                        return
                     ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
                     ws.send_json({
                         "type": "body",
@@ -448,6 +490,7 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
             except Exception:
                 pass
         finally:
+            _unregister_resp(req_id)
             _release_target(t_idx)
 
     def _handle_tts(ws, req_id, body):
@@ -460,6 +503,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     stream=True,
                     timeout=(5, 180),
                 ) as resp:
+                    if not _register_resp(req_id, resp):
+                        return
                     resp_hdrs = {
                         "Content-Type": resp.headers.get("Content-Type", "audio/pcm"),
                         "X-Sample-Rate": resp.headers.get("X-Sample-Rate", "48000"),
@@ -477,6 +522,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
             except Exception:
                 pass
+        finally:
+            _unregister_resp(req_id)
 
     def _handle_avatar(ws, req_id, meta, audio_bytes=b""):
         try:
@@ -489,6 +536,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                         headers=_auth_headers(),
                         timeout=(5, 180),
                     ) as resp:
+                        if not _register_resp(req_id, resp):
+                            return
                         ws.send_json({"type": "status", "id": req_id, "code": resp.status_code})
                         ws.send_binary(req_id, 2, resp.content)
                         ws.send_json({"type": "done", "id": req_id})
@@ -506,6 +555,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     stream=True,
                     timeout=(5, 240),
                 ) as resp:
+                    if not _register_resp(req_id, resp):
+                        return
                     resp_hdrs = {
                         "Content-Type": resp.headers.get("Content-Type", "application/octet-stream"),
                         "X-Avatar-FPS": resp.headers.get("X-Avatar-FPS", "25"),
@@ -525,6 +576,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ws.send_json({"type": "error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
             except Exception:
                 pass
+        finally:
+            _unregister_resp(req_id)
 
     def _handle_rpc(ws, msg):
         req_id = msg.get("id", "")
@@ -540,24 +593,37 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                 ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": qwen_idle.status()})
             elif mtype == "ssh_set_cred":
                 user = str(msg.get("user") or "dev").strip() or "dev"
+                if not _SAFE_SSH_USER_RE.fullmatch(user):
+                    raise ValueError("Invalid SSH username")
                 pw = str(msg.get("password") or "")
                 pubkey = str(msg.get("pubkey") or "").strip()
                 revoke = bool(msg.get("revoke", False))
+                if any(ch in pw for ch in ("\\r", "\\n")):
+                    raise ValueError("Invalid SSH password")
+                if any(ch in pubkey for ch in ("\\r", "\\n")):
+                    raise ValueError("Invalid SSH public key")
                 import subprocess as _sp, pwd as _pwd
-                if revoke:
-                    _rand_pw = _tsecrets.token_urlsafe(24)
-                    _sp.run(["chpasswd"], input=f"{user}:{_rand_pw}\\n", text=True, check=False)
+
+                def _clear_authorized_keys(username):
                     try:
-                        _pw_rec = _pwd.getpwnam(user)
+                        _pw_rec = _pwd.getpwnam(username)
                         _ak = _TPath(_pw_rec.pw_dir) / ".ssh" / "authorized_keys"
                         if _ak.exists():
                             _ak.write_text("", encoding="utf-8")
                     except Exception:
                         pass
+
+                if revoke:
+                    _rand_pw = _tsecrets.token_urlsafe(24)
+                    _sp.run(["chpasswd"], input=f"{user}:{_rand_pw}\\n", text=True, check=False)
+                    _clear_authorized_keys(user)
                     ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": {"revoked": True}})
                 else:
                     if pw:
                         _sp.run(["chpasswd"], input=f"{user}:{pw}\\n", text=True, check=True)
+                    else:
+                        _rand_pw = _tsecrets.token_urlsafe(24)
+                        _sp.run(["chpasswd"], input=f"{user}:{_rand_pw}\\n", text=True, check=False)
                     if pubkey:
                         _pw_rec = _pwd.getpwnam(user)
                         _ssh_dir = _TPath(_pw_rec.pw_dir) / ".ssh"
@@ -567,6 +633,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                         _sp.run(["chown", "-R", f"{user}:{user}", str(_ssh_dir)], check=False)
                         _sp.run(["chmod", "700", str(_ssh_dir)], check=False)
                         _sp.run(["chmod", "600", str(_ak)], check=False)
+                    else:
+                        _clear_authorized_keys(user)
                     ws.send_json({"type": "rpc_result", "id": req_id, "ok": True, "data": {"user": user, "ok": True}})
             else:
                 ws.send_json({"type": "rpc_result", "id": req_id, "ok": False, "error": f"unknown rpc {mtype}"})
@@ -578,49 +646,68 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
 
     def _run():
         backoff = 1.5
+        active_token = tunnel_token
         while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
             ws = None
-            try:
-                ws = _MiniWSClient(tunnel_url, tunnel_token, timeout=15.0)
-                ws.send_json({"type": "hello", "gpu": gpu_name, "parallel": int(parallel), "version": 1})
-                ready_ev.set()
-                backoff = 1.5
-                pending_bin = {}
-                tcp_streams = {}
-                tcp_lock = _tthreading.Lock()
+            tcp_streams = {}
+            tcp_lock = _tthreading.Lock()
 
-                def _close_tcp_stream(sid):
+            def _close_tcp_stream(sid):
+                with tcp_lock:
+                    sock = tcp_streams.pop(sid, None)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    qwen_idle.end()
+
+            def _open_tcp_stream(ws_ref, sid, host, port):
+                sock = None
+                registered = False
+                try:
+                    req_host = str(host or "127.0.0.1").strip()
+                    req_port = int(port)
+                    if req_host not in _ALLOWED_TCP_HOSTS or req_port not in _ALLOWED_TCP_PORTS:
+                        ws_ref.send_json({"type": "error", "id": sid, "detail": "Disallowed TCP tunnel target"})
+                        return
+                    sock = _tsocket.create_connection(("127.0.0.1", req_port), timeout=5.0)
+                    sock.settimeout(None)
+                    qwen_idle.begin()
                     with tcp_lock:
-                        sock = tcp_streams.pop(sid, None)
-                    if sock is not None:
+                        tcp_streams[sid] = sock
+                    registered = True
+                    ws_ref.send_json({"type": "tcp_opened", "id": sid})
+                    while not stop_ev.is_set():
+                        data = sock.recv(16384)
+                        if not data:
+                            break
+                        ws_ref.send_binary(sid, 3, data)
+                except Exception as _exc:
+                    if not registered:
+                        try:
+                            ws_ref.send_json({"type": "error", "id": sid, "detail": f"{type(_exc).__name__}: {_exc}"})
+                        except Exception:
+                            pass
+                finally:
+                    if registered:
+                        _close_tcp_stream(sid)
+                    elif sock is not None:
                         try:
                             sock.close()
                         except Exception:
                             pass
-                        qwen_idle.end()
-
-                def _open_tcp_stream(ws_ref, sid, host, port):
-                    sock = None
                     try:
-                        sock = _tsocket.create_connection((host, int(port)), timeout=5.0)
-                        sock.settimeout(None)
-                        qwen_idle.begin()
-                        with tcp_lock:
-                            tcp_streams[sid] = sock
-                        ws_ref.send_json({"type": "tcp_opened", "id": sid})
-                        while not stop_ev.is_set():
-                            data = sock.recv(16384)
-                            if not data:
-                                break
-                            ws_ref.send_binary(sid, 3, data)
+                        ws_ref.send_json({"type": "tcp_close", "id": sid})
                     except Exception:
                         pass
-                    finally:
-                        _close_tcp_stream(sid)
-                        try:
-                            ws_ref.send_json({"type": "tcp_close", "id": sid})
-                        except Exception:
-                            pass
+
+            try:
+                ws = _MiniWSClient(tunnel_url, active_token, timeout=15.0)
+                ws.send_json({"type": "hello", "gpu": gpu_name, "parallel": int(parallel), "version": 1})
+                ready_ev.set()
+                backoff = 1.5
+                pending_bin = {}
 
                 while not stop_ev.is_set() and not qwen_idle.closed and not qwen_idle.releasing:
                     try:
@@ -650,6 +737,13 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
                     rid = msg.get("id", "")
                     if mtype == "ping":
                         ws.send_json({"type": "pong", "ts": msg.get("ts")})
+                    elif mtype == "token_refresh":
+                        new_tok = msg.get("token")
+                        if isinstance(new_tok, str) and new_tok:
+                            active_token = new_tok
+                    elif mtype == "cancel":
+                        if isinstance(rid, str) and rid:
+                            _cancel_req(rid)
                     elif mtype == "chat":
                         pool.submit(_handle_chat, ws, rid, msg.get("body") or {})
                     elif mtype == "systemone":
@@ -674,11 +768,8 @@ def start_direct_tunnel_agent(tunnel_url, tunnel_token, parallel=1, gpu_name="",
             except Exception:
                 pass
             finally:
-                try:
-                    for _sid in list(tcp_streams.keys()):
-                        _close_tcp_stream(_sid)
-                except Exception:
-                    pass
+                for _sid in list(tcp_streams.keys()):
+                    _close_tcp_stream(_sid)
                 if ws is not None:
                     ws.close()
             if stop_ev.wait(backoff):

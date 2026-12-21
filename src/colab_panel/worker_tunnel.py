@@ -6,22 +6,61 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import queue
 import secrets
 import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastapi import WebSocket
 
-TUNNEL_TOKEN_TTL_SECONDS = 24 * 3600  # 24h to survive long keep-alive sessions & reconnects
+TUNNEL_TOKEN_TTL_SECONDS = 7 * 24 * 3600  # 7d default + proactive in-band token_refresh for keep-alive workers
 TUNNEL_PING_INTERVAL_SECONDS = 20.0
 TUNNEL_STALE_TIMEOUT_SECONDS = 55.0
+PENDING_QUEUE_MAXSIZE = 256
+TCP_QUEUE_MAXSIZE = 512
 SSH_FORWARD_PORT_MIN = 22100
 SSH_FORWARD_PORT_MAX = 22199
+_TERMINAL_MSG_TYPES = frozenset({"disconnect", "done", "error", "tcp_close", "unavailable"})
+
+
+def _default_tunnel_token_ttl() -> int:
+    raw = os.environ.get("COLAB_TUNNEL_TOKEN_TTL_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(60, int(raw))
+        except ValueError:
+            pass
+    return TUNNEL_TOKEN_TTL_SECONDS
+
+
+def _default_ssh_listen_host() -> str:
+    explicit = os.environ.get("COLAB_SSH_LISTEN_HOST", "").strip()
+    if explicit:
+        return explicit
+    panel_host = os.environ.get("COLAB_PANEL_HOST", "").strip()
+    if panel_host in ("0.0.0.0", "::") or Path("/.dockerenv").exists():
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
+def _put_priority(q: queue.Queue[dict[str, Any]], msg: dict[str, Any]) -> None:
+    """Deliver a terminal/control message even if the bounded queue is full."""
+    try:
+        q.put_nowait(msg)
+        return
+    except queue.Full:
+        pass
+    with suppress(queue.Empty):
+        q.get_nowait()
+    with suppress(queue.Full):
+        q.put_nowait(msg)
 
 
 @dataclass
@@ -47,8 +86,13 @@ class _TunnelConn:
         async with self.send_lock:
             await self.websocket.send_bytes(payload)
 
-    def register_pending(self, req_id: str) -> queue.Queue[dict[str, Any]]:
-        q: queue.Queue[dict[str, Any]] = queue.Queue()
+    async def close_locked(self, code: int = 1000) -> None:
+        async with self.send_lock:
+            with suppress(Exception):
+                await self.websocket.close(code=code)
+
+    def register_pending(self, req_id: str, *, maxsize: int = PENDING_QUEUE_MAXSIZE) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
         with self.pending_lock:
             self.pending[req_id] = q
         return q
@@ -57,11 +101,23 @@ class _TunnelConn:
         with self.pending_lock:
             self.pending.pop(req_id, None)
 
-    def deliver(self, req_id: str, msg: dict[str, Any]) -> None:
+    def deliver(self, req_id: str, msg: dict[str, Any]) -> bool:
         with self.pending_lock:
             q = self.pending.get(req_id)
-        if q is not None:
+        if q is None:
+            return True
+        if msg.get("type") in _TERMINAL_MSG_TYPES:
+            _put_priority(q, msg)
+            return True
+        try:
             q.put_nowait(msg)
+            return True
+        except queue.Full:
+            _put_priority(
+                q,
+                {"type": "error", "id": req_id, "message": "Stream backpressure buffer exceeded", "detail": "流控缓冲区已满，连接已关闭。"},
+            )
+            return False
 
     def notify_all_disconnected(self) -> None:
         with self.pending_lock:
@@ -69,7 +125,7 @@ class _TunnelConn:
             queues = list(self.pending.values())
             self.pending.clear()
         for q in queues:
-            q.put_nowait({"type": "disconnect"})
+            _put_priority(q, {"type": "disconnect"})
 
 
 class WorkerTunnelHub:
@@ -88,9 +144,17 @@ class WorkerTunnelHub:
         self._lock = threading.RLock()
         self._conns: dict[str, _TunnelConn] = {}
         self._ssh_forwarders: dict[str, tuple[int, socket.socket, threading.Event]] = {}
+        self._shutting_down = False
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
         self._on_telemetry = on_telemetry
+
+    @staticmethod
+    def _safe_call(fn: Callable[..., Any], *args: Any) -> None:
+        try:
+            fn(*args)
+        except Exception:
+            pass
 
     def set_callbacks(
         self,
@@ -107,10 +171,11 @@ class WorkerTunnelHub:
         self,
         worker_id: str,
         *,
-        ttl_seconds: int = TUNNEL_TOKEN_TTL_SECONDS,
+        ttl_seconds: int | None = None,
         now: int | None = None,
     ) -> str:
-        exp = (int(time.time()) if now is None else now) + ttl_seconds
+        eff_ttl = _default_tunnel_token_ttl() if ttl_seconds is None else int(ttl_seconds)
+        exp = (int(time.time()) if now is None else now) + eff_ttl
         payload = f"worker-tunnel:{worker_id}:{exp}".encode()
         sig = hmac.new(self._key, payload, hashlib.sha256).hexdigest()
         return f"{exp}.{sig}"
@@ -119,7 +184,7 @@ class WorkerTunnelHub:
         if not worker_id or not token or "." not in token:
             return False
         exp_str, sig = token.split(".", 1)
-        if not exp_str.isdigit():
+        if not exp_str.isascii() or not exp_str.isdigit() or len(exp_str) > 12:
             return False
         current = int(time.time()) if now is None else now
         if current > int(exp_str):
@@ -153,14 +218,32 @@ class WorkerTunnelHub:
             }
 
     def close_worker_tunnel(self, worker_id: str) -> None:
+        self.close_ssh_forwarder(worker_id)
         with self._lock:
             conn = self._conns.pop(worker_id, None)
         if conn is not None:
             conn.notify_all_disconnected()
             try:
-                asyncio.run_coroutine_threadsafe(conn.websocket.close(code=1000), conn.loop)
+                asyncio.run_coroutine_threadsafe(conn.close_locked(code=1000), conn.loop)
             except Exception:
                 pass
+
+    def shutdown(self) -> None:
+        """Idempotently close all active WebSocket worker tunnels and SSH port forwarders."""
+        with self._lock:
+            self._shutting_down = True
+            conns = list(self._conns.values())
+            self._conns.clear()
+            forwarders = list(self._ssh_forwarders.values())
+            self._ssh_forwarders.clear()
+        for _port, srv_sock, stop_ev in forwarders:
+            stop_ev.set()
+            with suppress(OSError):
+                srv_sock.close()
+        for conn in conns:
+            conn.notify_all_disconnected()
+            with suppress(Exception):
+                asyncio.run_coroutine_threadsafe(conn.close_locked(code=1001), conn.loop)
 
     async def handle_websocket(self, worker_id: str, websocket: WebSocket) -> None:
         """Accepts and services an authenticated Colab worker WebSocket until disconnect."""
@@ -169,14 +252,12 @@ class WorkerTunnelHub:
         conn = _TunnelConn(worker_id=worker_id, websocket=websocket, loop=loop)
 
         with self._lock:
+            self._shutting_down = False
             old = self._conns.get(worker_id)
             self._conns[worker_id] = conn
         if old is not None and old is not conn:
             old.notify_all_disconnected()
-            try:
-                await old.websocket.close(code=1000)
-            except Exception:
-                pass
+            await old.close_locked(code=1000)
 
         ping_task = asyncio.create_task(self._ping_loop(conn))
         try:
@@ -198,7 +279,10 @@ class WorkerTunnelHub:
                             ktype = "bin_chunk"
                         else:
                             ktype = "bin_body"
-                        conn.deliver(req_id, {"type": ktype, "id": req_id, "raw": raw_data})
+                        delivered = conn.deliver(req_id, {"type": ktype, "id": req_id, "raw": raw_data})
+                        if not delivered and kind_byte == 3:
+                            with suppress(Exception):
+                                await conn.send_json_locked({"type": "tcp_close", "id": req_id})
                     continue
                 raw = ws_ev.get("text")
                 if not isinstance(raw, str):
@@ -219,10 +303,7 @@ class WorkerTunnelHub:
                         except (TypeError, ValueError):
                             pass
                     if self._on_connect is not None:
-                        try:
-                            self._on_connect(worker_id, conn.gpu_name)
-                        except Exception:
-                            pass
+                        await asyncio.to_thread(self._safe_call, self._on_connect, worker_id, conn.gpu_name)
                 elif mtype == "pong":
                     sent_ts = msg.get("ts")
                     if isinstance(sent_ts, (int, float)):
@@ -230,10 +311,7 @@ class WorkerTunnelHub:
                 elif mtype == "telemetry":
                     data = msg.get("data")
                     if isinstance(data, dict) and self._on_telemetry is not None:
-                        try:
-                            self._on_telemetry(worker_id, data)
-                        except Exception:
-                            pass
+                        await asyncio.to_thread(self._safe_call, self._on_telemetry, worker_id, data)
                 else:
                     req_id = msg.get("id")
                     if isinstance(req_id, str) and req_id:
@@ -242,26 +320,36 @@ class WorkerTunnelHub:
             pass
         finally:
             ping_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await ping_task
             conn.notify_all_disconnected()
             removed = False
+            shutting_down = False
             with self._lock:
+                shutting_down = self._shutting_down
                 if self._conns.get(worker_id) is conn:
                     self._conns.pop(worker_id, None)
                     removed = True
-            if removed and self._on_disconnect is not None:
-                try:
-                    self._on_disconnect(worker_id)
-                except Exception:
-                    pass
+            if removed and not shutting_down and self._on_disconnect is not None:
+                with suppress(asyncio.CancelledError):
+                    await asyncio.to_thread(self._safe_call, self._on_disconnect, worker_id)
 
     async def _ping_loop(self, conn: _TunnelConn) -> None:
+        last_refresh = time.monotonic()
+        refresh_interval = max(300.0, min(12 * 3600.0, _default_tunnel_token_ttl() / 2.0))
         try:
             while not conn.closed:
                 await asyncio.sleep(TUNNEL_PING_INTERVAL_SECONDS)
-                if time.monotonic() - conn.last_seen > TUNNEL_STALE_TIMEOUT_SECONDS:
-                    await conn.websocket.close(code=1001)
+                now_mono = time.monotonic()
+                if now_mono - conn.last_seen > TUNNEL_STALE_TIMEOUT_SECONDS:
+                    await conn.close_locked(code=1001)
                     return
-                await conn.send_json_locked({"type": "ping", "ts": time.monotonic()})
+                await conn.send_json_locked({"type": "ping", "ts": now_mono})
+                if now_mono - last_refresh >= refresh_interval:
+                    await conn.send_json_locked(
+                        {"type": "token_refresh", "token": self.issue_token(conn.worker_id)}
+                    )
+                    last_refresh = now_mono
         except asyncio.CancelledError:
             return
         except Exception:
@@ -335,7 +423,8 @@ class WorkerTunnelHub:
             raise ConnectionError(f"Worker {worker_id} direct tunnel is not connected.")
 
         req_id = secrets.token_hex(8)  # exact 16 ASCII hex chars
-        q = conn.register_pending(req_id)
+        q = conn.register_pending(req_id, maxsize=PENDING_QUEUE_MAXSIZE)
+        finished = False
         try:
             has_bin = binary_payload is not None and len(binary_payload) > 0
             fut = asyncio.run_coroutine_threadsafe(
@@ -360,15 +449,19 @@ class WorkerTunnelHub:
                     msg = q.get(timeout=min(remaining, 2.0))
                 except queue.Empty:
                     if conn.closed:
+                        finished = True
                         raise ConnectionError("Direct tunnel disconnected.") from None
                     continue
 
                 mtype = msg.get("type")
                 if mtype == "disconnect":
+                    finished = True
                     raise ConnectionError("Direct tunnel disconnected.")
                 if mtype == "done":
+                    finished = True
                     return
                 if mtype == "error":
+                    finished = True
                     err_text = str(msg.get("message") or "Upstream tunnel error")
                     yield ("unavailable", err_text.encode("utf-8"))
                     return
@@ -394,10 +487,17 @@ class WorkerTunnelHub:
                     else:
                         yield ("body", str(msg.get("data", "")).encode("utf-8"))
                 elif mtype == "unavailable":
+                    finished = True
                     yield ("unavailable", str(msg.get("message", "Model unavailable")).encode("utf-8"))
                     return
         finally:
             conn.unregister_pending(req_id)
+            if not finished and not conn.closed:
+                with suppress(Exception):
+                    asyncio.run_coroutine_threadsafe(
+                        conn.send_json_locked({"type": "cancel", "id": req_id}),
+                        conn.loop,
+                    )
 
     def rpc(
         self,
@@ -466,7 +566,7 @@ class WorkerTunnelHub:
         worker_id: str,
         *,
         listen_port: int = 0,
-        listen_host: str = "0.0.0.0",
+        listen_host: str | None = None,
         target_port: int = 22222,
     ) -> int:
         """Bind a dedicated TCP port on the panel host and proxy raw SSH traffic over the worker WebSocket."""
@@ -475,17 +575,18 @@ class WorkerTunnelHub:
             if existing is not None:
                 return existing[0]
 
+        eff_host = listen_host if listen_host is not None else _default_ssh_listen_host()
         srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         bound_port = 0
         if listen_port > 0:
-            srv_sock.bind((listen_host, int(listen_port)))
+            srv_sock.bind((eff_host, int(listen_port)))
             bound_port = int(srv_sock.getsockname()[1])
         else:
             last_err: OSError | None = None
             for cand in range(SSH_FORWARD_PORT_MIN, SSH_FORWARD_PORT_MAX + 1):
                 try:
-                    srv_sock.bind((listen_host, cand))
+                    srv_sock.bind((eff_host, cand))
                     bound_port = cand
                     break
                 except OSError as exc:
@@ -509,7 +610,7 @@ class WorkerTunnelHub:
                     pass
                 return
             stream_id = secrets.token_hex(8)
-            q = conn.register_pending(stream_id)
+            q = conn.register_pending(stream_id, maxsize=TCP_QUEUE_MAXSIZE)
             done = threading.Event()
             try:
                 fut = asyncio.run_coroutine_threadsafe(
@@ -629,26 +730,27 @@ class WorkerTunnelHub:
         sock_client, sock_bridge = socket.socketpair()
         sock_client.setblocking(False)
         stream_id = secrets.token_hex(8)
-        q = conn.register_pending(stream_id)
+        q = conn.register_pending(stream_id, maxsize=TCP_QUEUE_MAXSIZE)
         done = threading.Event()
         opened_ev = threading.Event()
         open_error: list[str] = []
+        cleaned = threading.Event()
 
         def _cleanup_remote() -> None:
             done.set()
-            conn.unregister_pending(stream_id)
-            if not conn.closed:
-                try:
-                    asyncio.run_coroutine_threadsafe(
-                        conn.send_json_locked({"type": "tcp_close", "id": stream_id}),
-                        conn.loop,
-                    )
-                except Exception:
-                    pass
-            try:
+            if not cleaned.is_set():
+                cleaned.set()
+                conn.unregister_pending(stream_id)
+                if not conn.closed:
+                    with suppress(Exception):
+                        asyncio.run_coroutine_threadsafe(
+                            conn.send_json_locked({"type": "tcp_close", "id": stream_id}),
+                            conn.loop,
+                        )
+            with suppress(OSError):
+                sock_bridge.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
                 sock_bridge.close()
-            except OSError:
-                pass
 
         def _ws_to_local() -> None:
             try:
@@ -669,18 +771,18 @@ class WorkerTunnelHub:
                         if isinstance(raw, (bytes, bytearray)) and raw:
                             sock_bridge.sendall(raw)
                     elif mtype in ("tcp_close", "disconnect", "error"):
-                        if mtype == "error" and msg.get("detail"):
-                            open_error.append(str(msg["detail"]))
+                        if mtype == "error":
+                            detail = msg.get("detail") or msg.get("message")
+                            if detail:
+                                open_error.append(str(detail))
                         break
             except OSError:
                 pass
             finally:
                 opened_ev.set()
                 done.set()
-                try:
+                with suppress(OSError):
                     sock_bridge.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
 
         def _local_to_ws() -> None:
             hdr = stream_id.encode("ascii")[:16].ljust(16, b" ") + b"\x03"
@@ -713,18 +815,15 @@ class WorkerTunnelHub:
                     conn.loop,
                 )
             )
-        except Exception as exc:
+            threading.Thread(target=_ws_to_local, name=f"v2v-w2l-{stream_id[:6]}", daemon=True).start()
+            opened = await asyncio.to_thread(opened_ev.wait, timeout_seconds)
+            if not opened or open_error or done.is_set():
+                detail = open_error[0] if open_error else f"连接远端 127.0.0.1:{target_port} 超时或被拒绝。"
+                raise ConnectionError(detail)
+            threading.Thread(target=_local_to_ws, name=f"v2v-l2w-{stream_id[:6]}", daemon=True).start()
+            return await asyncio.open_connection(sock=sock_client)
+        except BaseException:
             _cleanup_remote()
-            sock_client.close()
-            raise ConnectionError(f"打开远端端口 127.0.0.1:{target_port} 失败：{exc}") from exc
-
-        threading.Thread(target=_ws_to_local, name=f"v2v-w2l-{stream_id[:6]}", daemon=True).start()
-        opened = await asyncio.to_thread(opened_ev.wait, timeout_seconds)
-        if not opened or open_error or done.is_set():
-            _cleanup_remote()
-            sock_client.close()
-            detail = open_error[0] if open_error else f"连接远端 127.0.0.1:{target_port} 超时或被拒绝。"
-            raise ConnectionError(detail)
-
-        threading.Thread(target=_local_to_ws, name=f"v2v-l2w-{stream_id[:6]}", daemon=True).start()
-        return await asyncio.open_connection(sock=sock_client)
+            with suppress(OSError):
+                sock_client.close()
+            raise

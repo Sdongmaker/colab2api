@@ -26,10 +26,13 @@ def build_tts_bootstrap_script(
     monitor_inline = build_monitor_script()
 
     tts_server_py = dedent(f"""
+import asyncio
 import base64
+import binascii
 import hashlib
 import io
 import os
+import re
 import threading
 from pathlib import Path
 import numpy as np
@@ -39,8 +42,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 KEY = os.environ["QWEN_API_KEY"]
 REPO_ID = {repo_id!r}
-VOICES_DIR = Path(os.environ["QWEN_DIR"]) / "voices"
+VOICES_DIR = (Path(os.environ["QWEN_DIR"]) / "voices").resolve()
 VOICES_DIR.mkdir(parents=True, exist_ok=True)
+_SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{{1,64}}$")
 
 from voxcpm import VoxCPM
 
@@ -75,19 +79,38 @@ def _resample_f32(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
 def _resolve_ref_wav(body: dict) -> tuple[str | None, str | None]:
     prompt_text = (body.get("prompt_text") or "").strip() or None
     ref_b64 = body.get("reference_audio_b64")
-    voice_id = (body.get("voice_id") or "").strip()
+    voice_id = str(body.get("voice_id") or "").strip()
+    if voice_id and not _SAFE_VOICE_ID_RE.fullmatch(voice_id):
+        raise HTTPException(status_code=400, detail="Invalid 'voice_id' (allowed: [A-Za-z0-9_-]{{1,64}}).")
     if isinstance(ref_b64, str) and ref_b64.strip():
-        raw = base64.b64decode(ref_b64)
+        try:
+            raw = base64.b64decode(ref_b64.strip(), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 in 'reference_audio_b64'.") from exc
         vid = voice_id or hashlib.sha256(raw).hexdigest()[:16]
-        vpath = VOICES_DIR / f"{{vid}}.wav"
+        vpath = (VOICES_DIR / f"{{vid}}.wav").resolve()
+        if vpath.parent != VOICES_DIR:
+            raise HTTPException(status_code=400, detail="Invalid 'voice_id'.")
         if not vpath.exists():
             vpath.write_bytes(raw)
         return str(vpath), prompt_text
     if voice_id:
-        vpath = VOICES_DIR / f"{{voice_id}}.wav"
+        vpath = (VOICES_DIR / f"{{voice_id}}.wav").resolve()
+        if vpath.parent != VOICES_DIR:
+            raise HTTPException(status_code=400, detail="Invalid 'voice_id'.")
         if vpath.exists():
             return str(vpath), prompt_text
     return None, None
+
+
+def _synthesize_wav_bytes(gen_kwargs: dict, target_sr: int) -> bytes:
+    with _model_lock:
+        pieces = [np.asarray(c, dtype=np.float32).reshape(-1) for c in model.generate_streaming(**gen_kwargs)]
+    full = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+    full = _resample_f32(full, NATIVE_SR, target_sr)
+    buf = io.BytesIO()
+    sf.write(buf, full, target_sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
 
 
 @app.get("/health")
@@ -106,7 +129,7 @@ async def speech(req: Request):
     target_sr = int(body.get("sample_rate") or NATIVE_SR)
     cfg_val = float(body.get("cfg_value") or 2.0)
     steps = int(body.get("inference_timesteps") or 10)
-    ref_path, prompt_text = _resolve_ref_wav(body)
+    ref_path, prompt_text = await asyncio.to_thread(_resolve_ref_wav, body)
 
     gen_kwargs = {{"text": text, "cfg_value": cfg_val, "inference_timesteps": steps}}
     if ref_path:
@@ -116,14 +139,9 @@ async def speech(req: Request):
             gen_kwargs["prompt_text"] = prompt_text
 
     if fmt == "wav":
-        with _model_lock:
-            pieces = [np.asarray(c, dtype=np.float32).reshape(-1) for c in model.generate_streaming(**gen_kwargs)]
-        full = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
-        full = _resample_f32(full, NATIVE_SR, target_sr)
-        buf = io.BytesIO()
-        sf.write(buf, full, target_sr, format="WAV", subtype="PCM_16")
+        wav_bytes = await asyncio.to_thread(_synthesize_wav_bytes, gen_kwargs, target_sr)
         return Response(
-            content=buf.getvalue(),
+            content=wav_bytes,
             media_type="audio/wav",
             headers={{"X-Sample-Rate": str(target_sr)}},
         )

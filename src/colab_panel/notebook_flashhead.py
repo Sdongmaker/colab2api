@@ -33,7 +33,9 @@ def build_flashhead_bootstrap_script(
     monitor_inline = build_monitor_script()
 
     avatar_server_py = dedent(f"""
+import asyncio
 import base64
+import binascii
 from collections import deque
 import hashlib
 import importlib.util
@@ -196,10 +198,13 @@ async def prepare_avatar(req: Request):
     img_b64 = body.get("image_b64") or ""
     if not img_b64:
         raise HTTPException(status_code=400, detail="Missing image_b64")
-    raw = base64.b64decode(img_b64)
+    try:
+        raw = base64.b64decode(img_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 in 'image_b64'") from exc
     aid = str(body.get("avatar_id") or hashlib.sha256(raw).hexdigest()[:16])
     use_crop = bool(body.get("use_face_crop", False))
-    p = _prepare_avatar_entry(aid, raw, use_face_crop=use_crop)
+    p = await asyncio.to_thread(_prepare_avatar_entry, aid, raw, use_crop)
     return {{"ok": True, "avatar_id": aid, "path": str(p), "model_type": MODEL_TYPE}}
 
 
@@ -290,18 +295,22 @@ async def proxy_sidecar_tts(req: Request):
     _check_key(req)
     body = await req.body()
     import requests as _rq
-    try:
-        upstream = _rq.post(
+
+    def _open_sidecar():
+        return _rq.post(
             "http://127.0.0.1:18081/v1/audio/speech",
             data=body,
             headers={{"Authorization": f"Bearer {{KEY}}", "Content-Type": "application/json"}},
             stream=True,
             timeout=(5, 120),
         )
+
+    try:
+        upstream = await asyncio.to_thread(_open_sidecar)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Co-located TTS sidecar unavailable: {{exc}}")
     if not upstream.ok:
-        content = upstream.content
+        content = await asyncio.to_thread(lambda: upstream.content)
         upstream.close()
         return Response(content=content, status_code=upstream.status_code, media_type="application/json")
     resp_hdrs = {{
@@ -320,21 +329,19 @@ async def proxy_sidecar_tts(req: Request):
     return StreamingResponse(_stream(), media_type=ct, headers=resp_hdrs)
 
 
-@app.post("/v1/avatar/render")
-async def render_avatar(req: Request):
-    _check_key(req)
-    meta_b64 = req.headers.get("X-Avatar-Meta", "")
-    meta = json.loads(base64.b64decode(meta_b64).decode("utf-8")) if meta_b64 else {{}}
-    raw_audio = await req.body()
-    if not raw_audio:
-        raise HTTPException(status_code=400, detail="Empty audio payload")
-
+def _render_avatar_sync(
+    meta: dict, raw_audio: bytes
+) -> tuple[str, int, float, list[np.ndarray] | bytes]:
     avatar_id = str(meta.get("avatar_id") or "default")
     if avatar_id not in _avatar_cache:
         img_b64 = meta.get("image_b64")
         if not img_b64:
             raise HTTPException(status_code=404, detail=f"Avatar '{{avatar_id}}' not prepared; call /v1/avatar/prepare or pass image_b64.")
-        _prepare_avatar_entry(avatar_id, base64.b64decode(img_b64), use_face_crop=bool(meta.get("use_face_crop", False)))
+        try:
+            img_raw = base64.b64decode(img_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 in 'image_b64'") from exc
+        _prepare_avatar_entry(avatar_id, img_raw, use_face_crop=bool(meta.get("use_face_crop", False)))
 
     entry = _avatar_cache[avatar_id]
     input_sr = int(meta.get("sample_rate") or 16000)
@@ -394,8 +401,31 @@ async def render_avatar(req: Request):
     fps = int(meta.get("fps") or tgt_fps)
     elapsed = max(0.001, time.monotonic() - t0)
     eff_fps = round(len(frames_np) / elapsed, 1)
+    if out_fmt == "frame_stream":
+        return out_fmt, fps, eff_fps, frames_np
+    mp4_bytes = _encode_frames_to_mp4(frames_np, orig_audio, orig_sr, fps=fps)
+    return out_fmt, fps, eff_fps, mp4_bytes
+
+
+@app.post("/v1/avatar/render")
+async def render_avatar(req: Request):
+    _check_key(req)
+    meta_b64 = req.headers.get("X-Avatar-Meta", "")
+    if meta_b64:
+        try:
+            meta = json.loads(base64.b64decode(meta_b64).decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid X-Avatar-Meta header") from exc
+    else:
+        meta = {{}}
+    raw_audio = await req.body()
+    if not raw_audio:
+        raise HTTPException(status_code=400, detail="Empty audio payload")
+
+    out_fmt, fps, eff_fps, payload = await asyncio.to_thread(_render_avatar_sync, meta, raw_audio)
 
     if out_fmt == "frame_stream":
+        frames_np = payload
         def _iter_jpegs():
             for idx, fr in enumerate(frames_np):
                 bgr = cv2.cvtColor(np.asarray(fr, dtype=np.uint8), cv2.COLOR_RGB2BGR)
@@ -410,9 +440,8 @@ async def render_avatar(req: Request):
             headers={{"X-Avatar-FPS": str(fps), "X-Render-FPS": str(eff_fps), "X-Avatar-Format": "frame_stream"}},
         )
 
-    mp4_bytes = _encode_frames_to_mp4(frames_np, orig_audio, orig_sr, fps=fps)
     return Response(
-        content=mp4_bytes,
+        content=payload,
         media_type="video/mp4",
         headers={{"X-Avatar-FPS": str(fps), "X-Render-FPS": str(eff_fps), "X-Avatar-Format": "mp4"}},
     )

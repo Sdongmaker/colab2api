@@ -68,7 +68,7 @@ def model_is_ready(_headers=None):
 def ensure_sshd():
     print("COLABPANEL_STAGE preparing", flush=True)
     if not shutil.which("sshd"):
-        print("正在安装 OpenSSH Server（仅监听 127.0.0.1:2222）…", flush=True)
+        print("正在安装 OpenSSH Server（仅监听 127.0.0.1:22222）…", flush=True)
         subprocess.run(["apt-get", "update", "-qq"], check=True)
         subprocess.run(["apt-get", "install", "-y", "-qq", "openssh-server", "sudo"], check=True)
     subprocess.run(["mkdir", "-p", "/run/sshd"], check=True)
