@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from .config import ALLOWED_GPUS
 from .db import PanelDatabase
 from .runtime import RuntimeManager
 from .storage import CredentialVault
+
+logger = logging.getLogger(__name__)
 
 CLUSTER_SETTING_KEY = "cluster_config"
 RECONCILE_INTERVAL_SECONDS = 10.0
@@ -123,6 +126,12 @@ class ClusterOrchestrator:
     def shutdown(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        # Ensure any in-progress reconcile_once() has completed before reload checkpointing.
+        with self._lock:
+            pass
 
     def trigger_reconcile(self) -> None:
         """Wake the background reconciler immediately (e.g. after a worker drops offline)."""
@@ -141,9 +150,11 @@ class ClusterOrchestrator:
             cfg = ClusterConfig.from_dict(merged)
             self._config = cfg
             self._save_config(cfg)
-        if cfg.enabled and reconcile_now:
-            self.reconcile_once()
-        self.trigger_reconcile()
+        if cfg.enabled:
+            if reconcile_now:
+                self.reconcile_once()
+            else:
+                self.trigger_reconcile()
         return self.status()
 
     def stop_cluster(
@@ -181,22 +192,37 @@ class ClusterOrchestrator:
         return result
 
     def _allowed_gpus_for_account(
-        self, cfg: ClusterConfig, balance: float | None, account_id: str = ""
+        self,
+        cfg: ClusterConfig,
+        balance: float | None,
+        account_id: str = "",
+        *,
+        rejected_gpus: dict[str, set[str]] | None = None,
     ) -> list[str]:
         low_balance = balance is not None and balance < cfg.min_balance_cu
+        acct_rejected = rejected_gpus.get(account_id, ()) if (rejected_gpus is not None and account_id) else None
         allowed: list[str] = []
         for g in cfg.gpu_priority:
             if low_balance and g in PAID_GPUS:
                 continue
-            if account_id and self.runtime.is_gpu_rejected_for_account(account_id, g):
-                continue
+            if account_id:
+                if acct_rejected is not None:
+                    if g.upper() in acct_rejected:
+                        continue
+                elif self.runtime.is_gpu_rejected_for_account(account_id, g):
+                    continue
             allowed.append(g)
         return allowed
 
     def _pick_gpu_for_account(
-        self, cfg: ClusterConfig, balance: float | None, account_id: str = ""
+        self,
+        cfg: ClusterConfig,
+        balance: float | None,
+        account_id: str = "",
+        *,
+        rejected_gpus: dict[str, set[str]] | None = None,
     ) -> str | None:
-        allowed = self._allowed_gpus_for_account(cfg, balance, account_id)
+        allowed = self._allowed_gpus_for_account(cfg, balance, account_id, rejected_gpus=rejected_gpus)
         return allowed[0] if allowed else None
 
     def reconcile_once(self) -> list[dict[str, Any]]:
@@ -225,17 +251,18 @@ class ClusterOrchestrator:
 
             latest_samples = self.db.latest_samples_by_account()
             accounts = self.db.list_accounts()
+            rejected_gpus = self.runtime.get_rejected_account_gpus()
 
             # Build candidate list with balance & capacity.
             candidates: list[tuple[str, float | None, str]] = []
             bal_by_account: dict[str, float | None] = {}
             for acc in accounts:
-                if not self.vault.has_grant(acc.id):
-                    continue
                 sample = latest_samples.get(acc.id)
                 bal = float(sample.balance) if sample is not None else None
-                gpu = self._pick_gpu_for_account(cfg, bal, acc.id)
+                gpu = self._pick_gpu_for_account(cfg, bal, acc.id, rejected_gpus=rejected_gpus)
                 if gpu is None:
+                    continue
+                if not self.vault.has_grant(acc.id):
                     continue
                 bal_by_account[acc.id] = bal
                 candidates.append((acc.id, bal, gpu))
@@ -254,7 +281,9 @@ class ClusterOrchestrator:
                 _, _, chosen_aid, chosen_gpu = eligible[0]
 
                 # Rotate through account-allowed paid GPUs if multiple are listed and we launch several slots.
-                acct_gpus = self._allowed_gpus_for_account(cfg, bal_by_account.get(chosen_aid), chosen_aid)
+                acct_gpus = self._allowed_gpus_for_account(
+                    cfg, bal_by_account.get(chosen_aid), chosen_aid, rejected_gpus=rejected_gpus
+                )
                 if len(acct_gpus) > 1 and chosen_gpu != "T4":
                     paid_choices = [g for g in acct_gpus if g in PAID_GPUS]
                     if paid_choices:
@@ -276,7 +305,8 @@ class ClusterOrchestrator:
                     )
                     launched.append(st)
                     active_by_account[chosen_aid] = active_by_account.get(chosen_aid, 0) + 1
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Cluster hunt launch failed for account %s (%s): %s", chosen_aid, chosen_gpu, exc)
                     # Exclude this account for the rest of this tick if it failed immediately.
                     active_by_account[chosen_aid] = cfg.max_per_account
 
@@ -300,13 +330,14 @@ class ClusterOrchestrator:
             starting_count = max(0, active_in_pool - ready_in_pool - hunting_count - paused_count)
 
             latest_samples = self.db.latest_samples_by_account()
+            rejected_gpus = self.runtime.get_rejected_account_gpus()
             eligible_accounts = 0
             for acc in self.db.list_accounts():
-                if not self.vault.has_grant(acc.id):
-                    continue
                 sample = latest_samples.get(acc.id)
                 bal = float(sample.balance) if sample is not None else None
-                if self._pick_gpu_for_account(cfg, bal, acc.id) is not None:
+                if self._pick_gpu_for_account(cfg, bal, acc.id, rejected_gpus=rejected_gpus) is None:
+                    continue
+                if self.vault.has_grant(acc.id):
                     eligible_accounts += 1
 
             return {
@@ -327,6 +358,6 @@ class ClusterOrchestrator:
             try:
                 self.reconcile_once()
             except Exception:
-                pass
+                logger.exception("Cluster orchestrator reconcile tick failed")
             self._wake_event.wait(timeout=RECONCILE_INTERVAL_SECONDS)
             self._wake_event.clear()

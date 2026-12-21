@@ -24,6 +24,7 @@ from .storage import CredentialVault
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
 DEFAULT_OAUTH_TTL_SECONDS = 900  # 15 minutes
+MAX_PENDING_SESSIONS = 256
 
 
 class OAuthFlowError(ValueError):
@@ -77,6 +78,7 @@ class OAuthManager:
         vault: CredentialVault,
         *,
         ttl_seconds: int = DEFAULT_OAUTH_TTL_SECONDS,
+        max_sessions: int = MAX_PENDING_SESSIONS,
         identity_fetcher: Callable[[Credentials], tuple[str, str]] = fetch_google_identity,
         token_exchanger: Callable[[dict[str, Any], list[str], str, str, str], Credentials] | None = None,
         clock: Callable[[], float] = time.time,
@@ -85,6 +87,7 @@ class OAuthManager:
         self.db = db
         self.vault = vault
         self.ttl_seconds = ttl_seconds
+        self.max_sessions = max(16, int(max_sessions))
         self._identity_fetcher = identity_fetcher
         self._token_exchanger = token_exchanger or self._default_exchange_token
         self._clock = clock
@@ -132,6 +135,16 @@ class OAuthManager:
         stale = [key for key, sess in self._sessions.items() if sess.expires_at < cutoff]
         for key in stale:
             self._sessions.pop(key, None)
+        if len(self._sessions) >= self.max_sessions:
+            # Prefer evicting already-used or expired entries first, then oldest active entries.
+            inactive = [key for key, sess in self._sessions.items() if sess.used_at is not None or sess.expires_at < now]
+            for key in inactive:
+                self._sessions.pop(key, None)
+                if len(self._sessions) < self.max_sessions:
+                    break
+            while len(self._sessions) >= self.max_sessions:
+                oldest_key = next(iter(self._sessions))
+                self._sessions.pop(oldest_key, None)
 
     def start_authorization(self) -> dict[str, Any]:
         """Step 1: Generate an official Google OAuth URL with a fresh state & PKCE verifier."""

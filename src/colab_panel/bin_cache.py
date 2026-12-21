@@ -14,6 +14,8 @@ from pathlib import Path
 
 ARCH_RE = re.compile(r"^(?:joyai_)?sm_[0-9]{2,3}$")
 MAX_ARTIFACT_BYTES = 160 * 1024 * 1024  # 160 MiB safety cap
+MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB decompression-bomb cap
+MAX_TAR_ENTRIES = 2048
 LLAMA_TAG = "b13019"
 TOKEN_TTL_SECONDS = 1800  # 30 minutes
 
@@ -46,7 +48,7 @@ class BinaryCacheManager:
         return f"{exp}.{sig}"
 
     def verify_token(self, token: str | None, *, now: int | None = None) -> bool:
-        if not token or "." not in token:
+        if not token or not token.isascii() or "." not in token:
             return False
         exp_str, sig = token.split(".", 1)
         if not exp_str.isdigit():
@@ -76,15 +78,34 @@ class BinaryCacheManager:
         if not data or len(data) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"缓存包体积无效（上限 {MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB）。")
 
-        # Validate gzip tarball integrity and confirm expected artifact without path traversal.
+        # Validate gzip tarball integrity and confirm expected artifact without path traversal, links, or zip-bombs.
         is_joyai = arch.startswith("joyai_")
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-                names = tf.getnames()
+                members = tf.getmembers()
+                if len(members) > MAX_TAR_ENTRIES:
+                    raise ValueError(f"压缩包内文件数量超过上限（{MAX_TAR_ENTRIES}）。")
+                names = [m.name for m in members]
                 has_expected = False
-                for member in tf.getmembers():
-                    if member.name.startswith("/") or ".." in Path(member.name).parts:
+                total_uncompressed = 0
+                for member in members:
+                    if member.issym() or member.islnk():
+                        raise ValueError("压缩包不允许包含符号链接或硬链接。")
+                    if not (member.isfile() or member.isdir()):
+                        raise ValueError("压缩包包含不支持的特殊文件类型。")
+                    if (
+                        member.name.startswith(("/", "\\"))
+                        or ".." in Path(member.name).parts
+                        or Path(member.name).is_absolute()
+                    ):
                         raise ValueError("压缩包包含非法路径。")
+                    if member.size < 0:
+                        raise ValueError("压缩包包含非法文件大小。")
+                    total_uncompressed += member.size
+                    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"压缩包解压后体积超过上限（{MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB）。"
+                        )
                     fname = Path(member.name).name
                     if member.isfile():
                         if is_joyai and fname.startswith("joyomni_ops") and fname.endswith(".whl"):
@@ -100,10 +121,11 @@ class BinaryCacheManager:
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         target = self.artifact_path(arch)
-        with tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(data)
+        fd, tmp_name = tempfile.mkstemp(dir=self.cache_dir)
+        tmp_path = Path(tmp_name)
         try:
+            with os.fdopen(fd, "wb") as tmp:
+                tmp.write(data)
             os.replace(tmp_path, target)
         finally:
             tmp_path.unlink(missing_ok=True)

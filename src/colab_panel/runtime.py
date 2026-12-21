@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -28,7 +29,18 @@ from .notify import BarkNotifier
 from .worker_tunnel import WorkerTunnelHub
 from .workflows import WorkerWorkflows
 
+logger = logging.getLogger(__name__)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _kill_proc_quietly(proc: Any) -> None:
+    poll = getattr(proc, "poll", None)
+    kill = getattr(proc, "kill", None)
+    if callable(kill) and (not callable(poll) or poll() is None):
+        try:
+            kill()
+        except OSError:
+            pass
 HEARTBEAT_INTERVAL_SECONDS = 360  # 6 minutes (3 full heartbeats before Google Colab's ~20m headless idle kill)
 HEARTBEAT_TICK_SECONDS = 30  # check per-worker heartbeat freshness every 30s so reloads never reset timers
 HEARTBEAT_RETRY_COOLDOWN_SECONDS = 60  # short retry cooldown after a transient heartbeat failure
@@ -220,6 +232,7 @@ class RuntimeManager:
     FRESH_SESSION_WARMUP_SECONDS: float = 3.0
     BOOTSTRAP_MAX_ATTEMPTS: int = 5
     BOOTSTRAP_RETRY_BACKOFFS: tuple[float, ...] = (4.0, 8.0, 12.0, 15.0)
+    BOOTSTRAP_TIMEOUT_SECONDS: float = 1860.0
     TUNNEL_DISCONNECT_GRACE_SECONDS: float = 6.0
 
     def __init__(
@@ -247,10 +260,63 @@ class RuntimeManager:
         self._telemetry_thread: threading.Thread | None = None
         self._heartbeat_inflight: set[str] = set()
         self._on_worker_offline: Callable[[str], None] | None = None
+        self._dispatcher: Any = None
+        self._rejections_cache_raw: str | None = None
+        self._rejections_cache_map: dict[str, dict[str, int]] = {}
         self._hydrate_existing_workers()
 
     def set_on_worker_offline(self, callback: Callable[[str], None] | None) -> None:
         self._on_worker_offline = callback
+
+    def set_dispatcher(self, dispatcher: Any) -> None:
+        self._dispatcher = dispatcher
+
+    def _cleanup_worker_resources(
+        self,
+        worker_id: str,
+        *,
+        revoke_leases: bool = True,
+        close_tunnel: bool = True,
+    ) -> None:
+        if close_tunnel and self.tunnel_hub is not None:
+            try:
+                self.tunnel_hub.close_ssh_forwarder(worker_id)
+            except Exception:
+                logger.warning("Failed to close SSH forwarder for %s", worker_id, exc_info=True)
+            try:
+                self.tunnel_hub.close_worker_tunnel(worker_id)
+            except Exception:
+                logger.warning("Failed to close worker tunnel for %s", worker_id, exc_info=True)
+        if revoke_leases:
+            try:
+                self.db.revoke_leases_for_worker(worker_id)
+            except Exception:
+                logger.warning("Failed to revoke leases for %s", worker_id, exc_info=True)
+
+    def _load_rejections_map(self) -> dict[str, dict[str, int]]:
+        raw = self.db.get_setting(ENTITLEMENT_REJECTION_SETTING_KEY, "")
+        with self._lock:
+            if raw == self._rejections_cache_raw:
+                return self._rejections_cache_map
+            parsed_clean: dict[str, dict[str, int]] = {}
+            if raw:
+                try:
+                    mapping = json.loads(raw)
+                except Exception:
+                    mapping = {}
+                if isinstance(mapping, dict):
+                    for aid, acct_map in mapping.items():
+                        if not isinstance(acct_map, dict):
+                            continue
+                        clean_acct: dict[str, int] = {}
+                        for gpu_k, ts_v in acct_map.items():
+                            if isinstance(ts_v, int | float):
+                                clean_acct[str(gpu_k).strip().upper()] = int(ts_v)
+                        if clean_acct:
+                            parsed_clean[str(aid)] = clean_acct
+            self._rejections_cache_raw = raw
+            self._rejections_cache_map = parsed_clean
+            return parsed_clean
 
     def record_gpu_entitlement_rejection(self, account_id: str, gpu: str, *, now: int | None = None) -> None:
         """Persist a 12h cooldown for (account_id, gpu) when Colab backend hard-rejects the accelerator."""
@@ -271,29 +337,37 @@ class RuntimeManager:
                 acct_map = {}
             acct_map[gpu_key] = ts
             mapping[account_id] = acct_map
-            self.db.set_setting(ENTITLEMENT_REJECTION_SETTING_KEY, json.dumps(mapping, ensure_ascii=False))
+            encoded = json.dumps(mapping, ensure_ascii=False)
+            self.db.set_setting(ENTITLEMENT_REJECTION_SETTING_KEY, encoded)
+            self._rejections_cache_raw = None
+
+    def get_rejected_account_gpus(self, *, now: int | None = None) -> dict[str, set[str]]:
+        """Return currently active (unexpired) entitlement-rejected GPUs per account."""
+        ts = int(time.time()) if now is None else int(now)
+        mapping = self._load_rejections_map()
+        active: dict[str, set[str]] = {}
+        for aid, acct_map in mapping.items():
+            gpus = {
+                gpu_k
+                for gpu_k, recorded_at in acct_map.items()
+                if (ts - recorded_at) < ENTITLEMENT_REJECTION_TTL_SECONDS
+            }
+            if gpus:
+                active[aid] = gpus
+        return active
 
     def is_gpu_rejected_for_account(self, account_id: str, gpu: str, *, now: int | None = None) -> bool:
         ts = int(time.time()) if now is None else int(now)
         gpu_key = str(gpu or "").strip().upper()
         if not account_id or not gpu_key:
             return False
-        raw = self.db.get_setting(ENTITLEMENT_REJECTION_SETTING_KEY, "")
-        if not raw:
-            return False
-        try:
-            mapping = json.loads(raw)
-        except Exception:
-            return False
-        if not isinstance(mapping, dict):
-            return False
-        acct_map = mapping.get(account_id)
-        if not isinstance(acct_map, dict):
+        acct_map = self._load_rejections_map().get(account_id)
+        if not acct_map:
             return False
         recorded_at = acct_map.get(gpu_key)
-        if not isinstance(recorded_at, int | float):
+        if recorded_at is None:
             return False
-        return (ts - int(recorded_at)) < ENTITLEMENT_REJECTION_TTL_SECONDS
+        return (ts - recorded_at) < ENTITLEMENT_REJECTION_TTL_SECONDS
 
     def _hydrate_existing_workers(self) -> None:
         """Load persisted workers from SQLite; durable hunting/running tasks are resumed on startup."""
@@ -537,6 +611,7 @@ class RuntimeManager:
                 st.append_log(st.message)
                 st.updated_at = int(time.time())
             self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="stopped")
+            self._cleanup_worker_resources(worker_id, revoke_leases=True, close_tunnel=True)
         else:
             self.mark_worker_offline(worker_id, "Colab 运行时已断开或被回收")
 
@@ -669,6 +744,7 @@ class RuntimeManager:
             st.message = f"实例已离线：{st.error}"
             st.append_log(st.message)
         self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="offline")
+        self._cleanup_worker_resources(rec.id, revoke_leases=True, close_tunnel=True)
         if self._on_worker_offline is not None:
             try:
                 self._on_worker_offline(rec.id)
@@ -739,6 +815,9 @@ class RuntimeManager:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        for t in (self._heartbeat_thread, self._telemetry_thread):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=2.0)
 
     def _cli_command_and_env(
         self,
@@ -871,15 +950,25 @@ class RuntimeManager:
         return ready
 
     def get_available_model_aliases(self) -> list[str]:
-        """Return deduplicated model aliases exposed by the gateway (default LLM + ready/active workers)."""
+        """Return deduplicated inference model aliases exposed by the gateway (excludes ssh dev-boxes)."""
         default_alias = self.model_store.get_profile().alias
         aliases: list[str] = [default_alias] if default_alias else []
-        for rec in self.get_ready_pool_workers():
-            alias = rec.model_alias or default_alias
-            if alias and alias not in aliases:
-                aliases.append(alias)
-        for rec in self.db.list_workers():
-            if rec.engine != "llama_cpp" and rec.model_alias and rec.model_alias not in aliases:
+        routing_mode = self.db.get_routing_mode()
+        channel_account = self.db.get_channel_account() if routing_mode == "single_account" else None
+        workers = self.db.list_workers()
+        with self._lock:
+            ready_ids = {wid for wid, st in self._states.items() if st.phase == "ready"}
+        for rec in workers:
+            if rec.engine == "ssh":
+                continue
+            if rec.in_pool and rec.id in ready_ids:
+                if routing_mode == "single_account" and rec.account_id != channel_account:
+                    continue
+                alias = rec.model_alias or default_alias
+                if alias and alias not in aliases:
+                    aliases.append(alias)
+        for rec in workers:
+            if rec.engine not in ("llama_cpp", "ssh") and rec.model_alias and rec.model_alias not in aliases:
                 aliases.append(rec.model_alias)
         return aliases
 
@@ -930,6 +1019,7 @@ class RuntimeManager:
                 became_offline = True
         if became_offline:
             self.db.update_worker_runtime_meta(worker_id, desired_state="stopped", last_phase="offline")
+            self._cleanup_worker_resources(worker_id, revoke_leases=True, close_tunnel=True)
         if became_offline and self._on_worker_offline is not None:
             try:
                 self._on_worker_offline(worker_id)
@@ -1354,8 +1444,13 @@ class RuntimeManager:
                     st.append_log(f"第 {attempt}{cap_str} 次未抢到（{reason[:120]}）。")
 
                     if _is_accelerator_entitlement_rejection(alloc_out):
-                        self.record_gpu_entitlement_rejection(rec.account_id, rec.requested_gpu)
-                        err_msg = f"当前账号无 {rec.requested_gpu} 机型准入权限（Colab 后端拒绝该加速器），已停止无效重试。"
+                        if not rec.high_mem:
+                            self.record_gpu_entitlement_rejection(rec.account_id, rec.requested_gpu)
+                        err_msg = (
+                            f"Colab 后端拒绝 {rec.requested_gpu} 的高内存规格（high_mem=True），请改用 Standard 规格重试。"
+                            if rec.high_mem
+                            else f"当前账号无 {rec.requested_gpu} 机型准入权限（Colab 后端拒绝该加速器），已停止无效重试。"
+                        )
                         with self._lock:
                             st.hunting = False
                             st.phase = "failed"
@@ -1436,7 +1531,7 @@ class RuntimeManager:
                                 st.append_log(st.message)
                             self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="stopped")
                             return
-                        if _is_accelerator_entitlement_rejection(alloc_proc.stdout or ""):
+                        if _is_accelerator_entitlement_rejection(alloc_proc.stdout or "") and not rec.high_mem:
                             self.record_gpu_entitlement_rejection(rec.account_id, rec.requested_gpu)
                         raise RuntimeError(
                             alloc_proc.stdout.strip() or f"申请 {rec.requested_gpu} 失败（退出码 {alloc_proc.returncode}）。"
@@ -1514,75 +1609,112 @@ class RuntimeManager:
                     creationflags=NO_WINDOW,
                 )
                 assert proc.stdin is not None and proc.stdout is not None
+                timed_out_ev = threading.Event()
+
+                def _on_bootstrap_timeout(target_proc: Any = proc, flag: threading.Event = timed_out_ev) -> None:
+                    flag.set()
+                    _kill_proc_quietly(target_proc)
+
+                watchdog = threading.Timer(self.BOOTSTRAP_TIMEOUT_SECONDS, _on_bootstrap_timeout)
+                watchdog.daemon = True
+                watchdog.start()
                 try:
-                    proc.stdin.write(bootstrap_code)
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
+                    try:
+                        proc.stdin.write(bootstrap_code)
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
 
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip("\r\n")
-                    attempt_lines.append(line)
-                    if line.startswith("COLABPANEL_HARDWARE "):
-                        hw = line[len("COLABPANEL_HARDWARE ") :].strip()
-                        with self._lock:
-                            st.actual_gpu = hw
-                            st.append_log(f"实际分配硬件：{hw}")
-                        try:
-                            self.db.update_worker(rec.id, actual_gpu=hw)
-                        except KeyError:
-                            pass
-                    elif line.startswith("COLABPANEL_STAGE "):
-                        stage = line[len("COLABPANEL_STAGE ") :].strip()
-                        with self._lock:
-                            if stage == "preparing":
-                                st.phase = "preparing"
-                                stage_msgs = {
-                                    "laya": "正在安装并初始化 Laya 决策引擎…",
-                                    "tts": "正在安装并初始化 VoxCPM2 语音克隆引擎…",
-                                    "flashhead": "正在拉取并初始化 SoulX-FlashHead 实时口型渲染引擎…",
-                                    "joyai": "正在拉取并初始化 JoyAI-Video-Edit 实时换装/换背景引擎（编译 FP8 算子与权重下载）…",
-                                }
-                                st.message = stage_msgs.get(worker_profile.engine, "正在编译 llama.cpp 并下载/校验模型权重…")
-                                st.append_log(st.message)
-                            elif stage == "loading":
-                                st.phase = "loading"
-                                st.message = "正在将模型加载到 GPU 显存…"
-                                st.append_log(st.message)
-                            elif stage == "ready":
-                                reached_ready = True
-                                st.phase = "ready"
-                                st.ready_at = int(time.time())
-                                st.message = "模型已就绪，已自动加入并发推理池。" if latest.in_pool else "模型已就绪（未加入并发池）。"
-                                st.append_log(st.message)
-                    elif line.startswith("COLABPANEL_REPLY "):
-                        payload_str = line[len("COLABPANEL_REPLY ") :].strip()
-                        try:
-                            payload = json.loads(payload_str)
-                            reply_text = str(payload.get("reply", "")).strip()
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        attempt_lines.append(line)
+                        if line.startswith("COLABPANEL_HARDWARE "):
+                            hw = line[len("COLABPANEL_HARDWARE ") :].strip()
                             with self._lock:
-                                st.reply_preview = reply_text
-                                st.append_log(f"模型自检回答：{reply_text[:120]}")
-                        except ValueError:
+                                st.actual_gpu = hw
+                                st.append_log(f"实际分配硬件：{hw}")
+                            try:
+                                self.db.update_worker(rec.id, actual_gpu=hw)
+                            except KeyError:
+                                pass
+                        elif line.startswith("COLABPANEL_STAGE "):
+                            stage = line[len("COLABPANEL_STAGE ") :].strip()
+                            with self._lock:
+                                if stage == "preparing":
+                                    st.phase = "preparing"
+                                    stage_msgs = {
+                                        "laya": "正在安装并初始化 Laya 决策引擎…",
+                                        "tts": "正在安装并初始化 VoxCPM2 语音克隆引擎…",
+                                        "flashhead": "正在拉取并初始化 SoulX-FlashHead 实时口型渲染引擎…",
+                                        "joyai": "正在拉取并初始化 JoyAI-Video-Edit 实时换装/换背景引擎（编译 FP8 算子与权重下载）…",
+                                    }
+                                    st.message = stage_msgs.get(worker_profile.engine, "正在编译 llama.cpp 并下载/校验模型权重…")
+                                    st.append_log(st.message)
+                                elif stage == "loading":
+                                    st.phase = "loading"
+                                    st.message = "正在将模型加载到 GPU 显存…"
+                                    st.append_log(st.message)
+                                elif stage == "ready":
+                                    reached_ready = True
+                                    st.phase = "ready"
+                                    st.ready_at = int(time.time())
+                                    st.message = "模型已就绪，已自动加入并发推理池。" if latest.in_pool else "模型已就绪（未加入并发池）。"
+                                    st.append_log(st.message)
+                        elif line.startswith("COLABPANEL_REPLY "):
+                            payload_str = line[len("COLABPANEL_REPLY ") :].strip()
+                            try:
+                                payload = json.loads(payload_str)
+                                reply_text = str(payload.get("reply", "")).strip()
+                                with self._lock:
+                                    st.reply_preview = reply_text
+                                    st.append_log(f"模型自检回答：{reply_text[:120]}")
+                            except ValueError:
+                                st.append_log(line)
+                        elif line.startswith("COLABPANEL_POLICY "):
+                            st.append_log(f"空闲策略已生效：{line[len('COLABPANEL_POLICY ') :].strip()}")
+                        elif line.startswith("COLABPANEL_TUNNEL "):
+                            tstate = line[len("COLABPANEL_TUNNEL ") :].strip()
+                            st.append_log("高速直连隧道已建立（零子进程并行转发）。" if tstate == "connected" else "直连隧道连接中，暂由标准链路兜底。")
+                        elif line.startswith("COLABPANEL_MONITOR "):
+                            try:
+                                mon = json.loads(line[len("COLABPANEL_MONITOR ") :].strip())
+                                now_ts = int(time.time())
+                                with self._lock:
+                                    st.telemetry = mon
+                                    st.telemetry_at = now_ts
+                            except ValueError:
+                                pass
+                        else:
                             st.append_log(line)
-                    elif line.startswith("COLABPANEL_POLICY "):
-                        st.append_log(f"空闲策略已生效：{line[len('COLABPANEL_POLICY ') :].strip()}")
-                    elif line.startswith("COLABPANEL_TUNNEL "):
-                        tstate = line[len("COLABPANEL_TUNNEL ") :].strip()
-                        st.append_log("高速直连隧道已建立（零子进程并行转发）。" if tstate == "connected" else "直连隧道连接中，暂由标准链路兜底。")
-                    elif line.startswith("COLABPANEL_MONITOR "):
-                        try:
-                            mon = json.loads(line[len("COLABPANEL_MONITOR ") :].strip())
-                            now_ts = int(time.time())
-                            with self._lock:
-                                st.telemetry = mon
-                                st.telemetry_at = now_ts
-                        except ValueError:
-                            pass
-                    else:
-                        st.append_log(line)
 
-                last_ret = proc.wait(timeout=1860)
+                    try:
+                        last_ret = proc.wait(timeout=self.BOOTSTRAP_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        timed_out_ev.set()
+                        _kill_proc_quietly(proc)
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                        last_ret = -1
+                finally:
+                    watchdog.cancel()
+                    _kill_proc_quietly(proc)
+                    poll_fn = getattr(proc, "poll", None)
+                    if callable(poll_fn) and poll_fn() is None:
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+
+                if timed_out_ev.is_set():
+                    last_ret = -1
+                    attempt_lines.append("远端部署执行超时，已强制终止子进程。")
+                    st.append_log("远端部署执行超时，已强制终止子进程。")
                 if (
                     last_ret == 0
                     or reached_ready
@@ -1658,22 +1790,34 @@ class RuntimeManager:
         except Exception as exc:
             if self._reloading.is_set():
                 return
+            release_unconfirmed = False
             if created:
                 st.append_log("首次启动未完成，正在自动释放刚申请的专用会话以防持续扣费…")
+                self._cleanup_worker_resources(rec.id, revoke_leases=True, close_tunnel=True)
                 try:
-                    subprocess.run(
+                    stop_proc = subprocess.run(
                         [*cli, "stop", "-s", session],
                         check=False,
                         env=cli_env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         creationflags=NO_WINDOW,
                         timeout=60,
                     )
-                    st.append_log("已发送自动释放请求。")
-                except Exception:
-                    st.append_log("自动释放未确认，请在面板核对实例状态。")
+                    stop_out = stop_proc.stdout or ""
+                    if stop_proc.returncode == 0 or f"Session '{session}' not found" in stop_out:
+                        st.append_log("已自动释放刚申请的专用会话。")
+                    else:
+                        release_unconfirmed = True
+                        tail = stop_out.strip().splitlines()[-1][:140] if stop_out.strip() else f"rc={stop_proc.returncode}"
+                        st.append_log(f"自动释放未确认（{tail}），请在面板重试停止并核对 CU 消耗。")
+                except Exception as stop_exc:
+                    release_unconfirmed = True
+                    st.append_log(f"自动释放异常（{type(stop_exc).__name__}），请在面板核对实例状态与 CU 消耗。")
             with self._lock:
                 if st.paused:
                     st.phase = "offline"
@@ -1684,9 +1828,15 @@ class RuntimeManager:
                     return
                 st.phase = "failed"
                 st.error = str(exc)
-                st.message = str(exc)
+                st.message = (
+                    f"{exc}（自动释放未确认，请手动停止并核对 CU 消耗）" if release_unconfirmed else str(exc)
+                )
                 st.append_log(f"失败：{exc}")
-            self.db.update_worker_runtime_meta(rec.id, desired_state="stopped", last_phase="failed")
+            self.db.update_worker_runtime_meta(
+                rec.id,
+                desired_state="stopped",
+                last_phase="stopping" if release_unconfirmed else "failed",
+            )
         finally:
             with self._lock:
                 st.hunting = False
@@ -1719,6 +1869,12 @@ class RuntimeManager:
             st.error = None
             st.message = f"正在释放会话 {rec.session_name}…"
             st.append_log(st.message)
+            # Persist stopping intent immediately so a crash or hot-reload never resurrects this GPU.
+            self.db.update_worker_runtime_meta(
+                worker_id,
+                desired_state="paused" if st.paused else "stopped",
+                last_phase="stopping",
+            )
 
         thread = threading.Thread(
             target=self._run_stop_job,
@@ -1732,8 +1888,7 @@ class RuntimeManager:
     def _run_stop_job(self, rec: WorkerRecord, *, cancelled_hunt: bool = False) -> None:
         st = self._states[rec.id]
         try:
-            if self.tunnel_hub is not None:
-                self.tunnel_hub.close_worker_tunnel(rec.id)
+            self._cleanup_worker_resources(rec.id, revoke_leases=True, close_tunnel=True)
             cli, cli_env = self._cli_command_and_env(rec.account_id)
             proc = subprocess.run(
                 [*cli, "stop", "-s", rec.session_name],
@@ -1765,7 +1920,7 @@ class RuntimeManager:
                 self.db.update_worker_runtime_meta(rec.id, desired_state=st.phase, last_phase=st.phase)
         except Exception as exc:
             with self._lock:
-                # Remain stoppable if the new session may still be consuming CU.
+                # Remain stoppable if the session may still be consuming CU; keep last_phase='stopping' in DB.
                 st.phase = "offline" if cancelled_hunt or st.paused else "failed"
                 st.error = str(exc)
                 st.message = (
@@ -1774,6 +1929,11 @@ class RuntimeManager:
                     else f"停止失败：{exc}"
                 )
                 st.append_log(st.message)
+                self.db.update_worker_runtime_meta(
+                    rec.id,
+                    desired_state="paused" if st.paused else "stopped",
+                    last_phase="stopping",
+                )
         finally:
             with self._lock:
                 st.hunting = False
@@ -1781,33 +1941,17 @@ class RuntimeManager:
                 st.busy = False
                 st.updated_at = int(time.time())
 
-    def stop_all_active(self) -> dict[str, int]:
-        """Cancel all active GPU hunting loops and stop all ready/offline GPU workers."""
-        cancelled = 0
-        stopped = 0
-        with self._lock:
-            states = list(self._states.values())
-        for st in states:
-            if st.hunting or st.phase == "paused":
-                try:
-                    self.cancel_hunt(st.worker_id)
-                    cancelled += 1
-                except Exception:
-                    pass
-            elif not st.busy and st.phase in ("ready", "offline"):
-                try:
-                    self.stop_worker(st.worker_id)
-                    stopped += 1
-                except Exception:
-                    pass
-        return {"cancelled_hunts": cancelled, "stopping_workers": stopped}
-
     def remove_worker_record(self, worker_id: str) -> None:
         with self._lock:
             st = self._states.get(worker_id)
             if st is not None and (st.busy or st.phase == "ready" or st.paused):
                 raise RuntimeError("请先停止运行中的 GPU 实例，再移除记录。")
             self._states.pop(worker_id, None)
+        self._cleanup_worker_resources(worker_id, revoke_leases=True, close_tunnel=True)
+        if self._dispatcher is not None:
+            forget = getattr(self._dispatcher, "forget_worker", None)
+            if callable(forget):
+                forget(worker_id)
         self.db.delete_worker(worker_id)
 
     def update_worker_policy(
@@ -2140,6 +2284,19 @@ class RuntimeManager:
                 dispatched.append(rec.id)
         return dispatched
 
+    def _notify_bark_async(self, title: str, body: str) -> None:
+        if self.notifier is None or not self.notifier.get_base_url():
+            return
+
+        def _send() -> None:
+            try:
+                assert self.notifier is not None
+                self.notifier.send(title, body)
+            except Exception:
+                logger.warning("Async Bark notification failed", exc_info=True)
+
+        threading.Thread(target=_send, name="colab-bark-notify", daemon=True).start()
+
     def reap_expired_leases(self, now: int | None = None) -> list[str]:
         """Revoke expired exclusive worker leases, close SSH forwarders, and auto-stop GPUs if configured."""
         expired = self.db.list_expired_active_leases(now=now)
@@ -2160,23 +2317,32 @@ class RuntimeManager:
                         pass
                 stop_hint = "（卡保留运行）"
                 if lease.auto_stop_on_expire and not has_others:
-                    try:
-                        self.stop_worker(lease.worker_id)
-                        stop_hint = "并已请求自动停卡"
-                    except (KeyError, RuntimeError):
-                        stop_hint = "，但未能停卡，请检查实例"
+                    disp = self._dispatcher
+                    if disp is not None:
+                        if not disp.begin_drain(lease.worker_id, allow_busy=False):
+                            stop_hint = "，但实例仍有在途请求，暂未停卡，请稍后检查"
+                        else:
+                            try:
+                                self.stop_worker(lease.worker_id)
+                                stop_hint = "并已请求自动停卡"
+                            except (KeyError, RuntimeError):
+                                stop_hint = "，但未能停卡，请检查实例"
+                            finally:
+                                disp.end_drain(lease.worker_id)
+                    else:
+                        try:
+                            self.stop_worker(lease.worker_id)
+                            stop_hint = "并已请求自动停卡"
+                        except (KeyError, RuntimeError):
+                            stop_hint = "，但未能停卡，请检查实例"
             with self._lock:
                 st = self._states.get(lease.worker_id)
                 if st is not None:
                     st.append_log(f"成员「{lease.assignee_name}」的租约 {lease.id} 已到期并自动收回{stop_hint}。")
-            if self.notifier is not None and self.notifier.get_base_url():
-                try:
-                    self.notifier.send(
-                        "GPU 租约到期自动回收",
-                        f"「{lease.assignee_name}」的 {lease.lease_type.upper()} 租约（{lease.worker_id}）已到期{stop_hint}。",
-                    )
-                except Exception:
-                    pass
+            self._notify_bark_async(
+                "GPU 租约到期自动回收",
+                f"「{lease.assignee_name}」的 {lease.lease_type.upper()} 租约（{lease.worker_id}）已到期{stop_hint}。",
+            )
         return reaped
 
     def _heartbeat_loop(self) -> None:

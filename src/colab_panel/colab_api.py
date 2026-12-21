@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +18,18 @@ from google.oauth2.credentials import Credentials
 from .config import ALLOWED_GPUS, COLAB_BASE_URL, GPU_HINTS, AppConfig
 from .db import PanelDatabase
 from .storage import CredentialVault
+
+MANAGED_SESSION_PREFIXES = ("qwen4-", "laya-", "tts-", "avatar-", "v2v-", "ssh-")
+_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s,'\"]+", re.IGNORECASE)
+_HISTORY_FULL_SCAN_MAX_BYTES = 8 * 1024 * 1024
+_HISTORY_CACHE_MAX_ENTRIES = 256
+
+
+def _redact_error(exc: Exception) -> str:
+    text = _CRED_URL_RE.sub(r"\1***@", str(exc))
+    text = _BEARER_RE.sub(r"\1***", text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -52,6 +67,18 @@ class ColabAPIClient:
         self.config = config
         self.db = db
         self.vault = vault
+        self._refresh_locks_guard = threading.Lock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._history_cache_lock = threading.Lock()
+        self._history_cache: OrderedDict[Path, tuple[int, int, dict[str, int]]] = OrderedDict()
+
+    def _account_refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._refresh_locks_guard:
+            lock = self._refresh_locks.get(account_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[account_id] = lock
+            return lock
 
     def open_session(self, account_id: str) -> AuthorizedSession:
         raw = self.vault.load_grant(account_id)
@@ -61,14 +88,21 @@ class ColabAPIClient:
         acc = self.db.get_account(account_id)
         proxies = {"http": acc.proxy_url, "https": acc.proxy_url} if (acc and acc.proxy_url) else None
         if not creds.valid:
-            if proxies:
-                import requests as _req
-                s = _req.Session()
-                s.proxies.update(proxies)
-                creds.refresh(Request(session=s))
-            else:
-                creds.refresh(Request())
-            self.vault.save_grant(account_id, creds.to_json().encode("utf-8"))
+            with self._account_refresh_lock(account_id):
+                latest_raw = self.vault.load_grant(account_id)
+                if not latest_raw:
+                    raise ValueError("此账号尚未完成 Google 授权。")
+                creds = Credentials.from_authorized_user_info(json.loads(latest_raw.decode("utf-8")))
+                if not creds.valid:
+                    if proxies:
+                        import requests as _req
+
+                        with _req.Session() as s:
+                            s.proxies.update(proxies)
+                            creds.refresh(Request(session=s))
+                    else:
+                        creds.refresh(Request())
+                    self.vault.save_grant(account_id, creds.to_json().encode("utf-8"))
         session = AuthorizedSession(creds)
         if proxies:
             session.proxies.update(proxies)
@@ -98,6 +132,55 @@ class ColabAPIClient:
     def _wsl_account_dir(self, account_id: str) -> Path:
         return self.config.account_cli_dir(account_id)
 
+    def _parse_history_file_cached(self, hist_file: Path) -> dict[str, int]:
+        try:
+            st = hist_file.stat()
+        except OSError:
+            return {}
+        key_mtime, key_size = st.st_mtime_ns, st.st_size
+        with self._history_cache_lock:
+            cached = self._history_cache.get(hist_file)
+            if cached is not None and cached[0] == key_mtime and cached[1] == key_size:
+                self._history_cache.move_to_end(hist_file)
+                return cached[2]
+
+        created: dict[str, int] = {}
+
+        def _scan_lines(lines: list[str] | Any) -> None:
+            for line in lines:
+                if '"event_type": "session_created"' not in line[:240]:
+                    continue
+                try:
+                    event = json.loads(line)
+                    endpoint = event.get("endpoint")
+                    ts_raw = event.get("timestamp")
+                    if endpoint and ts_raw:
+                        created[str(endpoint)] = int(datetime.fromisoformat(ts_raw).timestamp())
+                except (KeyError, ValueError):
+                    continue
+
+        try:
+            if key_size <= _HISTORY_FULL_SCAN_MAX_BYTES:
+                with hist_file.open(encoding="utf-8", errors="replace") as handle:
+                    _scan_lines(handle)
+            else:
+                # For multi-MB logs, inspect head (session creation) and tail (re-created sessions) only.
+                with hist_file.open("rb") as handle:
+                    head_raw = handle.read(512 * 1024)
+                    handle.seek(max(0, key_size - 256 * 1024))
+                    tail_raw = handle.read(256 * 1024)
+                _scan_lines(head_raw.decode("utf-8", errors="replace").splitlines())
+                _scan_lines(tail_raw.decode("utf-8", errors="replace").splitlines())
+        except OSError:
+            return {}
+
+        with self._history_cache_lock:
+            self._history_cache[hist_file] = (key_mtime, key_size, created)
+            self._history_cache.move_to_end(hist_file)
+            while len(self._history_cache) > _HISTORY_CACHE_MAX_ENTRIES:
+                self._history_cache.popitem(last=False)
+        return created
+
     def read_dedicated_session_info(self, account_id: str) -> tuple[dict[str, int], dict[str, str]]:
         """Read creation timestamps and endpoint->session_name map across all managed sessions."""
         base = self._wsl_account_dir(account_id)
@@ -109,24 +192,20 @@ class ColabAPIClient:
         for w in self.db.list_workers(account_id):
             session_names.add(w.session_name)
 
+        def _is_managed(sname: str) -> bool:
+            return sname in session_names or sname.startswith(MANAGED_SESSION_PREFIXES)
+
         # 1. History logs give exact session_created timestamp per endpoint.
         history_dir = base / "history"
         try:
             if history_dir.is_dir():
                 for hist_file in history_dir.glob("*.jsonl"):
                     sname = hist_file.stem
-                    if sname not in session_names and not sname.startswith("qwen4-"):
+                    if not _is_managed(sname):
                         continue
-                    with hist_file.open(encoding="utf-8") as handle:
-                        for line in handle:
-                            if '"event_type": "session_created"' not in line[:240]:
-                                continue
-                            event = json.loads(line)
-                            endpoint = event.get("endpoint")
-                            ts_raw = event.get("timestamp")
-                            if endpoint and ts_raw:
-                                created_times[endpoint] = int(datetime.fromisoformat(ts_raw).timestamp())
-                                endpoint_sessions[endpoint] = sname
+                    for endpoint, ts_val in self._parse_history_file_cached(hist_file).items():
+                        created_times[endpoint] = ts_val
+                        endpoint_sessions[endpoint] = sname
         except (OSError, KeyError, ValueError):
             pass
 
@@ -138,7 +217,7 @@ class ColabAPIClient:
                 sessions = data.get("sessions", data) if isinstance(data, dict) else {}
                 if isinstance(sessions, dict):
                     for sname, entry in sessions.items():
-                        if sname not in session_names and not str(sname).startswith("qwen4-"):
+                        if not _is_managed(str(sname)):
                             continue
                         if isinstance(entry, dict) and entry.get("endpoint"):
                             endpoint_sessions[str(entry["endpoint"])] = str(sname)
@@ -168,7 +247,7 @@ class ColabAPIClient:
             last_sample = cached_samples[0] if cached_samples else None
             return {
                 "ok": False,
-                "error": f"采样失败（{type(exc).__name__}）：{exc}",
+                "error": f"采样失败（{type(exc).__name__}）：{_redact_error(exc)}",
                 "account_id": account_id,
                 "account_label": account.label,
                 "sampled_at": last_sample.at if last_sample else None,

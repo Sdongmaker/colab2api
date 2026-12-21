@@ -133,6 +133,28 @@ class PoolBusyError(RuntimeError):
     """Raised when all GPU slots are busy and the wait queue is full or timed out."""
 
 
+class _ClientDisconnectError(Exception):
+    """Raised when the downstream HTTP client disconnects while receiving a response."""
+
+
+def _safe_kill(proc: Any) -> None:
+    try:
+        poll = getattr(proc, "poll", None)
+        if not callable(poll) or poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def _close_stream_quietly(stream: Any) -> None:
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 @dataclass
 class _WorkerMetrics:
     in_flight: int = 0
@@ -441,7 +463,10 @@ class WorkerPoolDispatcher:
                     capacities = {w.id: w.max_concurrency for w in candidates}
                     if waiter is None:
                         queue_limit = self._effective_max_queue(sum(capacities.values()), engine=engine)
-                        if len(self._waiters) >= queue_limit:
+                        compatible_waiters = sum(
+                            1 for existing in self._waiters if existing.capacities.keys() & capacities.keys()
+                        )
+                        if compatible_waiters >= queue_limit:
                             raise PoolBusyError("并发请求排队队列已满，请稍后重试或增加 GPU 实例。")
                         waiter = _Waiter(capacities)
                         self._waiters.append(waiter)
@@ -462,20 +487,40 @@ class WorkerPoolDispatcher:
                     for wid in waiter.capacities:
                         self._wake_next(wid)
 
-    def release(self, worker_id: str, *, ok: bool, status_code: int, latency_ms: float) -> None:
+    def forget_worker(self, worker_id: str) -> None:
+        """Prune metrics and affinity entries for a removed worker when idle."""
+        with self._cond:
+            m = self._metrics.get(worker_id)
+            if m is not None and m.in_flight == 0:
+                self._metrics.pop(worker_id, None)
+            self._draining.discard(worker_id)
+            stale_keys = [k for k, wid in self._prefix_affinity.items() if wid == worker_id]
+            for k in stale_keys:
+                self._prefix_affinity.pop(k, None)
+
+    def release(
+        self,
+        worker_id: str,
+        *,
+        ok: bool,
+        status_code: int,
+        latency_ms: float,
+        client_disconnected: bool = False,
+    ) -> None:
         with self._cond:
             m = self._get_metric(worker_id)
             m.in_flight = max(0, m.in_flight - 1)
-            self._total_requests += 1
             self._last_request_at = int(time.time())
             self._last_status_code = status_code
-            if ok:
-                m.served += 1
-                m.total_latency_ms += latency_ms
-                m.ewma_latency_ms = latency_ms if m.ewma_latency_ms <= 0 else (0.7 * m.ewma_latency_ms + 0.3 * latency_ms)
-            else:
-                m.failed += 1
-                self._total_failed += 1
+            if not client_disconnected:
+                self._total_requests += 1
+                if ok:
+                    m.served += 1
+                    m.total_latency_ms += latency_ms
+                    m.ewma_latency_ms = latency_ms if m.ewma_latency_ms <= 0 else (0.7 * m.ewma_latency_ms + 0.3 * latency_ms)
+                else:
+                    m.failed += 1
+                    self._total_failed += 1
             self._wake_next(worker_id)
             self._cond.notify_all()  # Only drain observers wait on this condition.
 
@@ -506,6 +551,13 @@ class WorkerPoolDispatcher:
         worker_map = {w.id: w for w in db.list_workers()}
         routing_mode = db.get_routing_mode()
         with self._cond:
+            stale_metric_ids = [
+                wid
+                for wid, m in self._metrics.items()
+                if wid not in worker_map and wid not in direct_ids and m.in_flight == 0
+            ]
+            for wid in stale_metric_ids:
+                self._metrics.pop(wid, None)
             per_worker: dict[str, dict[str, Any]] = {}
             total_capacity = 0
             active_in_flight = 0
@@ -732,21 +784,25 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         config: AppConfig,
         db: PanelDatabase,
+        vault: CredentialVault,
         runtime: RuntimeManager,
         dispatcher: WorkerPoolDispatcher,
-        channel_key: bytes,
         tunnel_hub: WorkerTunnelHub | None = None,
         popen_factory: Callable[..., Any] = subprocess.Popen,
     ) -> None:
         super().__init__(server_address, _GatewayHandler)
         self.app_config = config
         self.db = db
+        self.vault = vault
         self.runtime = runtime
         self.dispatcher = dispatcher
-        self.channel_key = channel_key
         self.tunnel_hub = tunnel_hub
         self.model_store = runtime.model_store
         self.popen_factory = popen_factory
+
+    @property
+    def channel_key(self) -> bytes:
+        return self.vault.get_or_create_channel_key().encode("utf-8")
 
     def active_model_alias(self) -> str:
         return self.model_store.get_profile().alias or self.app_config.model_alias
@@ -758,32 +814,62 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
             aliases.insert(0, default_alias)
         return aliases
 
-    def is_laya_model_name(self, model_name: str) -> bool:
-        if any(p["engine"] == "laya" and p["alias"] == model_name for p in MODEL_PRESETS):
-            return True
-        for rec in self.db.list_workers():
-            if rec.engine == "laya" and (rec.model_alias or "laya") == model_name:
-                return True
-        return False
-
-    def allowed_model_names(self) -> list[str]:
-        allowed = list(self.available_model_aliases())
+    def routing_catalog(self) -> tuple[list[str], set[str]]:
+        """Build allowed model names and Laya alias set using a single DB worker scan."""
+        default_alias = self.active_model_alias()
+        workers = self.db.list_workers()
+        allowed: list[str] = [default_alias] if default_alias else []
+        laya_names: set[str] = {
+            str(p["alias"]) for p in MODEL_PRESETS if p.get("engine") == "laya" and p.get("alias")
+        }
+        for rec in workers:
+            if rec.engine == "ssh":
+                continue
+            alias = rec.model_alias or default_alias
+            if alias and alias not in allowed:
+                allowed.append(alias)
+            if rec.engine == "laya":
+                laya_names.add(rec.model_alias or "laya")
         for p in MODEL_PRESETS:
+            if p.get("engine") == "ssh":
+                continue
             alias = str(p.get("alias") or "")
             if alias and alias not in allowed:
                 allowed.append(alias)
+        return allowed, laya_names
+
+    def is_laya_model_name(self, model_name: str) -> bool:
+        _, laya_names = self.routing_catalog()
+        return model_name in laya_names
+
+    def allowed_model_names(self) -> list[str]:
+        allowed, _ = self.routing_catalog()
         return allowed
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
     server: _GatewayHTTPServer  # type: ignore[assignment]
+    timeout = 30.0
     _auth_lease: WorkerLeaseRecord | None = None
     _response_started = False
     _sample: _InferenceSample | None = None
 
+    def _write_client(self, data: bytes, *, flush: bool = False) -> None:
+        try:
+            self.wfile.write(data)
+            if flush:
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+            raise _ClientDisconnectError(str(exc)) from exc
+
+    def _end_headers_checked(self) -> None:
+        try:
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+            raise _ClientDisconnectError(str(exc)) from exc
+
     def _send_event(self, event: bytes) -> None:
-        self.wfile.write(event + b"\n\n")
-        self.wfile.flush()
+        self._write_client(event + b"\n\n", flush=True)
         if self._sample is not None and self._sample.first_event_ms is None:
             self._sample.first_event_ms = (time.monotonic() - self._sample.started) * 1000
 
@@ -800,8 +886,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._end_headers_checked()
+        self._write_client(data)
 
     def _send_json(self, code: int, payload: dict[str, Any]) -> None:
         self._send_bytes(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
@@ -880,15 +966,32 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self._send_json(404, _error_body("Unknown route.", "invalid_request_error"))
             return
 
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            self._send_json(411, _error_body("Content-Length header is required.", "invalid_request_error"))
+            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            max_len = gateway_body_limit(path)
-            if not 0 < length <= max_len:
-                self._send_json(413, _error_body(f"Payload up to {max_len // 1_000_000} MB is required.", "invalid_request_error"))
-                return
+            length = int(raw_cl)
+        except ValueError:
+            self._send_json(400, _error_body("Invalid Content-Length header.", "invalid_request_error"))
+            return
+        if length < 0:
+            self._send_json(400, _error_body("Invalid Content-Length header.", "invalid_request_error"))
+            return
+        if length == 0:
+            self._send_json(400, _error_body("Request body must not be empty.", "invalid_request_error"))
+            return
+        max_len = gateway_body_limit(path)
+        if length > max_len:
+            self._send_json(413, _error_body(f"Payload up to {max_len // 1_000_000} MB is required.", "invalid_request_error"))
+            return
+        try:
             raw_body = self.rfile.read(length)
-        except (ValueError, OSError):
+        except OSError:
             self._send_json(400, _error_body("Invalid request payload.", "invalid_request_error"))
+            return
+        if len(raw_body) < length:
+            self._send_json(400, _error_body("Incomplete request payload.", "invalid_request_error"))
             return
 
         if path == "/v1/avatar/render":
@@ -945,8 +1048,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
         if path == "/v1/systemone":
             target_model = str(body.get("model") or "").strip() or None
-            if target_model and not self.server.is_laya_model_name(target_model):
-                target_model = None
+            if target_model:
+                _, laya_names = self.server.routing_catalog()
+                if target_model not in laya_names:
+                    target_model = None
             self._dispatch_systemone_with_failover(body, target_model=target_model, wrap_openai_model=None)
             return
 
@@ -954,8 +1059,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if self._auth_lease is not None:
             dedicated = self.server.db.get_worker(self._auth_lease.worker_id)
             allowed = [dedicated.model_alias or self.server.active_model_alias()] if dedicated else []
+            laya_names = (
+                {dedicated.model_alias or "laya"}
+                if (dedicated is not None and dedicated.engine == "laya")
+                else {str(p["alias"]) for p in MODEL_PRESETS if p.get("engine") == "laya" and p.get("alias")}
+            )
         else:
-            allowed = self.server.allowed_model_names()
+            allowed, laya_names = self.server.routing_catalog()
         if not model_name or model_name not in allowed:
             self._send_json(
                 400,
@@ -972,7 +1082,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.server.is_laya_model_name(model_name):
+        if model_name in laya_names:
             sys1_body = _openai_messages_to_systemone(body)
             prompt_chars = len(_extract_last_user_text(body.get("messages")))
             self._dispatch_systemone_with_failover(
@@ -1023,11 +1133,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         alias = target_model if engine in ("llama_cpp", "laya") else None
         sample = _InferenceSample(engine, alias or engine)
         self._sample = sample
+        client_disconnected = False
         try:
-            self._dispatch_attempts(sample, target_model, run, prefix_key)
+            client_disconnected = self._dispatch_attempts(sample, target_model, run, prefix_key)
         finally:
             self._sample = None
-            self.server.dispatcher.quality.record(sample)
+            if not client_disconnected:
+                self.server.dispatcher.quality.record(sample)
 
     def _dispatch_attempts(
         self,
@@ -1035,7 +1147,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         target_model: str | None,
         run: Callable[[WorkerRecord], tuple[bool, int, str | None, bool]],
         prefix_key: str | None,
-    ) -> None:
+    ) -> bool:
         engine = sample.engine
         lease = self._auth_lease
         excluded: set[str] = set()
@@ -1055,14 +1167,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 if not excluded:
                     self.server.dispatcher.record_rejected(503)
                 self._send_json(503, _error_body(last_error or str(exc), "service_unavailable"))
-                return
+                return False
             except PoolBusyError as exc:
                 self.server.dispatcher.record_rejected(429)
                 self._send_json(429, _error_body(str(exc), "rate_limit_error"))
-                return
+                return False
 
             started = time.monotonic()
-            complete = mark_offline = success = False
+            complete = mark_offline = success = client_disconnected = False
             status = 503
             try:
                 if lease:
@@ -1071,7 +1183,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     if current is None or current.id != lease.id:
                         status = 401
                         self._send_json(status, _error_body("专属访问密钥已失效。", "authentication_error"))
-                        return
+                        return False
                 sample.attempts += 1
                 if engine == "tts" and worker.engine == "flashhead":
                     sample.model = "voxcpm2"
@@ -1084,6 +1196,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     sample.ok = success
                 else:
                     last_error = error or f"会话 {worker.session_name} 无响应"
+            except _ClientDisconnectError:
+                client_disconnected = True
+                status = 499
+                self.close_connection = True
+                return True
             except Exception as exc:
                 # Unexpected local/transport errors are not evidence of GPU loss.
                 logger.warning("Gateway %s attempt on %s failed (%s)", engine, worker.id, type(exc).__name__)
@@ -1094,15 +1211,16 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     ok=success,
                     status_code=status,
                     latency_ms=(time.monotonic() - started) * 1000.0,
+                    client_disconnected=client_disconnected,
                 )
 
             if complete:
                 if success and lease:
                     self.server.db.increment_lease_served(lease.id)
-                return
+                return False
             if self._response_started:
                 self.close_connection = True
-                return
+                return False
             # Building a response may fail while encoding an upstream header.
             # Never carry buffered bytes over into the retry or final 503.
             self._headers_buffer = []
@@ -1111,6 +1229,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             excluded.add(worker.id)
 
         self._send_json(503, _error_body(last_error, "service_unavailable"))
+        return False
 
     def _dispatch_with_failover(self, body: dict[str, Any], *, target_model: str | None = None) -> None:
         self._dispatch(
@@ -1139,7 +1258,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache, no-transform")
-                self.end_headers()
+                self._end_headers_checked()
                 for ev in _wrap_systemone_as_openai_sse(wrap_openai_model, response, prompt_chars=prompt_chars):
                     self._send_event(ev)
             else:
@@ -1159,8 +1278,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             resp_bytes: bytes | None = None
             unavailable_msg: str | None = None
             disconnected = False
+            stream = hub.stream_systemone(worker.id, body, timeout_seconds=180.0)
             try:
-                for kind, value in hub.stream_systemone(worker.id, body, timeout_seconds=180.0):
+                for kind, value in stream:
                     if kind == "status":
                         upstream_status = int(value)
                     elif kind == "unavailable":
@@ -1170,6 +1290,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             except (ConnectionError, TimeoutError, OSError) as exc:
                 disconnected = True
                 unavailable_msg = str(exc)
+            finally:
+                _close_stream_quietly(stream)
             if resp_bytes is not None:
                 return True, upstream_status, resp_bytes, None, False
             return False, upstream_status, None, unavailable_msg, not disconnected
@@ -1190,7 +1312,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if exec_env is not None:
             popen_kwargs["env"] = exec_env
         proc = self.server.popen_factory(exec_cmd, **popen_kwargs)
-        timer = threading.Timer(190, proc.kill)
+        timer = threading.Timer(190, _safe_kill, args=(proc,))
+        timer.daemon = True
         timer.start()
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -1213,8 +1336,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             proc.wait()
         finally:
             timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
+            _safe_kill(proc)
             proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -1244,7 +1366,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             for hk, hv in resp_headers.items():
                 if hk.lower() not in ("content-type", "content-length", "transfer-encoding", "connection"):
                     self.send_header(hk, str(hv))
-            self.end_headers()
+            self._end_headers_checked()
             self.close_connection = True
             wrote = True
 
@@ -1262,8 +1384,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 elif kind == "chunk":
                     _ensure_headers_sent()
                     if value:
-                        self.wfile.write(value)
-                        self.wfile.flush()
+                        self._write_client(value, flush=True)
                 elif kind == "body":
                     self._send_bytes(
                         upstream_status,
@@ -1273,9 +1394,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     wrote = True
             if not wrote and 200 <= upstream_status < 300 and unavailable_msg is None:
                 _ensure_headers_sent()
+        except _ClientDisconnectError:
+            raise
         except (ConnectionError, TimeoutError, OSError) as exc:
             disconnected = True
             unavailable_msg = str(exc)
+        finally:
+            _close_stream_quietly(iterator)
         return wrote, upstream_status, unavailable_msg, not wrote and not disconnected
 
     def _dispatch_tts_with_failover(
@@ -1349,8 +1474,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         upstream_status = 502
         unavailable_msg: str | None = None
         disconnected = False
+        stream = hub.stream_chat(worker.id, outgoing, timeout_seconds=320.0)
         try:
-            for kind, value in hub.stream_chat(worker.id, outgoing, timeout_seconds=320.0):
+            for kind, value in stream:
                 if kind == "status":
                     upstream_status = int(value)
                 elif kind == "unavailable":
@@ -1363,12 +1489,16 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         self.send_response(upstream_status)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-cache, no-transform")
-                        self.end_headers()
+                        self._end_headers_checked()
                         wrote = True
                     self._send_event(value)
+        except _ClientDisconnectError:
+            raise
         except (ConnectionError, TimeoutError, OSError) as exc:
             disconnected = True
             unavailable_msg = str(exc)
+        finally:
+            _close_stream_quietly(stream)
         return wrote, upstream_status, unavailable_msg, disconnected
 
     def _run_on_worker_cli(self, worker: WorkerRecord, outgoing: dict[str, Any]) -> tuple[bool, int, str | None]:
@@ -1388,7 +1518,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if exec_env is not None:
             popen_kwargs["env"] = exec_env
         proc = self.server.popen_factory(exec_cmd, **popen_kwargs)
-        timer = threading.Timer(330, proc.kill)
+        timer = threading.Timer(330, _safe_kill, args=(proc,))
+        timer.daemon = True
         timer.start()
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -1415,14 +1546,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         self.send_response(upstream_status)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-cache, no-transform")
-                        self.end_headers()
+                        self._end_headers_checked()
                         wrote = True
                     self._send_event(value)
             proc.wait()
         finally:
             timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
+            _safe_kill(proc)
             proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -1459,6 +1589,7 @@ class GatewayService:
             ),
             max_queue_size=(config.gateway_max_queue if max_queue_size is None else max_queue_size),
         )
+        runtime.set_dispatcher(self.dispatcher)
         self._lock = threading.Lock()
         self._server: _GatewayHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1480,14 +1611,15 @@ class GatewayService:
         with self._lock:
             if self._server is not None:
                 return
-            key_bytes = self.vault.get_or_create_channel_key().encode("utf-8")
+            # Ensure channel key exists before accepting requests; reads stay live for runtime rotation.
+            self.vault.get_or_create_channel_key()
             server = _GatewayHTTPServer(
                 (self.config.gateway_host, self.config.gateway_port),
                 self.config,
                 self.db,
+                self.vault,
                 self.runtime,
                 self.dispatcher,
-                key_bytes,
                 tunnel_hub=self.tunnel_hub,
                 popen_factory=self._popen_factory,
             )

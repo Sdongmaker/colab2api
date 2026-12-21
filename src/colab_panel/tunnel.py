@@ -54,16 +54,6 @@ class TunnelManager:
 
     def open_channel(self, timeout_seconds: float = 20.0, provider: str = "auto") -> dict[str, Any]:
         """Start the local OpenAI gateway and an HTTPS tunnel (auto-falls back on Cloudflare 429)."""
-        with self._lock:
-            if self._state == "open" and self._proc is not None and self._proc.poll() is None:
-                return self.status()
-            if self._state == "starting":
-                return self.status()
-
-        self.gateway.start()
-        port = self.gateway.bound_port or self.config.gateway_port
-
-        errors: list[str] = []
         plan: list[str]
         if provider == "auto":
             plan = ["cloudflared", "localhost_run"]
@@ -72,6 +62,26 @@ class TunnelManager:
         else:
             raise ValueError(f"不支持的隧道类型：{provider}")
 
+        with self._lock:
+            if self._state == "open" and self._proc is not None and self._proc.poll() is None:
+                return self.status()
+            if self._state == "starting":
+                return self.status()
+            self._state = "starting"
+            self._error = None
+            self._public_url = None
+            self._provider = None
+
+        try:
+            self.gateway.start()
+        except Exception:
+            with self._lock:
+                if self._proc is None and self._state == "starting":
+                    self._state = "closed"
+            raise
+        port = self.gateway.bound_port or self.config.gateway_port
+
+        errors: list[str] = []
         for candidate in plan:
             try:
                 if candidate == "cloudflared":
@@ -80,7 +90,7 @@ class TunnelManager:
                     return self._start_localhost_run(port, timeout_seconds=timeout_seconds)
             except RuntimeError as exc:
                 errors.append(f"{candidate}: {exc}")
-                self._stop_tunnel_proc_only()
+                self._stop_tunnel_proc_only(next_state="starting")
 
         self.close_channel()
         raise RuntimeError("公网隧道开启失败：" + "；".join(errors))
@@ -186,6 +196,10 @@ class TunnelManager:
                             self._error = None
                             self._url_ready.set()
         finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
             code = proc.wait()
             with self._lock:
                 if self._proc is proc:
@@ -199,11 +213,12 @@ class TunnelManager:
                         self._started_at = None
                     self._url_ready.set()
 
-    def _stop_tunnel_proc_only(self) -> None:
+    def _stop_tunnel_proc_only(self, *, next_state: str = "closed") -> None:
         with self._lock:
             proc = self._proc
+            reader = self._reader_thread
             self._proc = None
-            self._state = "closed"
+            self._state = next_state
             self._public_url = None
             self._started_at = None
             self._url_ready.set()
@@ -214,6 +229,8 @@ class TunnelManager:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=2.0)
 
     def close_channel(self) -> dict[str, Any]:
         """Stop the active tunnel process and shut down the local gateway."""
@@ -226,10 +243,19 @@ class TunnelManager:
 
     def status(self, *, pool: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is not None:
-                self._state = "closed"
-                self._public_url = None
+            if (
+                self._proc is not None
+                and self._proc.poll() is not None
+                and (self._reader_thread is None or not self._reader_thread.is_alive())
+            ):
+                code = self._proc.returncode
                 self._proc = None
+                self._public_url = None
+                self._started_at = None
+                if self._state != "closed":
+                    self._state = "error" if code else "closed"
+                    if code and not self._error:
+                        self._error = f"{self._provider or 'tunnel'} 已退出（exit={code}）"
             return {
                 "state": self._state,
                 "provider": self._provider,
