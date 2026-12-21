@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import http.client
 import json
 import re
@@ -84,6 +85,8 @@ def model_availability(svc: PanelServices, panel_state: dict[str, Any]) -> list[
             notes.append("通过 H100 伴随语音路由，服务未单独探测")
         elif any((w.get("model_alias") or default) != name for w in usable):
             notes.append("同名模型未就绪，网关将回退到同引擎的其他模型")
+        if engine == "joyai":
+            notes.append("暂不支持在线调试，请通过实例卡片「V2V 控制台」或 /v1/v2v/ 代理访问")
         if panel_state.get("stale") or engine not in _SERVICES:
             status, reason = "unknown", "状态待确认，请刷新"
         elif pool.get("reloading"):
@@ -131,45 +134,64 @@ def _playground_payload(raw: bytes, svc: PanelServices) -> tuple[str, bytes]:
     """Translate explicit test operations only, without accepting URLs, headers or keys."""
     try:
         request = json.loads(raw)
-        operation = request["operation"]
-        alias = request["model"]
-        body = request["body"]
-        if not isinstance(body, dict) or not isinstance(alias, str):
-            raise ValueError
-        if set(request) != {"operation", "model", "body"}:
-            raise ValueError
-        if operation == "chat":
-            path = "/v1/chat/completions"
-            allowed = {"llama_cpp", "laya"}
-            payload = {"messages": body["messages"], "stream": bool(body.get("stream")), "max_tokens": 512}
-        elif operation == "laya":
-            path = "/v1/systemone"
-            allowed = {"laya"}
-            if not isinstance(body["questions"], dict) or not isinstance(body["state"], dict):
-                raise ValueError
-            payload = {"state": body["state"], "questions": body["questions"]}
-        elif operation == "tts":
-            path = "/v1/audio/speech"
-            allowed = {"tts"}
-            if not isinstance(body["input"], str) or not 1 <= len(body["input"].strip()) <= 1000:
-                raise ValueError
-            payload = {"input": body["input"], "response_format": "wav", "sample_rate": 24000}
-        elif operation in ("prepare", "render"):
-            path = f"/v1/avatar/{operation}"
-            allowed = {"flashhead"}
-            if not re.fullmatch(r"preview-[a-f0-9]{24}", body["avatar_id"]):
-                raise ValueError
-            field = "image_b64" if operation == "prepare" else "audio_b64"
-            media = base64.b64decode(body[field], validate=True)
-            if operation == "prepare" and not media.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-                raise ValueError
-            if operation == "render" and (media[:4] != b"RIFF" or media[8:12] != b"WAVE"):
-                raise ValueError
-            payload = {"avatar_id": body["avatar_id"], field: body[field]}
-        else:
-            raise ValueError
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
-        raise HTTPException(400, "请检查调试操作、模型和输入格式。") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise HTTPException(400, "请求体必须是合法的 JSON 对象。") from exc
+
+    if not isinstance(request, dict):
+        raise HTTPException(400, "请求体必须是合法的 JSON 对象。")
+    if set(request) != {"operation", "model", "body"}:
+        raise HTTPException(400, "请求仅允许包含 operation、model 和 body 字段。")
+
+    operation = request["operation"]
+    alias = request["model"]
+    body = request["body"]
+    if not isinstance(operation, str) or not isinstance(alias, str) or not alias.strip() or not isinstance(body, dict):
+        raise HTTPException(400, "operation 与 model 须为非空字符串，body 须为 JSON 对象。")
+
+    if operation == "chat":
+        path = "/v1/chat/completions"
+        allowed = {"llama_cpp", "laya"}
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise HTTPException(400, "聊天调试需要非空的 messages 消息列表。")
+        payload: dict[str, Any] = {"messages": messages, "stream": bool(body.get("stream")), "max_tokens": 512}
+    elif operation == "laya":
+        path = "/v1/systemone"
+        allowed = {"laya"}
+        if not isinstance(body.get("state"), dict) or not isinstance(body.get("questions"), dict):
+            raise HTTPException(400, "Laya 原生请求必须包含对象类型的 state 和 questions 字段。")
+        payload = {"state": body["state"], "questions": body["questions"]}
+    elif operation == "tts":
+        path = "/v1/audio/speech"
+        allowed = {"tts"}
+        text = body.get("input")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, "语音合成需要输入非空文本。")
+        stripped_len = len(text.strip())
+        if stripped_len > 1000:
+            raise HTTPException(400, f"语音合成文本不能超过 1000 字符（当前 {stripped_len} 字符）。")
+        payload = {"input": text, "response_format": "wav", "sample_rate": 24000}
+    elif operation in ("prepare", "render"):
+        path = f"/v1/avatar/{operation}"
+        allowed = {"flashhead"}
+        avatar_id = body.get("avatar_id")
+        if not isinstance(avatar_id, str) or not re.fullmatch(r"preview-[a-f0-9]{24}", avatar_id):
+            raise HTTPException(400, "avatar_id 格式无效，应为 preview- 加 24 位十六进制字符。")
+        field = "image_b64" if operation == "prepare" else "audio_b64"
+        encoded = body.get(field)
+        if not isinstance(encoded, str) or not encoded:
+            raise HTTPException(400, f"缺少 {field} 媒体数据。")
+        try:
+            media = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(400, f"{field} 不是有效的 Base64 编码。") from exc
+        if operation == "prepare" and not media.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+            raise HTTPException(400, "头像图片仅支持 PNG 或 JPEG 格式。")
+        if operation == "render" and (media[:4] != b"RIFF" or media[8:12] != b"WAVE"):
+            raise HTTPException(400, "驱动音频仅支持标准 WAV（RIFF/WAVE）格式。")
+        payload = {"avatar_id": avatar_id, field: encoded}
+    else:
+        raise HTTPException(400, f"不支持的调试操作：{operation}。")
 
     # Do not auto-start a worker or the gateway, even if the browser snapshot is stale.
     with svc.db.panel_reads():
@@ -178,12 +200,16 @@ def _playground_payload(raw: bytes, svc: PanelServices) -> tuple[str, bytes]:
         engine = _PRESETS.get(alias, next(iter(kinds)) if len(kinds) == 1 else "llama_cpp")
         if "laya" in kinds:
             engine = "laya"
-        if (
-            (alias not in names and alias != "voxcpm2")
-            or engine not in allowed
-            or not svc.gateway.dispatcher._ready_workers(alias, engine, None)
-        ):
-            raise HTTPException(409, "当前模型无匹配的可调用节点，请刷新后检查路由。")
+        if engine == "ssh":
+            raise HTTPException(409, "SSH 开发机不提供推理接口，请通过 SSH 连接使用。")
+        if engine == "joyai":
+            raise HTTPException(409, "V2V 实时换装不支持在线调试，请通过实例「V2V 控制台」或 /v1/v2v/ 代理访问。")
+        if engine not in allowed:
+            raise HTTPException(409, f"模型「{alias}」（{engine}）不支持 {operation} 调用方式，请切换匹配的调试模式。")
+        if alias not in names and alias != "voxcpm2":
+            raise HTTPException(409, f"模型「{alias}」当前未在网关登记，请刷新后检查路由。")
+        if not svc.gateway.dispatcher._ready_workers(alias, engine, None):
+            raise HTTPException(409, f"模型「{alias}」当前没有可路由的就绪公共池节点，请检查实例状态、直连隧道或独占租约。")
     payload["model"] = alias
     return path, json.dumps(payload).encode("utf-8")
 

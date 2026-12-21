@@ -10,6 +10,18 @@
   let catalog = { templates: [], last: null };
   const apiPath = "/api/deployment-templates";
   const stamp = at => at ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
+
+  async function uiConfirm(opts) {
+    if (window.PanelUI?.confirm) return Boolean(await window.PanelUI.confirm(opts));
+    const text = opts.title ? `${opts.title}\n${opts.message || ""}` : (opts.message || "");
+    return window.confirm(text);
+  }
+
+  async function uiPrompt(opts) {
+    if (window.PanelUI?.prompt) return await window.PanelUI.prompt(opts);
+    const text = opts.message || opts.title || "";
+    return window.prompt(text, opts.defaultValue ?? "");
+  }
   const node = (tag, text = "", cls = "") => {
     const el = document.createElement(tag);
     if (text) el.textContent = text;
@@ -60,13 +72,25 @@
     const v = templatesView?.policy.value || "account";
     return v === "account" ? Boolean(fallback) : v === "keep";
   }
+  function boundedInt(raw, fallback, min, max) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return fallback;
+    const n = Math.trunc(Number(trimmed));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
   function configuration() {
+    const modelPreset = $("launchModelSelect")?.value || "default";
     return {
-      gpu: state.selectedGpu, model_preset: $("launchModelSelect").value || "default",
-      idle_minutes: Number($("idleMinutesInput").value), keep_alive: keepPolicy(state.snapshot?.policy?.keep_alive),
-      in_pool: $("inPoolCheck").checked, high_mem: $("highMemCheck").checked,
-      max_concurrency: Number($("maxConcInput").value),
-      max_attempts: Number($("huntMaxInput").value), interval_seconds: Number($("huntIntervalInput").value),
+      gpu: state.selectedGpu,
+      model_preset: modelPreset,
+      idle_minutes: boundedInt($("idleMinutesInput")?.value, 10, 1, 1440),
+      keep_alive: keepPolicy(state.snapshot?.policy?.keep_alive),
+      in_pool: Boolean($("inPoolCheck")?.checked),
+      high_mem: Boolean($("highMemCheck")?.checked),
+      max_concurrency: boundedInt($("maxConcInput")?.value, recommend(state, state.selectedGpu, modelPreset), 1, 32),
+      max_attempts: boundedInt($("huntMaxInput")?.value, 0, 0, 10000),
+      interval_seconds: boundedInt($("huntIntervalInput")?.value, 30, 10, 600),
     };
   }
   function applyTemplate(value) {
@@ -152,19 +176,36 @@
       option(policy, "本次持续在线", "keep");
       const hint = node("span", "", "wf-note");
       const save = button("保存模板", async () => {
-        const name = window.prompt("输入模板名称（同名将覆盖）")?.trim();
-        if (!name) return;
+        const token = epoch;
+        const raw = await uiPrompt({
+          title: "保存部署模板",
+          message: "输入模板名称（同名将覆盖）：",
+          placeholder: "例如：轻量分类",
+          confirmText: "保存模板",
+          cancelText: "取消",
+        });
+        const name = raw?.trim();
+        if (!name || token !== epoch) return;
         await loadCatalog(apiPath, { method: "PUT", body: JSON.stringify({ name, config: configuration() }) });
-        if (!templatesView) return;
+        if (!templatesView || token !== epoch) return;
         list.value = "saved:" + name;
         remove.hidden = false;
         ctx.toast("部署模板已保存");
       });
       const remove = button("删除模板", async () => {
         const name = list.value.slice(6);
-        if (!list.value.startsWith("saved:") || !window.confirm("删除模板「" + name + "」？")) return;
+        if (!list.value.startsWith("saved:")) return;
+        const token = epoch;
+        const ok = await uiConfirm({
+          title: "删除部署模板？",
+          message: `确认删除模板「${name}」？此操作不可撤销。`,
+          confirmText: "删除",
+          cancelText: "取消",
+          danger: true,
+        });
+        if (!ok || token !== epoch) return;
         await loadCatalog(apiPath + "?name=" + encodeURIComponent(name), { method: "DELETE" });
-        remove.hidden = true;
+        if (token === epoch) remove.hidden = true;
       });
       remove.hidden = true;
       list.addEventListener("change", () => {
@@ -203,18 +244,35 @@
     if (lastLaunch?.key === key && Date.now() - lastLaunch.at < 1800) return null;
     const model = profile(s, payload.model_preset);
     const title = hunt ? "确认开始抢卡？" : "确认启动 GPU？";
-    const lines = [title, "账号　" + (account.display_name || account.label || account.id),
+    const lines = [
+      "账号　" + (account.display_name || account.label || account.id),
       "配置　" + payload.gpu + (payload.high_mem ? " · 高内存" : "") + " · " + (model.alias || payload.model_preset),
       "并发　" + payload.max_concurrency + " 槽位 · " + (payload.in_pool ? "加入公共池" : "保留在池外"),
-      "释放　" + (payload.keep_alive ? "持续在线，需手动释放" : "空闲 " + payload.idle_minutes + " 分钟后释放")];
+      "释放　" + (payload.keep_alive ? "持续在线，需手动释放" : "空闲 " + payload.idle_minutes + " 分钟后释放"),
+    ];
     if (hunt) lines.push("重试　每 " + payload.interval_seconds + " 秒，" + (payload.max_attempts ? "最多 " + payload.max_attempts + " 次" : "不限次数"));
     lines.push("分配成功后可能消耗 CU。");
-    if (!window.confirm(lines.join("\n"))) return null;
     const token = epoch;
     pending = true;
     try {
+      const ok = await uiConfirm({
+        title,
+        message: lines.join("\n"),
+        confirmText: hunt ? "开始抢卡" : "启动 GPU",
+        cancelText: "取消",
+        danger: false,
+      });
+      if (!ok || epoch !== token || s.selectedAccountId !== account.id) return null;
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
-      const config = { ...configuration(), ...payload };
+      const base = configuration();
+      const config = {
+        ...base,
+        ...payload,
+        idle_minutes: boundedInt(payload.idle_minutes, base.idle_minutes, 1, 1440),
+        max_concurrency: boundedInt(payload.max_concurrency, base.max_concurrency, 1, 32),
+        max_attempts: boundedInt(payload.max_attempts, base.max_attempts, 0, 10000),
+        interval_seconds: boundedInt(payload.interval_seconds, base.interval_seconds, 10, 600),
+      };
       await ctx.api(apiPath + "/last", { method: "PUT", body: JSON.stringify(config) });
       if (epoch !== token || s.selectedAccountId !== account.id) return null;
       catalog.last = config;
@@ -226,9 +284,26 @@
     }
   }
 
+  function ensureClock() {
+    if (!clock && view?.root?.isConnected && !view.root.hidden && view.root.querySelector("[data-next-at]")) {
+      clock = setInterval(tick, 1000);
+    }
+  }
+
   function tick() {
-    if (!view) return;
-    for (const el of view.root.querySelectorAll("[data-next-at]")) {
+    if (document.hidden) return;
+    if (!view || !view.root.isConnected || view.root.hidden) {
+      clearInterval(clock);
+      clock = null;
+      return;
+    }
+    const nodes = view.root.querySelectorAll("[data-next-at]");
+    if (!nodes.length) {
+      clearInterval(clock);
+      clock = null;
+      return;
+    }
+    for (const el of nodes) {
       const remain = Math.max(0, Math.ceil(Number(el.dataset.nextAt) - Date.now() / 1000));
       el.textContent = remain ? remain + " 秒后重试" : "申请中";
     }
@@ -285,15 +360,31 @@
     const pause = button("暂停", async () => {
       const w = task();
       if (!w) return;
+      const token = epoch;
       const resume = w.paused;
-      const question = resume ? "恢复 " + id + " 的抢卡任务？成功分配后可能产生 CU 消耗。" :
-        "暂停 " + id + " 的抢卡任务？正在申请的 GPU 若在暂停后分配成功，将立即请求释放。";
-      if (!window.confirm(question)) return;
+      const ok = await uiConfirm({
+        title: resume ? "恢复抢卡任务？" : "暂停抢卡任务？",
+        message: resume
+          ? `恢复 ${id} 的抢卡任务？成功分配后可能产生 CU 消耗。`
+          : `暂停 ${id} 的抢卡任务？正在申请的 GPU 若在暂停后分配成功，将立即请求释放。`,
+        confirmText: resume ? "继续抢卡" : "暂停任务",
+        cancelText: "取消",
+        danger: false,
+      });
+      if (!ok || token !== epoch) return;
       await modify(id, resume ? "resume-hunt" : "pause-hunt", resume ? "已请求继续抢卡" : "已请求暂停，请核对最终状态");
     });
     const cancel = button("取消任务", async () => {
+      const token = epoch;
       const note = state.cluster?.enabled ? "集群补位已开启，取消后集群可能发起新任务。暂停可保留当前名额。" : "";
-      if (!window.confirm("确认取消 " + id + " 的抢卡任务？" + note)) return;
+      const ok = await uiConfirm({
+        title: "取消抢卡任务？",
+        message: `确认取消 ${id} 的抢卡任务？${note}`,
+        confirmText: "取消任务",
+        cancelText: "返回",
+        danger: true,
+      });
+      if (!ok || token !== epoch) return;
       await modify(id, "cancel-hunt", "已提交取消请求");
     });
     const history = node("details", "", "wf-history");
@@ -309,7 +400,7 @@
     row.meta.textContent = (w.account_label || w.account_id) + " · 已尝试 " + w.hunt_attempt +
       (w.hunt_max_attempts ? " / " + w.hunt_max_attempts : "") + " 次 · 间隔 " + w.hunt_interval_seconds + " 秒";
     row.result.textContent = w.paused || w.phase !== "hunting" ? w.message || "" :
-      "上次申请 " + stamp(w.last_attempt_at) + (w.failure_category ? " · " + failures[w.failure_category] : "");
+      "上次申请 " + stamp(w.last_attempt_at) + (w.failure_category ? " · " + (failures[w.failure_category] || w.failure_category) : "");
     row.pause.hidden = !(w.hunting || (w.phase === "paused" && !w.busy));
     row.pause.textContent = w.paused ? "继续" : "暂停";
     row.cancel.hidden = row.pause.hidden;
@@ -335,18 +426,15 @@
     state = s;
     if (!view || view.root !== root) {
       const manage = workerActions();
-      const title = node("h2", "抢卡中心");
       const rows = node("div", "", "wf-list");
       const note = node("p", "", "wf-note");
       const past = node("details", "", "wf-past");
       const old = node("div", "", "wf-list");
       const summary = node("summary");
       past.append(summary, old);
-      root.replaceChildren(title, note, rows, past, manage.details);
+      root.replaceChildren(note, rows, past, manage.details);
       root.classList.add("wf-root");
       view = { root, manage, rows, old, summary, note, past, items: new Map() };
-      clearInterval(clock);
-      clock = setInterval(tick, 1000);
     }
     const workers = [...s.workers].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.created_at - a.created_at);
     const { manage, rows, old, summary, note, past, items } = view;
@@ -373,10 +461,12 @@
       if (!kept.has(id)) { row.el.remove(); items.delete(id); }
     }
     tick();
+    ensureClock();
   }
   function reset() {
     epoch++;
     clearInterval(clock);
+    clock = null;
     templatesView?.abort.abort();
     templatesView?.root.replaceChildren();
     view?.root.replaceChildren();

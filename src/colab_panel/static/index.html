@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab2API · 多账号 GPU 推理控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b7d6e'/%3E%3Cpath d='M9 11h14v10H9zM13 14h6v4h-6z' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/dashboard.css" />
   <link rel="stylesheet" href="/static/operations.css" />
@@ -41,8 +42,8 @@
         </div>
 
         <div class="seg-dark" role="group" aria-label="路由模式">
-          <button id="modePoolBtn" class="seg-btn active" type="button" data-mode="pool">多卡并发池</button>
-          <button id="modeSingleBtn" class="seg-btn" type="button" data-mode="single_account">单账号</button>
+          <button id="modePoolBtn" class="seg-btn active" type="button" data-mode="pool" aria-pressed="true">多卡并发池</button>
+          <button id="modeSingleBtn" class="seg-btn" type="button" data-mode="single_account" aria-pressed="false">单账号</button>
         </div>
 
         <div id="singleAccountWrap" class="hidden">
@@ -69,7 +70,7 @@
           <div class="copy-row">
             <div class="copy-meta">
               <span class="copy-k">模型名</span>
-              <code id="channelModelText" class="copy-v">qwen4-ja-fixed</code>
+              <code id="channelModelText" class="copy-v">—</code>
             </div>
             <button id="copyModelBtn" class="btn btn-xs btn-ghost-dark" type="button">复制</button>
           </div>
@@ -107,7 +108,11 @@
           </div>
         </header>
 
-        <div id="globalAlert" class="alert hidden" role="alert"></div>
+        <div id="globalAlert" class="alert hidden" role="alert">
+          <span id="globalAlertText" class="alert-body"></span>
+          <span id="globalAlertActions" class="alert-actions"></span>
+          <button id="globalAlertClose" class="btn-icon alert-close" type="button" aria-label="关闭提示">✕</button>
+        </div>
 
         <!-- Slim 4-Metric Strip -->
         <section class="metrics-row">
@@ -218,11 +223,11 @@
               <span id="modelStatusText" class="muted small"></span>
             </div>
             <div id="customModelFields" class="adv-model-custom hidden">
-              <input id="modelAliasInput" class="input-md" type="text" placeholder="模型别名，如 qwen4-custom" />
-              <input id="modelRepoInput" class="input-md" type="text" placeholder="HF 仓库，如 owner/repo" />
-              <input id="modelFileInput" class="input-md" type="text" placeholder="GGUF 文件名（支持 -00001-of-0000N 分片）" />
-              <input id="modelLoraInput" class="input-md" type="text" placeholder="LoRA 文件名（可选，同仓库 .gguf）" />
-              <input id="modelOffloadInput" class="input-md" type="text" placeholder="层卸载规则（可选，留空不卸载）" />
+              <input id="modelAliasInput" class="input-md" type="text" aria-label="自定义模型别名" placeholder="模型别名，如 qwen4-custom" />
+              <input id="modelRepoInput" class="input-md" type="text" aria-label="HuggingFace 仓库" placeholder="HF 仓库，如 owner/repo" />
+              <input id="modelFileInput" class="input-md" type="text" aria-label="GGUF 模型文件名" placeholder="GGUF 文件名（支持 -00001-of-0000N 分片）" />
+              <input id="modelLoraInput" class="input-md" type="text" aria-label="LoRA 文件名（可选）" placeholder="LoRA 文件名（可选，同仓库 .gguf）" />
+              <input id="modelOffloadInput" class="input-md" type="text" aria-label="层卸载规则（可选）" placeholder="层卸载规则（可选，留空不卸载）" />
             </div>
           </div>
         </section>
@@ -232,13 +237,13 @@
           <div class="card-head">
             <div class="card-title-group">
               <h2>GPU 实例与实时监控</h2>
-              <div class="seg-light">
-                <button id="filterAllBtn" class="seg-light-btn active" type="button">全部账号</button>
-                <button id="filterCurrentBtn" class="seg-light-btn" type="button">仅当前账号</button>
+              <div class="seg-light" role="group" aria-label="实例账号筛选">
+                <button id="filterAllBtn" class="seg-light-btn active" type="button" aria-pressed="true">全部账号</button>
+                <button id="filterCurrentBtn" class="seg-light-btn" type="button" aria-pressed="false">仅当前账号</button>
               </div>
             </div>
             <div class="card-head-btns">
-              <button id="toggleClusterBarBtn" class="btn btn-xs btn-secondary" type="button">集群编排 ▾</button>
+              <button id="toggleClusterBarBtn" class="btn btn-xs btn-secondary" type="button" aria-expanded="false" aria-controls="clusterBar">集群编排 ▾</button>
               <button id="stopAllBtn" class="btn btn-xs btn-danger hidden" type="button">停止全部账号的实例</button>
               <button id="monitorAllBtn" class="btn btn-xs btn-secondary" type="button">刷新全部监控</button>
             </div>
@@ -287,14 +292,14 @@
         <!-- Compact Tabbed Details (Instances / Billing Samples) -->
         <section class="card">
           <div class="card-head">
-            <div class="tabs">
-              <button id="tabInstancesBtn" class="tab-btn active" type="button">Google 实时实例 (0)</button>
-              <button id="tabSamplesBtn" class="tab-btn" type="button">近期积分采样 (0)</button>
+            <div class="tabs" role="tablist" aria-label="当前账号明细">
+              <button id="tabInstancesBtn" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="tabInstancesPanel">Google 实时实例 (0)</button>
+              <button id="tabSamplesBtn" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tabSamplesPanel">近期 CU 采样 (0)</button>
             </div>
             <span class="muted small">当前账号数据</span>
           </div>
 
-          <div id="tabInstancesPanel" class="table-wrap">
+          <div id="tabInstancesPanel" class="table-wrap" role="tabpanel" aria-labelledby="tabInstancesBtn">
             <table class="table">
               <thead>
                 <tr>
@@ -310,7 +315,7 @@
             </table>
           </div>
 
-          <div id="tabSamplesPanel" class="table-wrap hidden">
+          <div id="tabSamplesPanel" class="table-wrap hidden" role="tabpanel" aria-labelledby="tabSamplesBtn">
             <table class="table">
               <thead>
                 <tr>
@@ -330,8 +335,8 @@
     </main>
   </div>
 
-  <!-- Two-Step OAuth Modal -->
-  <div id="oauthModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="oauthModalTitle">
+  <!-- Two-Step OAuth Dialog -->
+  <dialog id="oauthModal" class="modal-dialog" aria-labelledby="oauthModalTitle">
     <div class="modal-card">
       <div class="modal-header">
         <h2 id="oauthModalTitle">添加 Google Colab 账号</h2>
@@ -339,7 +344,7 @@
       </div>
       <div class="modal-body">
         <div class="oauth-step">
-          <div class="step-title">第 1 步：生成并在已登录浏览器打开 Google 官方链接</div>
+          <label class="step-title" for="authUrlBox">第 1 步：生成并在已登录浏览器打开 Google 官方链接</label>
           <div class="inline-row">
             <button id="genAuthUrlBtn" class="btn btn-sm btn-primary" type="button">生成授权链接</button>
             <button id="copyAuthUrlBtn" class="btn btn-sm btn-secondary" type="button" disabled>复制链接</button>
@@ -350,7 +355,7 @@
         </div>
 
         <div class="oauth-step">
-          <div class="step-title">第 2 步：粘贴授权完成后的完整回调网址</div>
+          <label class="step-title" for="callbackUrlInput">第 2 步：粘贴授权完成后的完整回调网址</label>
           <textarea id="callbackUrlInput" class="textarea-mono" rows="2" placeholder="粘贴 http://localhost:38542/oauth/callback?state=...&code=..."></textarea>
           <div id="oauthFeedback" class="alert hidden"></div>
           <div class="modal-footer">
@@ -360,60 +365,60 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- One-Click Exclusive Lease Modal -->
-  <div id="leaseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="leaseModalTitle">
+  <!-- One-Click Exclusive Lease Dialog -->
+  <dialog id="leaseModal" class="modal-dialog" aria-labelledby="leaseModalTitle">
     <div class="modal-card">
       <div class="modal-header">
         <h2 id="leaseModalTitle">一键分配独占 GPU</h2>
         <button id="closeLeaseModalBtn" class="btn-icon" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
-        <div id="leaseFormStep">
-          <div id="leaseTargetSummary" class="muted small" style="margin-bottom:10px;"></div>
+        <div id="leaseFormStep" class="oauth-step">
+          <div id="leaseTargetSummary" class="muted small lease-summary"></div>
           <div class="oauth-step">
-            <div class="step-title">成员备注</div>
-            <input id="leaseAssigneeInput" class="input-sm" style="width:100%;" type="text" maxlength="60" placeholder="例如：组员A" value="组员A" />
+            <label class="step-title" for="leaseAssigneeInput">成员备注</label>
+            <input id="leaseAssigneeInput" class="input-sm input-full" type="text" maxlength="60" placeholder="例如：组员A" value="组员A" />
           </div>
-          <div class="oauth-step" style="margin-top:10px;">
-            <div class="step-title">租约时长（到期自动停卡防烧 CU）</div>
-            <div id="leaseDurPills" class="inline-row" style="gap:6px;flex-wrap:wrap;">
-              <button class="gpu-pill" data-hours="2" type="button">2 小时</button>
-              <button class="gpu-pill active" data-hours="3" type="button">3 小时</button>
-              <button class="gpu-pill" data-hours="6" type="button">6 小时</button>
-              <button class="gpu-pill" data-hours="24" type="button">24 小时</button>
-              <button class="gpu-pill" data-hours="0" type="button">长期有效</button>
+          <div class="oauth-step">
+            <span class="step-title">租约时长（到期自动停止释放，防止消耗 CU）</span>
+            <div id="leaseDurPills" class="inline-row" role="group" aria-label="租约时长">
+              <button class="gpu-pill" data-hours="2" type="button" aria-pressed="false">2 小时</button>
+              <button class="gpu-pill active" data-hours="3" type="button" aria-pressed="true">3 小时</button>
+              <button class="gpu-pill" data-hours="6" type="button" aria-pressed="false">6 小时</button>
+              <button class="gpu-pill" data-hours="24" type="button" aria-pressed="false">24 小时</button>
+              <button class="gpu-pill" data-hours="0" type="button" aria-pressed="false">长期有效</button>
             </div>
           </div>
-          <div id="leaseSshPubkeyWrap" class="oauth-step hidden" style="margin-top:10px;">
-            <div class="step-title">SSH 公钥（可选 · 留空自动生成一次性强密码）</div>
+          <div id="leaseSshPubkeyWrap" class="oauth-step hidden">
+            <label class="step-title" for="leasePubkeyInput">SSH 公钥（可选 · 留空自动生成一次性强密码）</label>
             <textarea id="leasePubkeyInput" class="textarea-mono" rows="2" placeholder="ssh-ed25519 AAAA...（留空则自动生成随机密码）"></textarea>
           </div>
-          <div class="inline-row" style="margin-top:10px;gap:14px;flex-wrap:wrap;font-size:12.5px;">
-            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+          <div class="lease-opts">
+            <label class="lease-opt">
               <input id="leaseExclusiveChk" type="checkbox" checked /> 移出公共池（独占）
             </label>
-            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input id="leaseAutoStopChk" type="checkbox" checked /> 到期自动停卡
+            <label class="lease-opt">
+              <input id="leaseAutoStopChk" type="checkbox" checked /> 到期自动停止释放
             </label>
-            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input id="leaseAllowStopChk" type="checkbox" checked /> 允许成员自助停卡
+            <label class="lease-opt">
+              <input id="leaseAllowStopChk" type="checkbox" checked /> 允许成员自助停止
             </label>
           </div>
-          <div id="leaseErrorBox" class="alert alert-err hidden" style="margin-top:10px;"></div>
-          <div class="modal-footer" style="margin-top:14px;">
+          <div id="leaseErrorBox" class="alert alert-err hidden"></div>
+          <div class="modal-footer">
             <button id="cancelLeaseBtn" class="btn btn-sm btn-secondary" type="button">取消</button>
             <button id="confirmLeaseBtn" class="btn btn-sm btn-primary" type="button">一键分配并复制交付信息</button>
           </div>
         </div>
 
-        <div id="leaseResultStep" class="hidden">
-          <div class="alert" style="background:#d1fae5;color:#065f46;border-color:#a7f3d0;margin-bottom:10px;">
-            已分配完成。密码或 API Key 仅展示一次，请在关闭前确认已复制交付信息。
+        <div id="leaseResultStep" class="oauth-step hidden">
+          <div class="alert alert-ok">
+            <span class="alert-body">已分配完成。密码或 API Key 仅展示一次，请在关闭前确认已复制交付信息。</span>
           </div>
-          <textarea id="leaseDeliveryBox" class="textarea-mono" rows="6" readonly></textarea>
-          <div class="modal-footer" style="margin-top:12px;">
+          <textarea id="leaseDeliveryBox" class="textarea-mono" rows="6" readonly aria-label="租约交付信息"></textarea>
+          <div class="modal-footer">
             <a id="leaseOpenShareLink" class="btn btn-sm btn-secondary" href="#" target="_blank" rel="noopener">预览专属状态页 ↗</a>
             <button id="leaseCopyAgainBtn" class="btn btn-sm btn-primary" type="button">复制全部交付信息</button>
             <button id="leaseDoneBtn" class="btn btn-sm btn-secondary" type="button">完成</button>
@@ -421,24 +426,24 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Access Key Login Overlay (shown when COLAB_PANEL_ACCESS_KEY is configured) -->
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
     <form id="authForm" class="auth-card">
       <div class="auth-badge">访问鉴权</div>
       <h2 id="authGateTitle">Colab2API 控制台</h2>
-      <p class="muted small">此控制面板已启用 Access Key 鉴权，请输入访问密钥继续。</p>
-      <input id="authKeyInput" class="auth-input" type="password" autocomplete="current-password" placeholder="输入面板 Access Key…" required />
+      <p class="muted small">此控制台已启用访问密钥鉴权，请输入访问密钥继续。</p>
+      <input id="authKeyInput" class="auth-input" type="password" autocomplete="current-password" aria-label="控制台访问密钥" placeholder="输入控制台访问密钥…" required />
       <div id="authError" class="alert alert-err hidden"></div>
       <button id="authSubmitBtn" class="btn btn-primary btn-block" type="submit">验证并进入</button>
     </form>
   </div>
 
-  <div role="status" id="toast" class="toast hidden"></div>
+  <div role="status" aria-live="polite" aria-atomic="true" id="toast" class="toast hidden"></div>
   <dialog id="logDrawer" aria-labelledby="logTitle">
     <header class="card-head"><h2 id="logTitle">实例日志</h2>
-      <button class="btn btn-secondary" id="closeLogs">关闭</button></header>
+      <button type="button" class="btn btn-secondary" id="closeLogs">关闭</button></header>
     <p id="logPhase"></p><pre id="logText" tabindex="0"></pre>
   </dialog>
   <script src="/static/operations.js"></script>

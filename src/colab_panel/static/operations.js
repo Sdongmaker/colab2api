@@ -7,11 +7,27 @@
     preparing: "准备中", loading: "加载中", stopping: "停止中", reconnecting: "重连中", idle: "空闲", stopped: "已停止",
   };
   const statuses = { requested: "已请求", completed: "已完成", skipped: "已跳过", failed: "未确认" };
+  const revoking = new Set();
   let api, refresh, toast, root, dialog, timer;
   let epoch = 0;
   let workers = [];
   let results = [];
   let history = null;
+
+  async function uiConfirm(opts) {
+    if (window.PanelUI?.confirm) return Boolean(await window.PanelUI.confirm(opts));
+    const text = opts.title ? `${opts.title}\n${opts.message || ""}` : (opts.message || "");
+    return window.confirm(text);
+  }
+
+  function ensureTimer() {
+    if (timer) return;
+    const hasDialog = Boolean(dialog?.isConnected && dialog.querySelector("[data-deadline]"));
+    const hasVisibleExpiry = Boolean(root?.isConnected && !root.hidden && root.querySelector("[data-expiry]"));
+    if (hasDialog || hasVisibleExpiry) {
+      timer = setInterval(tick, 1000);
+    }
+  }
 
   function node(tag, cls = "", text = "") {
     const el = document.createElement(tag);
@@ -33,6 +49,10 @@
       dialog.remove();
       dialog = null;
     }
+    if (timer && !(root?.isConnected && !root.hidden && root.querySelector("[data-expiry]"))) {
+      clearInterval(timer);
+      timer = null;
+    }
   }
 
   function modal(title) {
@@ -51,7 +71,7 @@
     document.body.append(box);
     dialog = box;
     box.showModal();
-    if (!timer) timer = setInterval(tick, 1000);
+    ensureTimer();
     return body;
   }
 
@@ -200,22 +220,30 @@
       footer.append(counter, confirm);
       body.append(footer);
       tick();
+      ensureTimer();
     } catch (err) {
       fail(err);
     }
   }
 
   function tick() {
-    const counter = dialog?.querySelector("[data-deadline]");
+    if (document.hidden) return;
+    const counter = dialog?.isConnected ? dialog.querySelector("[data-deadline]") : null;
     if (counter) {
       const seconds = Math.ceil((Number(counter.dataset.deadline) - Date.now()) / 1000);
       counter.textContent = seconds > 0 ? `确认有效期还剩 ${seconds} 秒` : "确认已过期";
-      if (seconds <= 0) counter.nextElementSibling.textContent = "重新预览";
+      if (seconds <= 0 && counter.nextElementSibling) counter.nextElementSibling.textContent = "重新预览";
     }
-    root?.querySelectorAll("[data-expiry]").forEach((el) => {
+    const rootVisible = Boolean(root?.isConnected && !root.hidden);
+    const expiryNodes = rootVisible ? root.querySelectorAll("[data-expiry]") : [];
+    expiryNodes.forEach((el) => {
       const seconds = Math.ceil(Number(el.dataset.expiry) - Date.now() / 1000);
       el.textContent = seconds > 0 ? `还剩 ${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds / 60) % 60} 分 ${seconds % 60} 秒` : "等待回收";
     });
+    if (!counter && !expiryNodes.length && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
   }
 
   function renew(item) {
@@ -252,10 +280,20 @@
     body.append(node("strong", "", item.assignee_name + " · " + item.worker_id), label, date, save);
   }
 
-  async function revoke(item) {
+  async function revoke(item, triggerBtn = null) {
+    if (revoking.has(item.id)) return;
     const pool = item.lease_type === "api" && item.exclusive;
-    if (!window.confirm(`确定收回「${item.assignee_name}」的租约？${pool ? "无其他有效租约时将归还公共池。" : ""}`)) return;
     const version = epoch;
+    const ok = await uiConfirm({
+      title: "确认收回租约？",
+      message: `确定收回「${item.assignee_name}」的租约？${pool ? "无其他有效租约时将归还公共池。" : ""}`,
+      confirmText: "收回租约",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!ok || version !== epoch) return;
+    revoking.add(item.id);
+    if (triggerBtn) triggerBtn.disabled = true;
     try {
       const data = await api(`/api/leases/${encodeURIComponent(item.id)}?return_to_pool=${pool}`, { method: "DELETE" });
       if (version !== epoch) return;
@@ -263,6 +301,9 @@
       void refresh();
     } catch (err) {
       if (epoch === version) toast(err.message);
+    } finally {
+      revoking.delete(item.id);
+      if (triggerBtn?.isConnected) triggerBtn.disabled = false;
     }
   }
 
@@ -292,7 +333,8 @@
       row.append(main);
       if (!history) {
         if (item.expires_at) row.append(button("续期", () => renew(item)));
-        row.append(button("收回", () => revoke(item)));
+        const revokeBtn = button("收回", () => revoke(item, revokeBtn));
+        row.append(revokeBtn);
       }
       target.append(row);
     }
@@ -382,13 +424,14 @@
     drawLeases();
     if (!state.stale) updateResults();
     tick();
-    if (!timer) timer = setInterval(tick, 1000);
+    ensureTimer();
   }
 
   function reset() {
     epoch++;
     close();
     selected.clear();
+    revoking.clear();
     history = null;
     workers = [];
     results = [];

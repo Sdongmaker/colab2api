@@ -4,28 +4,137 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>专属 GPU 实例状态</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b6e61'/%3E%3Cpath d='M9 11h14v10H9zM13 14h6v4h-6z' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E" />
   <style>
-    :root { --bg:#f4f7f8; --card:#fff; --text:#14262c; --muted:#5b737d; --teal:#0b6e61; --danger:#c4322b; --border:#d7e3e8; }
+    :root {
+      --bg: #f4f7f8;
+      --card: #ffffff;
+      --surface: #f8fbfc;
+      --text: #14262c;
+      --muted: #5b737d;
+      --teal: #0b6e61;
+      --teal-hover: #08594e;
+      --danger: #c4322b;
+      --danger-hover: #a52721;
+      --border: #d7e3e8;
+      --pill-bg: #e6eff2;
+      --ok-bg: #d1fae5;
+      --ok-text: #065f46;
+      --warn-bg: #fef3c7;
+      --warn-text: #92400e;
+      --err-bg: #fee2e2;
+      --err-text: #991b1b;
+      --box-bg: #0f2329;
+      --box-text: #d8eef3;
+      --focus: #258de0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --bg: #0f171c;
+        --card: #17232b;
+        --surface: #1d2c35;
+        --text: #eaf2f6;
+        --muted: #a9bec8;
+        --teal: #38c9b0;
+        --teal-hover: #53d8c1;
+        --danger: #e0524a;
+        --danger-hover: #ef6a62;
+        --border: #2c404b;
+        --pill-bg: #273c47;
+        --ok-bg: #113b31;
+        --ok-text: #7be8be;
+        --warn-bg: #3f2f18;
+        --warn-text: #ffd085;
+        --err-bg: #4b2126;
+        --err-text: #ffadb4;
+        --box-bg: #0d181e;
+        --box-text: #d0f4ee;
+        --focus: #52b4ff;
+      }
+      .btn-primary { color: #0a1f24; }
+    }
     * { box-sizing: border-box; }
-    body { margin:0; padding:28px 16px; background:var(--bg); color:var(--text); font-family:"Microsoft YaHei",system-ui,sans-serif; }
-    .wrap { max-width:640px; margin:0 auto; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px 22px; box-shadow:0 6px 24px rgba(15,35,41,0.06); }
-    .head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
-    h1 { margin:0; font-size:18px; color:var(--teal); }
-    .pill { padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#e6eff2; color:var(--muted); }
-    .pill.ready { background:#d1fae5; color:#065f46; }
-    .pill.warn { background:#fef3c7; color:#92400e; }
-    .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin:14px 0; }
-    .metric { background:#f8fbfc; border:1px solid #e6eff2; border-radius:10px; padding:10px 12px; }
-    .metric .k { font-size:12px; color:var(--muted); margin-bottom:4px; }
-    .metric .v { font-size:15px; font-weight:700; }
-    .box { background:#0f2329; color:#d8eef3; border-radius:10px; padding:12px 14px; font-family:ui-monospace,Consolas,monospace; font-size:12.5px; word-break:break-all; margin:12px 0; }
-    .row { display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:14px; flex-wrap:wrap; }
-    .btn { padding:8px 14px; border:0; border-radius:8px; font-size:13px; font-weight:600; cursor:pointer; }
-    .btn-primary { background:var(--teal); color:#fff; }
-    .btn-danger { background:var(--danger); color:#fff; }
-    .muted { font-size:12.5px; color:var(--muted); }
-    .hidden { display:none; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    body {
+      margin: 0;
+      padding: 28px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    .wrap { max-width: 640px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 22px;
+      box-shadow: 0 6px 24px rgba(15, 35, 41, 0.08);
+    }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 18px; color: var(--teal); }
+    .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--pill-bg); color: var(--muted); }
+    .pill.ready { background: var(--ok-bg); color: var(--ok-text); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn-text); }
+    .pill.err { background: var(--err-bg); color: var(--err-text); }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
+    .metric { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+    .metric .k { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .metric .v { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+    .metric .sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; font-weight: 500; }
+    .conn-wrap { position: relative; margin: 12px 0; }
+    .box {
+      background: var(--box-bg);
+      color: var(--box-text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+    }
+    .conn-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+    .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      padding: 8px 14px;
+      min-height: 36px;
+      border: 0;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--teal); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--teal-hover); }
+    .btn-secondary { background: var(--pill-bg); color: var(--text); }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
+    .muted { font-size: 12.5px; color: var(--muted); }
+    .hidden { display: none !important; }
+    dialog {
+      max-width: 420px;
+      width: 92vw;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--card);
+      color: var(--text);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+    }
+    dialog::backdrop { background: rgba(7, 25, 37, 0.56); }
+    .dlg-body { padding: 18px 20px; display: grid; gap: 12px; }
+    .dlg-body h2 { margin: 0; font-size: 16px; }
+    .dlg-body p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.55; }
+    .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+    @media (max-width: 520px) {
+      .grid { grid-template-columns: 1fr; }
+      .btn { min-height: 44px; min-width: 44px; }
+    }
   </style>
 </head>
 <body>
@@ -35,77 +144,230 @@
         <h1 id="title">专属 GPU 实例</h1>
         <span id="phasePill" class="pill">加载中…</span>
       </div>
-      <div id="subInfo" class="muted">正在连接实例状态…</div>
+      <div id="subInfo" class="muted" role="status">正在连接实例状态…</div>
       <div class="grid">
         <div class="metric"><div class="k">分配显卡</div><div id="gpuVal" class="v">—</div></div>
         <div class="metric"><div class="k">使用模式 / 模型</div><div id="modelVal" class="v">—</div></div>
         <div class="metric"><div class="k">显存占用</div><div id="vramVal" class="v">—</div></div>
         <div class="metric"><div class="k">GPU 负载 / 温度</div><div id="utilVal" class="v">—</div></div>
         <div class="metric"><div class="k">已服务请求</div><div id="servedVal" class="v">—</div></div>
-        <div class="metric"><div class="k">租约到期时间</div><div id="expVal" class="v">—</div></div>
+        <div class="metric">
+          <div class="k">租约到期时间</div>
+          <div id="expVal" class="v">—</div>
+          <div id="expCountdown" class="sub"></div>
+        </div>
       </div>
-      <div id="connBox" class="box hidden"></div>
+      <div id="connWrap" class="conn-wrap hidden">
+        <pre id="connBox" class="box"></pre>
+        <div class="conn-actions">
+          <span id="copyStatus" class="muted" role="status"></span>
+          <button id="copyConnBtn" class="btn btn-secondary" type="button">复制连接信息</button>
+        </div>
+      </div>
       <div class="row">
         <span id="tipText" class="muted">此页面仅展示分配给您的单张实例，每 5 秒自动刷新。</span>
-        <div style="display:flex;gap:8px;">
+        <div class="btn-row">
           <button id="refreshBtn" class="btn btn-primary" type="button">立即刷新</button>
           <button id="stopBtn" class="btn btn-danger hidden" type="button">停止并释放实例</button>
         </div>
       </div>
     </div>
   </div>
+
+  <dialog id="confirmStopDialog" aria-labelledby="confirmStopTitle">
+    <div class="dlg-body">
+      <h2 id="confirmStopTitle">确认停止并释放实例？</h2>
+      <p>停止后将立即释放这张专属 GPU 实例，实例本地盘数据会被清空且无法恢复。</p>
+      <div class="dlg-actions">
+        <button id="cancelStopDlg" class="btn btn-secondary" type="button">取消</button>
+        <button id="confirmStopDlg" class="btn btn-danger" type="button">确认停止</button>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     const token = decodeURIComponent(location.pathname.split("/").pop() || "");
     const $ = (id) => document.getElementById(id);
 
-    async function load() {
+    const PHASE_MAP = {
+      ready: ["在线就绪", "ready"],
+      hunting: ["抢卡中", "warn"],
+      paused: ["已暂停", "warn"],
+      allocating: ["申请 GPU 中", "warn"],
+      preparing: ["环境准备中", "warn"],
+      loading: ["模型加载中", "warn"],
+      reconnecting: ["重连中", "warn"],
+      stopping: ["停止释放中", "warn"],
+      stopped: ["已停止", ""],
+      idle: ["未启动", ""],
+      offline: ["已离线", "err"],
+      failed: ["启动失败", "err"],
+    };
+
+    let pollTimer = null;
+    let countdownTimer = null;
+    let expiresAt = null;
+    let permanentlyEnded = false;
+    let loading = false;
+
+    function stopTimers() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    }
+
+    function updateCountdown() {
+      const el = $("expCountdown");
+      if (!expiresAt) {
+        el.textContent = "";
+        return;
+      }
+      const remain = Math.ceil(expiresAt - Date.now() / 1000);
+      if (remain <= 0) {
+        el.textContent = "已到期，等待系统回收";
+        return;
+      }
+      const h = Math.floor(remain / 3600);
+      const m = Math.floor((remain % 3600) / 60);
+      const s = remain % 60;
+      el.textContent = h > 0 ? `剩余 ${h} 小时 ${m} 分 ${s} 秒` : m > 0 ? `剩余 ${m} 分 ${s} 秒` : `剩余 ${s} 秒`;
+    }
+
+    function startTimers() {
+      if (permanentlyEnded || document.hidden) return;
+      if (!pollTimer) pollTimer = setInterval(() => { if (!document.hidden && !permanentlyEnded) load(false); }, 5000);
+      if (!countdownTimer) countdownTimer = setInterval(() => { if (!document.hidden) updateCountdown(); }, 1000);
+    }
+
+    async function load(manual = false) {
+      if (loading || permanentlyEnded) return;
+      loading = true;
+      if (manual) {
+        $("refreshBtn").disabled = true;
+        $("refreshBtn").textContent = "刷新中…";
+      }
       try {
         const resp = await fetch(`/api/share/${encodeURIComponent(token)}`, { cache: "no-store" });
-        if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 410) {
+          permanentlyEnded = true;
+          stopTimers();
+          expiresAt = null;
+          updateCountdown();
           $("phasePill").textContent = "已失效";
           $("phasePill").className = "pill warn";
-          $("subInfo").textContent = "该专属链接无效、已过期或已被管理员收回。";
-          $("connBox").classList.add("hidden");
+          $("subInfo").textContent = "该专属链接无效、已过期或已被管理员收回，已停止自动刷新。";
+          $("tipText").textContent = "链接已失效，无需继续等待。";
+          $("connWrap").classList.add("hidden");
           $("stopBtn").classList.add("hidden");
+          $("refreshBtn").classList.add("hidden");
+          return;
+        }
+        if (!resp.ok) {
+          $("subInfo").textContent = `状态获取失败（HTTP ${resp.status}），稍后自动重试…`;
           return;
         }
         const d = await resp.json();
         $("title").textContent = `专属 GPU · ${d.assignee_name || "成员"}`;
         const ph = d.phase || "unknown";
-        $("phasePill").textContent = ph === "ready" ? "在线就绪" : ph;
-        $("phasePill").className = ph === "ready" ? "pill ready" : "pill warn";
+        const [phText, phCls] = PHASE_MAP[ph] || [ph, "warn"];
+        $("phasePill").textContent = phText;
+        $("phasePill").className = phCls ? `pill ${phCls}` : "pill";
         $("subInfo").textContent = d.lease_type === "ssh"
           ? "独立开发机模式（支持 SSH / VS Code Remote-SSH）"
           : d.exclusive ? "独占推理 API 模式（仅路由至本卡，不与公共池混用）" : "共享推理 API 模式（仅路由至本卡）";
         $("gpuVal").textContent = d.gpu || "—";
         $("modelVal").textContent = d.lease_type === "ssh" ? "SSH 独立开发机" : (d.model_alias || "—");
         const t = d.telemetry || {};
-        $("vramVal").textContent = t.vram_total_mb ? `${(t.vram_used_mb/1024).toFixed(1)} / ${(t.vram_total_mb/1024).toFixed(1)} GB` : "—";
+        $("vramVal").textContent = t.vram_total_mb ? `${(t.vram_used_mb / 1024).toFixed(1)} / ${(t.vram_total_mb / 1024).toFixed(1)} GB` : "—";
         $("utilVal").textContent = (t.gpu_util_pct != null) ? `${t.gpu_util_pct}% · ${t.temp_c ?? "—"}°C` : "—";
         $("servedVal").textContent = d.lease_type === "ssh" ? "直连通道" : `${d.served_requests || 0} 次`;
-        $("expVal").textContent = d.expires_at ? new Date(d.expires_at * 1000).toLocaleString() : "长期有效";
+        expiresAt = d.expires_at ? Number(d.expires_at) : null;
+        $("expVal").textContent = expiresAt ? new Date(expiresAt * 1000).toLocaleString("zh-CN") : "长期有效";
+        updateCountdown();
+
+        let connText = "";
         if (d.lease_type === "ssh" && d.ssh_command) {
-          $("connBox").textContent = d.ssh_command;
-          $("connBox").classList.remove("hidden");
+          connText = d.ssh_command;
         } else if (d.api_base_url) {
-          $("connBox").textContent = `API Base URL: ${d.api_base_url}\nModel: ${d.model_alias || ""}\nAPI Key: ${d.api_key_prefix || "请联系管理员获取"}`;
-          $("connBox").classList.remove("hidden");
+          connText = `API Base URL: ${d.api_base_url}\nModel: ${d.model_alias || ""}\nAPI Key: ${d.api_key_prefix || "请联系管理员获取"}`;
         }
-        $("stopBtn").classList.toggle("hidden", !d.allow_stop || ph === "stopped");
+        $("connBox").textContent = connText;
+        $("connWrap").classList.toggle("hidden", !connText);
+        $("stopBtn").classList.toggle("hidden", !d.allow_stop || ph === "stopped" || ph === "stopping");
       } catch {
         $("subInfo").textContent = "网络波动，稍后自动重试…";
+      } finally {
+        loading = false;
+        if (manual && !permanentlyEnded) {
+          $("refreshBtn").disabled = false;
+          $("refreshBtn").textContent = "立即刷新";
+        }
       }
     }
 
-    $("refreshBtn").addEventListener("click", load);
-    $("stopBtn").addEventListener("click", async () => {
-      if (!confirm("确认立即停止并释放这张专属 GPU 实例吗？释放后本地盘数据将清空。")) return;
-      const r = await fetch(`/api/share/${encodeURIComponent(token)}/stop`, { method: "POST" });
-      if (r.ok) load();
-      else $("subInfo").textContent = (await r.json()).detail || "停卡失败，请稍后重试。";
+    $("copyConnBtn").addEventListener("click", async () => {
+      const txt = $("connBox").textContent;
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        $("copyStatus").textContent = "已复制到剪贴板";
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch { /* ignore */ }
+        ta.remove();
+        $("copyStatus").textContent = ok ? "已复制到剪贴板" : "自动复制受限，请手动选择上方文本";
+      }
     });
-    load();
-    setInterval(load, 5000);
+
+    $("refreshBtn").addEventListener("click", () => load(true));
+
+    const stopDlg = $("confirmStopDialog");
+    $("stopBtn").addEventListener("click", () => {
+      if ($("stopBtn").disabled) return;
+      stopDlg.showModal();
+    });
+    $("cancelStopDlg").addEventListener("click", () => stopDlg.close());
+    stopDlg.addEventListener("click", (ev) => { if (ev.target === stopDlg) stopDlg.close(); });
+    $("confirmStopDlg").addEventListener("click", async () => {
+      stopDlg.close();
+      const btn = $("stopBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = "正在停止…";
+      try {
+        const r = await fetch(`/api/share/${encodeURIComponent(token)}/stop`, { method: "POST" });
+        if (r.ok) {
+          await load(false);
+        } else {
+          let detail = `停止失败（HTTP ${r.status}），请稍后重试。`;
+          try {
+            const payload = await r.json();
+            if (payload?.detail) detail = payload.detail;
+          } catch { /* non-JSON upstream error */ }
+          $("subInfo").textContent = detail;
+        }
+      } catch {
+        $("subInfo").textContent = "网络异常，停止请求可能未送达，请刷新核对状态。";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "停止并释放实例";
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopTimers();
+      } else if (!permanentlyEnded) {
+        load(false);
+        startTimers();
+      }
+    });
+
+    load(false);
+    startTimers();
   </script>
 </body>
 </html>
