@@ -43,9 +43,10 @@ Docker 容器 colab2api（UID 1000 非 root，数据卷 ./data -> /app/data）
 | `./data/panel.sqlite3` | `600` | 账号、Worker、采样历史、集群配置与热重载断点数据库 |
 | `./data/accounts/<id>/colab-oauth.enc` | `600` | 各账号独立 Fernet 加密的 Google OAuth 凭据 |
 | `./data/new-api-channel.enc` | `600` | OpenAI 网关渠道 Bearer Key 加密文件 |
-| `./data/oauth-client.json` | `600` | Google 桌面端 OAuth 客户端配置文件 |
+| `./data/oauth-client.json` | `600` | Google 桌面端 OAuth 客户端配置文件（必填） |
+| `./data/oauth-scopes.json` | `600` | Google OAuth 权限范围 JSON 数组文件（必填，与 `oauth-client.json` 配套） |
 | `./data/cli-state/<account>/` | `700` | `google-colab-cli` 按账号隔离的会话目录 |
-| `./data/bin-cache/` | `700` | 按 CUDA 架构缓存的 `llama-server` 预编译产物（如 `sm_80`、`sm_90`） |
+| `./data/bin-cache/` | `700` | 按 CUDA 架构缓存的 `llama-server` 与 `joyomni_ops` 预编译产物（如 `sm_80`、`sm_90`、`sm_120`） |
 
 ---
 
@@ -78,15 +79,18 @@ curl -i http://127.0.0.1:38541/v1/models
 
 ---
 
-### 可选的 SSH 开发机端口
+### 可选的 SSH 开发机端口与多引擎端点
 
-需要分配 SSH 开发机时使用 `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d`，后续更新也要保留这两个文件参数。附加配置将 22100–22199 端口一一映射，默认仅绑定宿主机回环地址。需要远程连接时在 `.env` 中将 `SSH_BIND_IP` 设为可达的专用网络地址，并核对交付的 SSH 主机地址。已有自定义映射的部署无需叠加此文件。
+需要分配 SSH 开发机时使用 `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d`，后续更新也要保留这两个文件参数。附加配置将 22100–22199 端口一一映射，默认仅绑定宿主机回环地址。需要远程连接时在 `.env` 中将 `SSH_BIND_IP` 设为可达的专用网络地址（容器内保持 `COLAB_SSH_LISTEN_HOST=0.0.0.0`），并核对交付的 SSH 主机地址。已有自定义映射的部署无需叠加此文件。
 
 未在面板保存默认模型前使用 `COLAB_MODEL_ALIAS`，保存后以数据库配置为准。已启动的实例保留各自启动时的模型配置。
+
+除 OpenAI 文本对话（`/v1/chat/completions`）外，网关与面板 `/v1/*` 透传代理同时支持 Laya（`/v1/systemone`）、VoxCPM2 TTS（`/v1/audio/speech`）、SoulX-FlashHead（`/v1/avatar/prepare`、`/v1/avatar/render`）、JoyAI-Video-Edit V2V（`/v1/v2v/{target}/` 与 `/v1/v2v/{target}/ws`）以及零泄漏成员专属页（`/s/{token}`）。如需为账号配置 `socks5://` 代理，请安装可选依赖 `PySocks`（`pip install -e ".[socks]"`）。
 
 ## 四、访问鉴权与安全加固
 
 ### 1. Access Key 鉴权
+- **安全红线**：绑定非回环地址（如 `PANEL_BIND_IP=0.0.0.0`）前，**务必**替换 `.env.example` 中的占位密钥（`replace-with-strong-random-*`），切勿留空 `COLAB_PANEL_ACCESS_KEY`。
 - 浏览器访问控制面板将弹出登录页，输入 `COLAB_PANEL_ACCESS_KEY` 获取 7 天有效期的 `HttpOnly` 签名 Cookie（HTTPS 下自动启用 `Secure` 标志）。
 - 自动化脚本可通过请求头调用控制面板 API：
   ```bash
@@ -152,7 +156,7 @@ docker exec new-api wget -qO- http://colab2api:38541/health
 
 ## 六、无头服务器添加账号（两步粘贴 OAuth）
 
-服务器无需安装浏览器：
+开始前请确认 `./data/oauth-client.json` 与 `./data/oauth-scopes.json` 均已就位（权限 `600`，Docker 环境属主 UID 1000）。服务器无需安装浏览器：
 1. 在线上控制面板点击 **「+ 添加」→「生成授权链接」**。
 2. 复制链接在你本机已登录的浏览器打开，选择目标 Google 账号并点击同意。
 3. 浏览器会跳转到 `http://localhost:38542/oauth/callback?state=...&code=...`（即使提示无法连接，**地址栏依然完整保留回调 URL**）。

@@ -16,7 +16,7 @@ WORKDIR /app
 
 RUN groupadd -g 1000 colab2api && useradd -u 1000 -g 1000 -m -s /bin/bash colab2api
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 
 RUN pip install --upgrade pip && \
@@ -30,6 +30,6 @@ USER colab2api
 EXPOSE 38542 38541
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:38542/health', timeout=3)"
+  CMD python -c "import os, urllib.request; port = os.environ.get('COLAB_PANEL_PORT', '38542'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)"
 
 CMD ["python", "-m", "colab_panel"]

@@ -1867,17 +1867,18 @@ def test_multi_gpu_laya_defaults_multi_replica_script_and_burst_queue(tmp_path: 
     # 1. Per-GPU tuned defaults for Laya & LLM
     assert recommended_laya_replicas_for("T4") == 2
     assert recommended_laya_replicas_for("L4") == 3
-    assert recommended_laya_replicas_for("G4") == 3
+    assert recommended_laya_replicas_for("G4") == 6
     assert recommended_laya_replicas_for("A100") == 4
     assert recommended_laya_replicas_for("A100", vram_mib=81920) == 6
     assert recommended_laya_replicas_for("H100") == 6
 
     assert recommended_concurrency_for("T4", "laya") == 12
     assert recommended_concurrency_for("L4", "laya") == 18
-    assert recommended_concurrency_for("G4", "laya") == 18
+    assert recommended_concurrency_for("G4", "laya") == 32
     assert recommended_concurrency_for("A100", "laya") == 24
     assert recommended_concurrency_for("H100", "laya") == 32
     assert recommended_concurrency_for("L4", "llama_cpp") == 2
+    assert recommended_concurrency_for("G4", "llama_cpp") == 6
 
     # 2. Generated Laya bootstrap script compiles cleanly with VRAM-adaptive multi-replica & multi-port tunnel
     script = build_laya_bootstrap_script(
@@ -1885,7 +1886,7 @@ def test_multi_gpu_laya_defaults_multi_replica_script_and_burst_queue(tmp_path: 
         idle_minutes=10,
         keep_alive=False,
         max_concurrency=12,
-        tunnel_url="ws://192.99.35.111:38542/api/internal/worker-tunnel/w_laya1",
+        tunnel_url="ws://127.0.0.1:38542/api/internal/worker-tunnel/w_laya1",
         tunnel_token="9999999999.deadbeef",
     )
     compile(script, "<laya-multi-replica-boot>", "exec")
@@ -1941,7 +1942,7 @@ def test_exclusive_worker_leases_api_isolation_zero_leakage_and_ssh_tcp_tunnel(t
         requested_gpu="H100",
         idle_minutes=30,
         keep_alive=False,
-        tunnel_url="ws://192.99.35.111:38542/api/internal/worker-tunnel/w_ssh1",
+        tunnel_url="ws://127.0.0.1:38542/api/internal/worker-tunnel/w_ssh1",
         tunnel_token="9999999999.deadbeef",
         model_profile=ssh_profile,
     )

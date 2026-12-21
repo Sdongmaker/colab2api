@@ -17,25 +17,25 @@
 
 ## 项目简介
 
-**Colab2API** 可以将多个 Google Colab 账号下的 GPU（H100 / A100 / G4 / L4 / T4）统一纳管为高可用的 **OpenAI 兼容 API 网关**（`/v1/models`、`/v1/chat/completions`，完整支持流式 SSE），并提供开箱即用的 Web 可视化控制面板。
+**Colab2API** 可以将多个 Google Colab 账号下的 GPU（H100 / A100 / G4 / L4 / T4）统一纳管为高可用的 **多引擎 AI 算力网关** —— 完整支持 OpenAI 兼容大模型（`llama.cpp` `/v1/models`、`/v1/chat/completions` 流式 SSE）、**Laya** 决策引擎（`/v1/systemone` 与 OpenAI 适配）、**VoxCPM2** 语音克隆流式 TTS（`/v1/audio/speech`）、**SoulX-FlashHead** 实时口型渲染（`/v1/avatar/*`）、**JoyAI-Video-Edit** 实时视频换装/换背景（`/v1/v2v/*`）以及独立 **SSH GPU 开发机**，并提供开箱即用的 Web 实时控制面板。
 
-可直接无缝接入 **New API**、**One API**、**Open WebUI**、**Cherry Studio**、**Cursor** 或任意 OpenAI SDK 客户端；同时内置空闲自动释放、算力余额监控、掉卡自动驱逐与集群自动补齐机制，帮你最大化利用每一份 Colab Compute Units（CU）。
+可直接无缝接入 **New API**、**One API**、**Open WebUI**、**Cherry Studio**、**Cursor**、OBS/RTMP 直播管线或任意 OpenAI SDK 客户端；同时内置空闲自动释放、算力余额监控、批量停卡预览、掉卡自动驱逐与集群自动补齐机制，帮你最大化利用每一份 Colab Compute Units（CU）。
 
 ## 核心特性
 
-- **多账号 · 多 GPU 弹性算力池**：统一查看所有账号的 CU 余额、实时消耗速率（CU/小时）、活动实例，支持账号备注、并发一键全刷、单账号独立 HTTP/SOCKS5 代理。
-- **跨账号多卡集群编排器**：支持设定目标副本数（最高支持多卡并发池）与卡型优先级（如 `A100` → `H100`），自动跨账号均匀分配 GPU 并在掉线/回收后自动补位。
-- **自动抢卡狙击（GPU Sniper）**：针对热门 H100/A100 卡型支持自动轮询重试直至抢卡成功，支持随时秒停与 **Bark** 成功推送提醒。
-- **零依赖 RFC 6455 WebSocket 反向直连隧道**：Colab 端内置纯 Python 反向 WS 客户端，免外部公网隧道、免子进程开销，支持高并发流式 SSE 转发与实时 GPU 硬件监控（显存、利用率、温度、功耗）。
-- **负载均衡 OpenAI 兼容网关**：最少负载轮询 + EWMA 延迟感知调度、动态满载排队、自动故障切换、16 MB 大请求体支持与完整 SSE 流式输出。
-- **极速冷启动优化**：
-  - **按 CUDA 架构签名缓存二进制**（`sm_80` / `sm_90` 等）：首次编译 `llama-server` 后自动回传服务端缓存，后续同架构 GPU 1–2 秒免编译复用。
-  - **16 线程并行高速下载**（`aria2c` / HTTP Range）+ GGUF 文件头与精确字节快速校验。
-  - **长上下文推理优化**：默认启用 Flash Attention、Q8_0 KV Cache 量化，支持超大上下文窗口与 `reasoning_effort` 参数映射。
-- **无头服务器友好 · 两步粘贴 OAuth（PKCE）**：面板生成 Google 官方授权链接，在本机已登录浏览器确认后复制回调 URL 粘回面板即可完成授权，无需服务器图形界面。
-- **防误烧 CU 保护机制**：支持按账号设置空闲自动释放（默认 `10 分钟`）或「持续在线」模式；当 Colab 回收或空闲释放实例时，隧道断开即自动探测并从算力池摘除。
-- **无感热更新（Hot-Reload）**：支持 `SIGHUP` 与 API 触发优雅排空、SQLite 断点保存与原地重载，不中断已分配的 GPU 实例。
-- **安全加固**：零明文凭据落盘 —— Linux/Docker 使用 **Fernet（AES-128-CBC + HMAC-SHA256）** 加密，Windows 使用 **DPAPI** 加密；控制面板内置 Access Key 登录鉴权（`HttpOnly` Cookie / `X-Panel-Key` / `Bearer`）与防爆破限流。
+- **多账号 · 多 GPU 弹性算力池**：统一查看所有账号的 CU 余额、实时消耗速率（CU/小时）、活动实例，支持账号备注、并发一键全刷、单账号独立 HTTP/SOCKS5 代理（`pip install -e ".[socks]"`）。
+- **多引擎 GPU 工作负载**：
+  - **LLM（`llama_cpp`）**：内置 Qwen4-35B-A3B（MXFP4 / Atomic Q8_0 双分片 + Repair LoRA）、Qwen3-14B 及自定义 HuggingFace GGUF，支持 Flash Attention、KV Cache 量化、1M 上下文与 `reasoning_effort` 映射。
+  - **Laya（`laya`）**：按显存自适应多副本运行 Laya 决策引擎（`/v1/systemone` + OpenAI Chat 适配）。
+  - **TTS（`tts`）**：OpenBMB VoxCPM2 2B 多语种零样本声音克隆流式合成（`/v1/audio/speech`）。
+  - **数字人（`flashhead`）**：SoulX-FlashHead Pro/Lite 实时口型渲染（`/v1/avatar/prepare`、`/v1/avatar/render`，H100 兼容伴随 TTS）。
+  - **实时换装 V2V（`joyai`）**：H100 / G4 单卡运行 JoyAI-Video-Edit v1.1（480p/720p），内置鉴权 HTTP/WS 反向代理（`/v1/v2v/*`）与 OBS/RTMP 桥接工具（`scripts/joyai_rtmp_bridge.py`，详见 [JoyAI 直播接入指南](docs/JOYAI-LIVE-GUIDE.zh-CN.md)）。
+  - **SSH 独立开发机（`ssh-dev`）**：干净 Ubuntu + GPU + OpenSSH 反向隧道转发（配合 `docker-compose.ssh.yml` 映射端口）。
+- **独占租约与零泄漏成员交付**：支持将单张 GPU 分配为专属/共享 API Key（`sk-share-*`）或 SSH 开发机，支持有效期、续期、到期自动停卡及零泄漏 `/s/{token}` 专属状态页（不暴露 Google 账号、CU 余额或其他实例）。
+- **集群编排与自动抢卡**：声明目标副本数与卡型优先级，支持跨账号自动补位、抢卡暂停/继续/取消及 **Bark** 推送提醒。
+- **现代化实时控制台与可观测性**：内置 SSE 实时推送（`/api/events`，自动降级轮询；支持 `/preview` 与 `/classic` 视图及 `console-classic` / `console-polling` 开关）、**在线调试 Playground**、**服务质量统计**、**CU 用量走势与提醒收件箱**、**部署模板**、**带预览确认的批量停卡**，以及面板端 `/v1/*` 透传代理。
+- **直连 RFC 6455 WS 反向隧道 + 签名 CUDA 二进制缓存**：零依赖反向隧道内置 Token 自动续签（长时 `keep_alive` 不失联），支持按 CUDA SM 架构（`sm_80` / `sm_90` / `sm_120`）签名缓存预编译产物与 16 线程高速拉取权重。
+- **无头两步 OAuth（PKCE）、防误烧保护与无感热更新**：粘贴回调 OAuth、空闲自动释放（默认 `10 分钟`）或持续在线、`SIGHUP`/API 优雅排空 + SQLite 断点续接，以及 Fernet / Windows DPAPI 零明文加密凭据库。
 
 ## 系统架构
 
@@ -125,10 +125,10 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 
 ## 使用流程
 
-1. **准备 OAuth 客户端文件**：将 Google 桌面端 OAuth 凭据 `oauth-client.json` 放入数据目录（Docker 为 `./data/oauth-client.json`，Windows 为 `%LOCALAPPDATA%\Colab2API\oauth-client.json`）。
-2. **添加 Google 账号**：点击控制台左侧 **「+ 添加」** → 生成官方授权链接 → 在已登录的浏览器中确认授权 → 将跳转后的完整回调网址复制粘回面板。
-3. **启动或自动抢卡**：选择目标 GPU（`A100` / `H100` / `L4` / `T4`），设置空闲释放时间（默认 `10 分钟`），或启用 **集群编排器** 跨账号维持多卡算力池。
-4. **一键复制渠道信息**：在面板左侧复制 **上游地址**、**渠道 Key（`sk-...`）** 与 **模型名**，填入客户端或 New API 即可使用。
+1. **准备 OAuth 客户端与权限文件**：将 Google 桌面端 OAuth 凭据 `oauth-client.json` 以及权限列表 `oauth-scopes.json`（JSON 数组）一并放入数据目录（Docker 为 `./data/`，Windows 为 `%LOCALAPPDATA%\Colab2API\`）。
+2. **添加 Google 账号**：点击控制台 **「+ 添加」** → 生成官方授权链接 → 在已登录的浏览器中确认授权 → 将跳转后的完整回调网址复制粘回面板。
+3. **启动或自动抢卡**：选择目标 GPU（`H100` / `A100` / `G4` / `L4` / `T4`）与模型预设（`llama_cpp`、`laya`、`voxcpm2`、`flashhead`、`joyai`、`ssh-dev`），设置空闲释放时间（默认 `10 分钟`），或启用 **集群编排器** 跨账号维持多卡算力池。
+4. **一键复制渠道信息或在线调试**：在网关配置视图复制 **上游地址**、**渠道 Key（`sk-...`）** 与 **模型名**，也可直接在内置 **在线调试（Playground）** 发起测试。
 
 ## 接入 New API / One API / OpenAI SDK
 
@@ -158,18 +158,22 @@ curl http://127.0.0.1:38541/v1/chat/completions \
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `COLAB_PANEL_ACCESS_KEY` | *(空)* | 启用控制面板登录与 API 鉴权（`X-Panel-Key` / `Bearer`）。**公网部署必填。** |
+| `COLAB_PANEL_ROOT` | `%LOCALAPPDATA%\Colab2API` / `~/.colab2api` | 数据持久化根目录（SQLite 数据库、OAuth 文件、加密凭据、`bin-cache/`）。 |
+| `COLAB_USE_WSL` | `1` (Win) / `0` (Linux) | Windows 下是否通过 WSL 调用 `google-colab-cli`（`0` 表示使用原生 Python 封装）。 |
+| `COLAB_PANEL_ACCESS_KEY` | *(空)* | 启用控制面板登录与 API 鉴权（`X-Panel-Key` / `Bearer`）。**非回环公网部署必填。** |
 | `COLAB_PANEL_MASTER_KEY` | *(空)* | Linux/Docker 凭据加密主密钥（Fernet AES+HMAC），请务必离线备份。 |
-| `COLAB_PANEL_HOST` / `COLAB_PANEL_PORT` | `127.0.0.1` / `38542` | Web 控制面板监听地址与端口。 |
+| `COLAB_PANEL_HOST` / `COLAB_PANEL_PORT` | `127.0.0.1` / `38542` | Web 控制面板监听地址与端口（同时提供 `/v1/*` 与 `/v1/v2v/*` 透传代理）。 |
 | `COLAB_GATEWAY_HOST` / `COLAB_GATEWAY_PORT` | `127.0.0.1` / `38541` | OpenAI 兼容推理网关监听地址与端口。 |
 | `COLAB_AUTO_START_GATEWAY` | `1` (Linux) / `0` (Win) | 启动面板时是否自动拉起 OpenAI 网关。 |
-| `COLAB_GATEWAY_ADVERTISED_URL` | *(空)* | 面板左侧展示的上游网关地址（如 Docker 内网 `http://colab2api:38541`）。 |
+| `COLAB_GATEWAY_ADVERTISED_URL` | *(空)* | 面板展示的上游网关地址（如 Docker 内网 `http://colab2api:38541`）。 |
 | `COLAB_PANEL_PUBLIC_URL` | *(空)* | 面板公网可达地址（配置后自动启用直连 WS 反向隧道与 CUDA 二进制缓存）。 |
-| `COLAB_NEW_API_URL` | *(空)* | 可选，控制面板左侧快捷跳转至你的 New API / One API 后台链接。 |
-| `COLAB_MODEL_ALIAS` | `qwen4-ja-fixed` | 对外暴露的 OpenAI 模型别名。 |
-| `COLAB_BARK_URL` | *(空)* | 可选，[Bark](https://github.com/Finb/Bark) 抢卡成功推送地址。 |
+| `COLAB_NEW_API_URL` | *(空)* | 可选，控制面板快捷跳转至你的 New API / One API 后台链接。 |
+| `COLAB_MODEL_ALIAS` | `qwen4-ja-fixed` | 未在面板保存模型配置时的默认模型别名（数据库已保存配置优先）。 |
+| `COLAB_BARK_URL` | *(空)* | 可选，[Bark](https://github.com/Finb/Bark) 抢卡与用量告警推送地址。 |
 | `COLAB_GATEWAY_QUEUE_TIMEOUT` | `60` | 满载排队最长等待秒数。 |
-| `COLAB_GATEWAY_MAX_QUEUE` | `0` *(自动)* | 最大排队长度（`0` 表示动态 `max(32, total_capacity * 4)`）。 |
+| `COLAB_GATEWAY_MAX_QUEUE` | `0` *(自动)* | 最大排队长度（`0` 表示按引擎/候选池容量动态计算）。 |
+| `COLAB_SSH_LISTEN_HOST` | `127.0.0.1`（宿主机）/ `0.0.0.0`（Docker） | SSH 开发机 TCP 端口转发（`22100–22199`）监听地址。 |
+| `COLAB_TUNNEL_TOKEN_TTL_SECONDS` | `604800` *(7天)* | Worker 反向隧道令牌有效期（在线节点会自动无感续签）。 |
 | `COLAB_OAUTH_REDIRECT_URI` | `http://localhost:38542/oauth/callback` | Google 桌面端 OAuth 两步粘贴流程回调地址。 |
 
 ## 项目结构
@@ -177,38 +181,63 @@ curl http://127.0.0.1:38541/v1/chat/completions \
 ```text
 colab2api/
 ├── src/colab_panel/
-│   ├── app.py              # FastAPI Web 控制面板后端、鉴权、内部 WS 与缓存接口
-│   ├── gateway.py          # 多账号多 GPU OpenAI 兼容并发网关（负载均衡 + 排队 + SSE）
-│   ├── cluster.py          # 跨账号多 GPU 集群编排器
-│   ├── runtime.py          # 异步 GPU Worker 状态机、自动抢卡与热更新断点管理
-│   ├── worker_tunnel.py    # 零子进程直连 WebSocket 反向隧道中心
-│   ├── notebook.py         # Colab 远端引导脚本、空闲保护、llama.cpp 与 WS 客户端
-│   ├── bin_cache.py        # 按 CUDA 架构签名的 llama-server 二进制缓存管理
-│   ├── colab_api.py        # Google Colab 算力余额、可选卡型与活动实例接口
-│   ├── oauth.py            # 两步粘贴 PKCE OAuth 授权流程
-│   ├── storage.py          # 跨平台加密凭据库（Fernet / Windows DPAPI）
-│   ├── db.py               # SQLite 持久化（账号、Worker、采样历史、断点状态）
-│   ├── notify.py           # Bark 抢卡推送通知
-│   ├── tunnel.py           # 可选 Cloudflare / localhost.run 临时公网隧道兜底
-│   └── static/             # 零构建轻量级前端（HTML / CSS / JS）
-├── tests/
-│   └── test_panel.py       # 单元与集成测试套件
+│   ├── app.py                # FastAPI Web 控制面板后端、鉴权、内部 WS、缓存与 /v1/* 透传代理
+│   ├── gateway.py            # 多账号多 GPU OpenAI/Laya/TTS/Avatar 并发推理网关
+│   ├── gateway_ui.py         # 模型可用性投影、服务质量聚合与在线调试 Playground
+│   ├── v2v_proxy.py          # JoyAI-Video-Edit 鉴权 HTTP & WebSocket 反向代理
+│   ├── cluster.py            # 跨账号多 GPU 集群编排器
+│   ├── runtime.py            # 异步 GPU Worker 状态机、自动抢卡与热更新断点管理
+│   ├── worker_tunnel.py      # 零子进程直连 WS 反向隧道中心、RPC 与 SSH/V2V TCP 转发
+│   ├── operations.py         # 批量停卡范围预览、一次性确认执行与租约续期
+│   ├── workflows.py          # 部署模板、实例备注/置顶与幂等部署防重
+│   ├── insights.py           # 按需 CU 采样、消耗时间线与告警收件箱
+│   ├── live.py               # 有界 SSE 实时状态事件流（/api/events）
+│   ├── model_config.py       # 持久化模型配置与 12 套内置多引擎预设
+│   ├── notebook.py           # 多引擎远端引导总入口及策略/静默心跳脚本生成
+│   ├── notebook_common.py    # 通用空闲保护 IdleRelease、直连 WS 代理与硬件监控脚本
+│   ├── notebook_llama_cpp.py # llama.cpp 源码编译/缓存/下载/推理引导脚本
+│   ├── notebook_laya.py      # Laya 自适应多副本决策引擎引导脚本
+│   ├── notebook_tts.py       # OpenBMB VoxCPM2 流式语音克隆 TTS 引导脚本
+│   ├── notebook_flashhead.py # SoulX-FlashHead 实时口型渲染引导脚本
+│   ├── notebook_joyai.py     # JoyAI-Video-Edit v1.1 实时换装 V2V 引导脚本（H100/G4）
+│   ├── notebook_ssh.py       # 独立隔离 OpenSSH GPU 开发机引导脚本
+│   ├── bin_cache.py          # 按 CUDA 架构签名的预编译二进制缓存（llama-server / joyomni_ops）
+│   ├── colab_api.py          # Google Colab 算力余额、可选卡型与活动实例接口
+│   ├── oauth.py              # 两步粘贴 PKCE OAuth 授权流程
+│   ├── storage.py            # 跨平台加密凭据库（Fernet / Windows DPAPI）
+│   ├── db.py                 # SQLite 持久化（账号、Worker、租约、采样、配置）
+│   ├── notify.py             # Bark 推送通知客户端
+│   ├── tunnel.py             # 可选 Cloudflare / localhost.run 临时公网隧道兜底
+│   ├── cli_wrapper.py        # Linux 原生按账号隔离的 google-colab-cli 封装
+│   ├── keyring_backend.py    # 面向 google-colab-cli 的 Fernet 凭据后端
+│   └── static/               # 零构建轻量级前端（控制台视图与 /s/{token} 专属交付页）
+├── scripts/
+│   └── joyai_rtmp_bridge.py  # JoyAI OBS / RTMP / 摄像头实时推流与音画同步桥接脚本
+├── tests/                    # Pytest 单元与回归测试套件（11 个测试文件）+ Playwright browser_regression.py
 ├── docs/
-│   ├── DEPLOYMENT.md       # 线上部署与运维文档（English）
-│   └── DEPLOYMENT.zh-CN.md # 线上部署与运维文档（简体中文）
+│   ├── DEPLOYMENT.md         # 线上部署与运维文档（English）
+│   ├── DEPLOYMENT.zh-CN.md   # 线上部署与运维文档（简体中文）
+│   ├── JOYAI-LIVE-GUIDE.zh-CN.md # JoyAI 实时换装直播与 RTMP 桥接指南
+│   ├── REPAIR-PLAN.zh-CN.md  # 安全与性能加固验收方案
+│   └── UX-IMPLEMENTATION-PLAN.zh-CN.md # 控制台 UX 架构与实施计划
 ├── Dockerfile
 ├── docker-compose.yml
+├── docker-compose.ssh.yml    # 可选 SSH 开发机端口映射叠加配置（22100-22199）
+├── start-panel.ps1
 └── pyproject.toml
 ```
 
 ## 开发与测试
 
 ```bash
-# 代码规范检查
-ruff check src tests
+# 代码规范检查（覆盖 src、tests、scripts）
+ruff check src tests scripts
 
-# 运行完整测试套件
+# 运行隔离的完整 pytest 测试套件（不触碰真实 data/ 目录）
 pytest -v
+
+# 运行隔离的 Playwright 无头浏览器回归测试
+python -m tests.browser_regression --channel chrome
 ```
 
 ## 免责声明与安全提示

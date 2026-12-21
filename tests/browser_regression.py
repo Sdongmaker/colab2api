@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
+import json
 import math
 import socket
 import subprocess
@@ -143,31 +145,89 @@ def main():
 
     errors = []
     with fixture() as (url, svc), sync_playwright() as playwright:
+        origin = url.rsplit("/", 1)[0]
         browser = playwright.chromium.launch(channel=args.channel, headless=True)
-        page = browser.new_page(viewport={"width": 1440, "height": 1000}, locale="zh-CN", reduced_motion="reduce")
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 1000},
+            locale="zh-CN",
+            reduced_motion="reduce",
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+        page = context.new_page()
         page.set_default_timeout(5000)
-        page.on("pageerror", lambda err: errors.append(str(err)))
         expired = False
+        expected_404 = False
+        aborted_sse = False
+
+        page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+
+        def check_console(msg):
+            if msg.type != "error":
+                return
+            if expired and "401" in msg.text:
+                return
+            if expected_404 and "404" in msg.text:
+                return
+            if aborted_sse and "ERR_FAILED" in msg.text:
+                return
+            errors.append(f"console.error: {msg.text}")
+
+        page.on("console", check_console)
 
         def check_response(res):
             if expired and res.status == 401 and "/api/" in res.url:
                 return  # Expected after deliberately removing this test session.
+            if expected_404 and res.status == 404 and "/api/share/" in res.url:
+                return  # Expected when verifying revoked share link stops polling.
             if res.status >= 400 and any(p in res.url for p in ("/static/", "/api/")):
                 errors.append(f"{res.status} {res.url}")
 
         page.on("response", check_response)
-        dialogs = []
 
-        def dialog(d):
-            dialogs.append(d.message)
-            if d.type == "prompt":
-                d.accept("轻量分类")
-            elif "启动 GPU" in d.message:
-                d.dismiss()
+        def unexpected_dialog(d):
+            errors.append(f"unexpected native {d.type} dialog: {d.message}")
+            d.dismiss()
+
+        page.on("dialog", unexpected_dialog)
+
+        def panel_dialog():
+            return page.locator("dialog.panel-dialog[open]")
+
+        def confirm_panel_dialog(button_text: str | None = None, *, expect_substrings: tuple[str, ...] = ()):
+            dlg = panel_dialog()
+            expect(dlg).to_be_visible()
+            for sub in expect_substrings:
+                expect(dlg).to_contain_text(sub)
+            if button_text:
+                dlg.locator("footer button").filter(has_text=button_text).click()
             else:
-                d.accept()
+                dlg.locator("footer .btn-primary, footer .btn-danger").first.click()
+            expect(dlg).to_have_count(0)
 
-        page.on("dialog", dialog)
+        def prompt_panel_dialog(value: str, button_text: str = "保存模板"):
+            dlg = panel_dialog()
+            expect(dlg).to_be_visible()
+            dlg.locator("input.panel-prompt-input").fill(value)
+            dlg.locator("footer button[type='submit']").filter(has_text=button_text).click()
+            expect(dlg).to_have_count(0)
+
+        def assert_touch_targets(label: str, selector: str):
+            failures = page.evaluate(
+                """sel => Array.from(document.querySelectorAll(sel))
+                    .filter(el => {
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                    })
+                    .map(el => {
+                        const r = el.getBoundingClientRect();
+                        return { text: (el.textContent || '').trim().slice(0, 24), id: el.id, h: r.height };
+                    })
+                    .filter(item => item.h < 43.5)""",
+                selector,
+            )
+            if failures:
+                errors.append(f"{label} ({selector}) touch targets < 44px: {failures}")
 
         def capture(label: str):
             page.evaluate("window.scrollTo(0,0)")
@@ -192,6 +252,32 @@ def main():
             expect(page.locator("#liveStatus")).to_contain_text("实时连接")
             page.locator("#toast").wait_for(state="hidden")
             capture("home-1440")
+
+            # Verify dark-mode .btn-pool.is-on vs off visual distinction on ready vs out-of-pool cards.
+            page.locator("#theme").select_option("dark")
+            pool_styles = page.evaluate(
+                """() => {
+                    const onBtn = document.querySelector('#workersContainer .btn-pool.is-on');
+                    const offBtn = document.querySelector('#workersContainer .btn-pool:not(.is-on)');
+                    if (!onBtn || !offBtn) return null;
+                    const sOn = getComputedStyle(onBtn);
+                    const sOff = getComputedStyle(offBtn);
+                    return {
+                        on: [sOn.backgroundColor, sOn.color, sOn.borderColor],
+                        off: [sOff.backgroundColor, sOff.color, sOff.borderColor],
+                    };
+                }"""
+            )
+            assert pool_styles is not None, "Expected both .btn-pool.is-on and .btn-pool:not(.is-on)"
+            assert pool_styles["on"] != pool_styles["off"], f"Dark-mode pool toggles indistinguishable: {pool_styles}"
+            page.locator("#theme").select_option("light")
+
+            # Verify Escape closes #leaseModal.
+            page.locator('#workersContainer [data-worker-id="demo_ready"] [data-act="lease"]').click()
+            expect(page.locator("#leaseModal")).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.locator("#leaseModal")).not_to_be_visible()
+
             page.locator("#historyToggle").click()
             expect(cards).to_have_count(26)
             page.locator("#historyToggle").click()
@@ -209,12 +295,15 @@ def main():
             expect(page.locator("#logDrawer")).not_to_be_visible()
             page.locator("#clearFilters").click()
             expect(cards).to_have_count(2)
+
             navigate("workflows")
             center = page.locator("#workflows")
             expect(center).to_contain_text("191")
             center.get_by_text("暂停", exact=True).click()
+            confirm_panel_dialog("暂停任务", expect_substrings=("demo_hunt",))
             expect(center.locator(".wf-status").first).to_have_text("已暂停")
             center.get_by_text("继续", exact=True).click()
+            confirm_panel_dialog("继续抢卡", expect_substrings=("demo_hunt",))
             expect(center).to_contain_text("192")
             center.locator(".wf-manage summary").click()
             center.locator(".wf-manage select").select_option("demo_ready")
@@ -223,25 +312,57 @@ def main():
             expect(center.locator(".wf-manage select")).to_contain_text("分类服务")
             center.get_by_text("置顶", exact=True).click()
             expect(center.get_by_text("取消置顶")).to_be_visible()
+
             navigate("accounts")
-            for label in ["演示账号 02", "演示账号 01"]:
-                page.locator(".account-name").filter(has_text=label).click()
-                expect(page.locator("#currentAccountTitle")).to_have_text(label)
+            # Verify Escape closes #oauthModal.
+            page.locator("#openAddAccountBtn").click()
+            expect(page.locator("#oauthModal")).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.locator("#oauthModal")).not_to_be_visible()
+
+            # Verify keyboard selection on li.account-item (Enter & Space).
+            acc2 = page.locator("li.account-item").filter(has_text="演示账号 02")
+            acc2.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#currentAccountTitle")).to_have_text("演示账号 02")
+            acc1 = page.locator("li.account-item").filter(has_text="演示账号 01")
+            acc1.focus()
+            page.keyboard.press("Space")
+            expect(page.locator("#currentAccountTitle")).to_have_text("演示账号 01")
+
             page.locator("#gpuPills button").filter(has_text="T4").click()
             templates = page.locator("#templates")
             picker = templates.get_by_label("选择部署模板")
             picker.select_option("preset:laya-vega-top")
             expect(page.locator("#maxConcInput")).to_have_value("12")
             templates.get_by_text("保存模板").click()
+            prompt_panel_dialog("轻量分类", button_text="保存模板")
             expect(picker).to_have_value("saved:轻量分类")
             page.locator("#maxConcInput").evaluate("el => el.value='2'")
             picker.select_option("")
             picker.select_option("saved:轻量分类")
             expect(page.locator("#maxConcInput")).to_have_value("12")
             page.locator("#launchWorkerBtn").click()
-            assert any("T4" in msg and "12" in msg and "演示账号" in msg for msg in dialogs), dialogs
+            confirm_panel_dialog("取消", expect_substrings=("T4", "12", "演示账号"))
             assert len(svc.db.list_workers()) == 26
             page.locator("#toast").wait_for(state="hidden")
+
+            # Verify Usage view single-point chart, unread badge, and mark-all-read flow.
+            svc.db.set_setting(
+                "usage_inbox",
+                json.dumps(
+                    [{"at": int(time.time()), "key": "low-primary", "text": "演示账号 01 余额偏低", "read": False}],
+                    ensure_ascii=False,
+                ),
+            )
+            navigate("usage")
+            expect(page.locator("#cuChart svg")).to_be_visible()
+            expect(page.locator("#usageUnreadBadge")).to_be_visible()
+            expect(page.locator("#usageUnreadBadge")).to_have_text("1")
+            page.locator("#usageRead").click()
+            expect(page.locator("#usageUnreadBadge")).to_be_hidden()
+            expect(page.locator("#usageRead")).to_be_disabled()
+
             for width in [1440, 768, 390, 320]:
                 page.set_viewport_size({"width": width, "height": 900})
                 for key in ("accounts", "workflows", "home"):
@@ -249,6 +370,12 @@ def main():
                     capture(f"{key}-{width}")
                 expect(cards).to_have_count(2)
                 expect(cards.first).to_contain_text("分类服务")
+                if width in (768, 390):
+                    navigate("accounts")
+                    assert_touch_targets(f"accounts-{width}", ".tab-btn")
+                    navigate("gateway")
+                    assert_touch_targets(f"gateway-{width}", ".seg-btn")
+                    navigate("home")
                 if width == 390:
                     page.locator("#theme").select_option("dark")
                     capture("home-dark-390")
@@ -259,26 +386,94 @@ def main():
             if args.latency > 0:
                 page.set_viewport_size({"width": 1440, "height": 900})
                 measure_latency(page, svc, args.latency, output)
+
+            page.set_viewport_size({"width": 1440, "height": 900})
             navigate("accounts")
             picker.select_option("")
             picker.select_option("saved:轻量分类")
             requests = []
             page.on("request", lambda req: requests.append(req) if req.url.endswith("/hunt") else None)
+            page.locator("#huntWorkerBtn").evaluate("btn => {btn.click(); btn.click();}")
             with page.expect_response("**/api/accounts/primary/hunt") as response:
-                page.locator("#huntWorkerBtn").evaluate("btn => {btn.click(); btn.click();}")
+                confirm_panel_dialog("开始抢卡", expect_substrings=("T4", "12"))
             assert response.value.ok, response.value.text()
             expect(page.locator("#huntWorkerBtn")).to_be_enabled()
             assert len(requests) == 1 and requests[0].headers.get("x-deployment-id")
             assert len(svc.db.list_workers()) == 27
+
             # Drop a connection, observe the immediate polling fallback and a new live subscription.
+            aborted_sse = True
             page.route("**/api/events", lambda route: route.abort(), times=1)
             with page.expect_response("**/api/workers?log_workers=*") as fallback:
                 page.reload()
             assert fallback.value.ok
             expect(page.locator("#liveStatus")).to_contain_text("实时连接")
+            aborted_sse = False
             navigate("accounts")
             picker.select_option("last")
             expect(page.locator("#maxConcInput")).to_have_value("12")
+
+            # Verify /s/{token} standalone share page: Chinese phase, copy button, zero leakage, and 404 stops polling.
+            share_token = "share-demo-token-0123456789abcdef"
+            svc.db.create_lease(
+                lease_id="lease_share_demo",
+                worker_id="demo_ready",
+                assignee_name="测试成员",
+                lease_type="api",
+                exclusive=False,
+                api_key_prefix="sk-share-demo...",
+                view_token_hash=hashlib.sha256(share_token.encode()).hexdigest(),
+                expires_at=int(time.time()) + 7200,
+                allow_stop=False,
+            )
+            share_page = context.new_page()
+            share_page.set_default_timeout(5000)
+            share_page.on("pageerror", lambda err: errors.append(f"share pageerror: {err}"))
+            share_page.on("console", check_console)
+            share_page.on("response", check_response)
+            try:
+                share_page.goto(f"{origin}/s/{share_token}")
+                expect(share_page.locator("#phasePill")).to_have_text("在线就绪")
+                expect(share_page.locator("#connBox")).to_contain_text("/v1")
+                expect(share_page.locator("#copyConnBtn")).to_be_visible()
+                share_page.locator("#copyConnBtn").click()
+                expect(share_page.locator("#copyStatus")).to_contain_text("已复制")
+                share_body = share_page.locator("body").inner_text()
+                assert "演示账号" not in share_body and "primary" not in share_body
+                # Revoke lease and confirm HTTP 404 marks page expired and halts polling.
+                svc.db.revoke_lease("lease_share_demo")
+                expected_404 = True
+                share_fetches = []
+                share_page.on(
+                    "request",
+                    lambda req: share_fetches.append(req.url) if "/api/share/" in req.url else None,
+                )
+                share_page.reload()
+                expect(share_page.locator("#phasePill")).to_have_text("已失效")
+                expect(share_page.locator("#subInfo")).to_contain_text("已停止自动刷新")
+                poll_state = share_page.evaluate("() => ({ ended: permanentlyEnded, timer: pollTimer })")
+                assert poll_state["ended"] is True and poll_state["timer"] is None, poll_state
+                assert len(share_fetches) == 1, share_fetches
+            finally:
+                expected_404 = False
+                share_page.close()
+
+            # Verify Playground 401 redirect opens #authGate cleanly.
+            navigate("playground")
+            expect(page.locator('[data-pg="model"]')).to_be_visible()
+            expect(page.locator('[data-pg="coverage"]')).not_to_be_empty()
+            expired = True
+            page.context.clear_cookies()
+            page.locator('[data-pg="refresh"]').click()
+            expect(page.locator("#authGate")).to_be_visible()
+            expect(page.locator("#authError")).to_contain_text("过期")
+            expired = False
+            page.locator("#authKeyInput").fill("local-fixture")
+            page.locator("#authSubmitBtn").click()
+            expect(page.locator("#liveStatus")).to_contain_text("实时连接")
+
+            # Verify general session expiry clears state and logout clears all views.
+            navigate("accounts")
             expired = True
             page.context.clear_cookies()
             page.locator("#refreshBtn").click()
@@ -295,14 +490,18 @@ def main():
             expect(page.locator("#workflows")).to_be_empty()
             expect(page.locator("#logText")).to_be_empty()
             assert not errors, errors
-            print("Passed login, account changes, dashboard, filtering, stop preview, history, logs, pause/resume, "
-                  "pin/rename, templates, confirmation, double submission, reconnect, expiry, themes, logout "
-                  "and viewport checks.")
+            print(
+                "Passed login, account changes, keyboard a11y, modals Escape, dark-mode contrast, dashboard, "
+                "filtering, stop preview, history, logs, pause/resume, pin/rename, templates, confirmation, "
+                "double submission, usage chart/badge, share page, playground 401, reconnect, expiry, themes, "
+                "logout and viewport/touch-target checks."
+            )
         except Exception:
             page.screenshot(path=output / "failure.png", full_page=True)
             print("Browser errors:", errors, flush=True)
             raise
         finally:
+            context.close()
             browser.close()
 
 

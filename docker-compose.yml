@@ -22,10 +22,14 @@ services:
       - COLAB_MODEL_ALIAS=${COLAB_MODEL_ALIAS:-qwen4-ja-fixed}
       - COLAB_BARK_URL=${COLAB_BARK_URL:-}
       - COLAB_OAUTH_REDIRECT_URI=${COLAB_OAUTH_REDIRECT_URI:-http://localhost:38542/oauth/callback}
+      - COLAB_GATEWAY_QUEUE_TIMEOUT=${COLAB_GATEWAY_QUEUE_TIMEOUT:-60}
+      - COLAB_GATEWAY_MAX_QUEUE=${COLAB_GATEWAY_MAX_QUEUE:-0}
+      - COLAB_SSH_LISTEN_HOST=${COLAB_SSH_LISTEN_HOST:-0.0.0.0}
     volumes:
       - ./data:/app/data
       - ./src:/app/src:ro
     ports:
+      # SECURITY: Replace placeholder COLAB_PANEL_ACCESS_KEY & COLAB_PANEL_MASTER_KEY in .env before exposing 0.0.0.0!
       # Web control panel (protected by COLAB_PANEL_ACCESS_KEY; bind 127.0.0.1 when behind HTTPS reverse proxy)
       - "${PANEL_BIND_IP:-0.0.0.0}:38542:38542"
       # OpenAI-compatible inference gateway (default loopback-only; use Docker internal network for New API / One API)

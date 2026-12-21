@@ -43,9 +43,10 @@ Docker Container: colab2api (non-root UID 1000, volume ./data -> /app/data)
 | `./data/panel.sqlite3` | `600` | Accounts, workers, CU samples, cluster config & checkpoints |
 | `./data/accounts/<id>/colab-oauth.enc` | `600` | Per-account Fernet-encrypted Google OAuth credentials |
 | `./data/new-api-channel.enc` | `600` | Encrypted OpenAI gateway Bearer key |
-| `./data/oauth-client.json` | `600` | Google Desktop OAuth client config |
+| `./data/oauth-client.json` | `600` | Google Desktop OAuth client config (required) |
+| `./data/oauth-scopes.json` | `600` | Google OAuth scopes list JSON array (required alongside `oauth-client.json`) |
 | `./data/cli-state/<account>/` | `700` | Per-account isolated `google-colab-cli` session state |
-| `./data/bin-cache/` | `700` | Signed pre-compiled `llama-server` tarballs per CUDA SM arch |
+| `./data/bin-cache/` | `700` | Signed pre-compiled `llama-server` & `joyomni_ops` tarballs per CUDA SM arch |
 
 ---
 
@@ -78,15 +79,18 @@ curl -i http://127.0.0.1:38541/v1/models
 
 ---
 
-### Optional SSH lease ports
+### Optional SSH lease ports & Multi-Engine Endpoints
 
-For SSH workers, run `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d` and keep both file arguments for subsequent updates. The overlay maps ports 22100–22199 one to one, bound only to loopback by default. For remote clients set `SSH_BIND_IP` in `.env` to a reachable private interface and verify the hostname in the generated SSH command. Skip the overlay if these ports are already mapped.
+For SSH workers, run `docker compose -f docker-compose.yml -f docker-compose.ssh.yml up -d` and keep both file arguments for subsequent updates. The overlay maps ports 22100–22199 one to one, bound only to loopback by default. For remote clients set `SSH_BIND_IP` in `.env` to a reachable private interface (keeping `COLAB_SSH_LISTEN_HOST=0.0.0.0` inside Docker) and verify the hostname in the generated SSH command. Skip the overlay if these ports are already mapped.
 
 `COLAB_MODEL_ALIAS` supplies the initial model alias. A model profile saved in the panel takes precedence. Running workers keep their original profile.
+
+In addition to OpenAI LLM chat (`/v1/chat/completions`), the gateway and panel `/v1/*` proxy support Laya (`/v1/systemone`), VoxCPM2 TTS (`/v1/audio/speech`), SoulX-FlashHead (`/v1/avatar/prepare`, `/v1/avatar/render`), JoyAI-Video-Edit V2V (`/v1/v2v/{target}/` & `/v1/v2v/{target}/ws`), and zero-leakage member share pages (`/s/{token}`). If using per-account `socks5://` proxies, install optional `PySocks` (`pip install -e ".[socks]"`).
 
 ## 4. Security Hardening
 
 ### Access Key Auth
+- **Never** leave `.env.example` placeholder values (`replace-with-strong-random-*`) or an empty `COLAB_PANEL_ACCESS_KEY` when binding non-loopback (`PANEL_BIND_IP=0.0.0.0`).
 - Opening the Web Panel prompts for `COLAB_PANEL_ACCESS_KEY` and sets a 7-day `HttpOnly` signed cookie (`Secure` flag automatically enabled behind HTTPS).
 - Scripts / AI agents can pass either header:
   ```bash
@@ -151,7 +155,7 @@ docker exec new-api wget -qO- http://colab2api:38541/health
 
 ## 6. Headless Account Onboarding (Two-Step OAuth)
 
-No browser is needed on the server:
+Before onboarding, make sure both `./data/oauth-client.json` and `./data/oauth-scopes.json` exist (mode `600`, owned by UID 1000 in Docker). No browser is needed on the server:
 1. Click **"+ 添加" (Add)** → **Generate Auth URL** in the Web Panel.
 2. Open the URL in your local browser, select the Google account, and approve access.
 3. Your browser redirects to `http://localhost:38542/oauth/callback?state=...&code=...` (even if localhost is unreachable, the full URL stays intact in your address bar).
