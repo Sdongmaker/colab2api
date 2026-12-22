@@ -698,7 +698,7 @@
     <div class="brand">
       <div class="brand-logo">JV</div>
       <div>
-        <div class="brand-title">JoyAI 实时视频编辑 Pro</div>
+        <div class="brand-title">JoyAI 实时视频编辑 Pro <span style="font-size:11px;font-weight:500;color:var(--text-2);margin-left:4px;">v2.3</span></div>
         <div class="brand-sub">流式角色替换 · 换装 · 换背景 · 风格迁移</div>
       </div>
     </div>
@@ -918,6 +918,7 @@
 
   <script>
     (() => {
+      const STUDIO_VERSION = "2.3";
       const V2V_PREFIX = "__V2V_PREFIX__";
       const WS_URL_TEMPLATE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}__V2V_PREFIX__/ws`;
       const TOKEN_QS = new URLSearchParams(location.search).get("token") || "";
@@ -1065,6 +1066,27 @@
 
       function isSafeImageDataUrl(url) {
         return typeof url === "string" && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(url);
+      }
+
+      function compressDataUrl(dataUrl, maxSide = 512, quality = 0.8) {
+        if (!isSafeImageDataUrl(dataUrl)) return Promise.resolve("");
+        return new Promise((resolve) => {
+          const im = new Image();
+          im.onload = () => {
+            try {
+              const scale = Math.min(1, maxSide / Math.max(im.width || 1, im.height || 1));
+              const c = document.createElement("canvas");
+              c.width = Math.max(64, Math.round((im.width || maxSide) * scale));
+              c.height = Math.max(64, Math.round((im.height || maxSide) * scale));
+              c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+              resolve(c.toDataURL("image/jpeg", quality));
+            } catch {
+              resolve(dataUrl);
+            }
+          };
+          im.onerror = () => resolve(dataUrl);
+          im.src = dataUrl;
+        });
       }
 
       function syncStageAspectRatio(w, h) {
@@ -1248,13 +1270,13 @@
           showToast("图片解析失败，请更换有效的 PNG / JPG / WebP 文件");
           return;
         }
-        const maxSide = 768;
+        const maxSide = 512;
         const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
         const c = document.createElement("canvas");
         c.width = Math.max(64, Math.round(img.width * scale));
         c.height = Math.max(64, Math.round(img.height * scale));
         c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL("image/jpeg", 0.85);
+        const dataUrl = c.toDataURL("image/jpeg", 0.8);
 
         const id = "ref_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
         const cleanName = (file.name || "粘贴参考图").replace(/\.[^.]+$/, "").slice(0, 14);
@@ -1302,8 +1324,16 @@
           delBtn.textContent = "×";
           div.append(img, label, delBtn);
 
-          const selectItem = () => {
-            setRefImage(item.dataUrl, labelText, item.id);
+          const selectItem = async () => {
+            let finalUrl = item.dataUrl;
+            if (typeof finalUrl === "string" && finalUrl.length > 90000) {
+              finalUrl = await compressDataUrl(finalUrl, 512, 0.8);
+              if (finalUrl && finalUrl.length < item.dataUrl.length) {
+                item.dataUrl = finalUrl;
+                await dbPut(item);
+              }
+            }
+            setRefImage(finalUrl, labelText, item.id);
             if (isStreaming && $("autoApplyPreset").checked) {
               applyLiveChange(`已热切换参考图「${labelText}」`);
             } else {
@@ -1597,11 +1627,13 @@
       }
 
       function sendStartNow() {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return 0;
         activeSessionId = newSessionId();
         pendingMeta = null;
         seq = 0;
-        ws.send(JSON.stringify(makeStartPayload(activeSessionId)));
+        const raw = JSON.stringify(makeStartPayload(activeSessionId));
+        ws.send(raw);
+        return raw.length;
       }
 
       function applyLiveChange(toastText = "已发送热切换指令…") {
@@ -1688,10 +1720,16 @@
           return;
         }
 
+        // Ensure any cached/oversized ref_image from IndexedDB is compact (<= ~60KB) before WS handshake
+        if (refDataUrl && refDataUrl.length > 90000) {
+          refDataUrl = await compressDataUrl(refDataUrl, 512, 0.8);
+        }
+
         recvFrames = 0;
         fpsWindow = [];
         rttSamples = [];
         let hadWsError = false;
+        let receivedSessionTimeout = false;
         const socket = new WebSocket(WS_URL);
         ws = socket;
         socket.binaryType = "arraybuffer";
@@ -1720,11 +1758,21 @@
             }
             if (msg.type === "session_granted") {
               if (startTimeoutTimer) { clearTimeout(startTimeoutTimer); startTimeoutTimer = null; }
-              sendStartNow();
-              setOutputOverlay(true, "⚡", "GPU 已授权，正在初始化编辑上下文…", "约 0.5–1.5 秒输出首帧");
+              try {
+                const sentBytes = sendStartNow();
+                const kb = (sentBytes / 1024).toFixed(1);
+                setOutputOverlay(true, "⚡", "GPU 已授权，正在初始化编辑上下文…", `已发送启动指令（${kb} KB），约 0.5–1.5 秒输出首帧`);
+              } catch (sendErr) {
+                hadWsError = true;
+                const msgErr = "发送启动指令失败：" + (sendErr?.message || String(sendErr));
+                setOutputOverlay(true, "❌", "启动失败", msgErr);
+                showToast(msgErr);
+                stopStreaming(true);
+                return;
+              }
               startTimeoutTimer = setTimeout(() => {
                 if (ws !== socket || !isStarting) return;
-                sendStartNow();
+                try { sendStartNow(); } catch {}
               }, 5000);
               return;
             }
@@ -1769,9 +1817,10 @@
             }
             if (msg.type === "session_timeout") {
               hadWsError = true;
-              const tmMsg = "会话空闲超时（10秒内未收到首帧），正在提示重连，请点击「开始实时编辑」重试。";
+              receivedSessionTimeout = true;
+              const tmMsg = "会话握手超时（10 秒内未收到启动确认），请检查网络后重新点击「开始实时编辑」。";
               showToast(tmMsg);
-              setOutputOverlay(true, "⏱️", "会话空闲超时", tmMsg);
+              setOutputOverlay(true, "⏱️", "会话握手超时", tmMsg);
               stopStreaming(true);
               return;
             }
@@ -1827,6 +1876,10 @@
 
         socket.onclose = (ev) => {
           if (ws !== socket) return;
+          if (receivedSessionTimeout) {
+            stopStreaming(true);
+            return;
+          }
           const abnormal = hadWsError || isStarting || (ev.code && ev.code !== 1000 && ev.code !== 1005);
           if (abnormal) {
             const authHint = ev.code === 4401 || ev.code === 1008
@@ -1976,6 +2029,9 @@
           const keepTxt = d.keep_alive ? "常驻在线" : (d.remaining_seconds != null ? `余 ${Math.ceil(d.remaining_seconds / 60)}分` : "在线");
           $("gpuDot").className = d.ready ? "dot ok" : "dot warn";
           $("gpuText").textContent = `${gpuShort}${vramTxt ? " · " + vramTxt : ""} · ${keepTxt}`;
+          if (d.studio_version && d.studio_version !== STUDIO_VERSION) {
+            showToast(`检测到工作室已升级到 v${d.studio_version}，请按 Ctrl+F5 强制刷新页面`);
+          }
           if (d.width && d.height && !isStreaming) {
             targetWidth = Number(d.width);
             targetHeight = Number(d.height);

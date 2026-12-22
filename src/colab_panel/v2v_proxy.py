@@ -6,10 +6,12 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import struct
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -414,10 +416,13 @@ def install(app: FastAPI, svc: PanelServices) -> None:
 
         await websocket.accept()
         write_lock = asyncio.Lock()
+        started_at = time.monotonic()
         close_code = 1000
         close_reason = ""
         client_frames = 0
+        client_bytes = 0
         upstream_frames = 0
+        last_upstream_type = ""
 
         async def _send_upstream(opcode: int, data: bytes) -> None:
             async with write_lock:
@@ -425,7 +430,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 await writer.drain()
 
         async def _client_to_upstream() -> None:
-            nonlocal close_code, close_reason, client_frames
+            nonlocal close_code, close_reason, client_frames, client_bytes
             try:
                 while True:
                     msg = await websocket.receive()
@@ -440,6 +445,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                             break
                         await _send_upstream(0x01, raw)
                         client_frames += 1
+                        client_bytes += len(raw)
                     elif msg.get("bytes") is not None:
                         raw = msg["bytes"]
                         if len(raw) > MAX_V2V_WS_MESSAGE_BYTES:
@@ -448,6 +454,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                             break
                         await _send_upstream(0x02, raw)
                         client_frames += 1
+                        client_bytes += len(raw)
             except WebSocketDisconnect:
                 pass
             except Exception as exc:
@@ -461,12 +468,20 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                     pass
 
         async def _upstream_to_client() -> None:
-            nonlocal close_code, close_reason, upstream_frames
+            nonlocal close_code, close_reason, upstream_frames, last_upstream_type
             try:
                 while True:
                     opcode, payload = await _read_ws_server_frame(reader)
                     if opcode == 0x01:
-                        await websocket.send_text(payload.decode("utf-8", errors="replace"))
+                        text_msg = payload.decode("utf-8", errors="replace")
+                        if text_msg.startswith("{"):
+                            try:
+                                parsed = json.loads(text_msg)
+                                if isinstance(parsed, dict) and isinstance(parsed.get("type"), str):
+                                    last_upstream_type = parsed["type"]
+                            except Exception:
+                                pass
+                        await websocket.send_text(text_msg)
                         upstream_frames += 1
                     elif opcode == 0x02:
                         await websocket.send_bytes(payload)
@@ -486,9 +501,21 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 close_reason = str(exc)[:120]
                 logger.warning("V2V WS upstream frame limit (%s): %s", worker_id, exc)
             except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
-                close_code = 1011
-                close_reason = f"upstream tunnel closed: {type(exc).__name__}"
-                logger.warning("V2V WS upstream->client closed (%s): %r", worker_id, exc)
+                if last_upstream_type == "session_timeout":
+                    close_code = 4008
+                    close_reason = "会话等待启动超时（10秒内未收到完整启动指令），请刷新页面后重试"
+                else:
+                    close_code = 1011
+                    close_reason = f"upstream tunnel closed: {type(exc).__name__}"
+                logger.warning(
+                    "V2V WS upstream->client closed (%s): %r (last_upstream=%r client_frames=%d client_bytes=%d elapsed=%.1fs)",
+                    worker_id,
+                    exc,
+                    last_upstream_type,
+                    client_frames,
+                    client_bytes,
+                    time.monotonic() - started_at,
+                )
             except WebSocketDisconnect:
                 pass
 
@@ -506,11 +533,14 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                         logger.warning("V2V WS task error (%s): %r", worker_id, exc)
         finally:
             if client_frames == 0 or close_code != 1000:
-                logger.info(
-                    "V2V WS closed (%s): client_frames=%d upstream_frames=%d code=%d reason=%r",
+                logger.warning(
+                    "V2V WS closed (%s): elapsed=%.1fs client_frames=%d client_bytes=%d upstream_frames=%d last_upstream=%r code=%d reason=%r",
                     worker_id,
+                    time.monotonic() - started_at,
                     client_frames,
+                    client_bytes,
                     upstream_frames,
+                    last_upstream_type,
                     close_code,
                     close_reason,
                 )
@@ -555,6 +585,7 @@ def install(app: FastAPI, svc: PanelServices) -> None:
                 "width": width,
                 "height": height,
                 "fps": fps,
+                "studio_version": "2.3",
             }
         )
 
