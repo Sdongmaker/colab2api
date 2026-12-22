@@ -876,8 +876,9 @@
             <div class="form-row">
               <span>人物检测模式</span>
               <select id="detectModeSelect">
-                <option value="near" selected>近景人像 / 半身直播（推荐）</option>
-                <option value="full_body">全身出镜模式</option>
+                <option value="off" selected>极速直出（推荐 · 秒出画面）</option>
+                <option value="near">近景防空镜（宽松门控）</option>
+                <option value="full">全身出镜模式</option>
               </select>
             </div>
             <div class="form-row">
@@ -1514,18 +1515,34 @@
           throw new Error("浏览器禁止访问摄像头：请通过 HTTPS 域名或 http://localhost:38542 打开本页。");
         }
         const devId = $("cameraSelect").value;
+        const fallbackVideo = { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } };
         const constraints = {
           audio: false,
           video: devId
             ? { deviceId: { exact: devId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }
-            : { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } },
+            : fallbackVideo,
         };
         stopMediaSource();
-        mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (firstErr) {
+          if (devId) {
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: fallbackVideo });
+          } else {
+            throw firstErr;
+          }
+        }
         bindStreamTrackEnd(mediaStream);
         srcVideo.classList.toggle("mirrored", mirrored);
         srcVideo.srcObject = mediaStream;
         await srcVideo.play();
+        if (!srcVideo.videoWidth || !srcVideo.videoHeight) {
+          await new Promise((resolve) => {
+            const done = () => { srcVideo.removeEventListener("loadedmetadata", done); resolve(); };
+            srcVideo.addEventListener("loadedmetadata", done, { once: true });
+            setTimeout(done, 2500);
+          });
+        }
         $("inputOverlay").classList.add("hidden");
         $("inDot").className = "dot ok";
         await refreshCameras();
@@ -1558,7 +1575,10 @@
           height: targetHeight,
           num_inference_steps: 2,
           use_pe: false,
-          detection_mode: $("detectModeSelect").value || "near",
+          detection_mode: $("detectModeSelect").value || "off",
+          fg_stable_frames: 1,
+          fg_min_below_ratio: 0.0,
+          fg_score: 0.2,
           seed: 42,
           kv_reset_frames: Number.isFinite(kvReset) ? kvReset : 7200,
           output_quality: quality,
