@@ -1248,13 +1248,13 @@
           showToast("图片解析失败，请更换有效的 PNG / JPG / WebP 文件");
           return;
         }
-        const maxSide = 1024;
+        const maxSide = 768;
         const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
         const c = document.createElement("canvas");
         c.width = Math.max(64, Math.round(img.width * scale));
         c.height = Math.max(64, Math.round(img.height * scale));
         c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL("image/jpeg", 0.92);
+        const dataUrl = c.toDataURL("image/jpeg", 0.85);
 
         const id = "ref_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
         const cleanName = (file.name || "粘贴参考图").replace(/\.[^.]+$/, "").slice(0, 14);
@@ -1588,7 +1588,6 @@
           freeze_kv_on_static: currentSource !== "file" && $("freezeStaticChk").checked,
           static_diff_thresh: 0.5,
         };
-        if (currentSource === "file") payload.source = "file";
         if (refDataUrl) payload.ref_image = refDataUrl;
         return payload;
       }
@@ -1723,6 +1722,10 @@
               if (startTimeoutTimer) { clearTimeout(startTimeoutTimer); startTimeoutTimer = null; }
               sendStartNow();
               setOutputOverlay(true, "⚡", "GPU 已授权，正在初始化编辑上下文…", "约 0.5–1.5 秒输出首帧");
+              startTimeoutTimer = setTimeout(() => {
+                if (ws !== socket || !isStarting) return;
+                sendStartNow();
+              }, 5000);
               return;
             }
             if (msg.type === "started") {
@@ -1762,6 +1765,14 @@
             }
             if (msg.type === "session_reset") {
               showToast("已自动刷新画面上下文");
+              return;
+            }
+            if (msg.type === "session_timeout") {
+              hadWsError = true;
+              const tmMsg = "会话空闲超时（10秒内未收到首帧），正在提示重连，请点击「开始实时编辑」重试。";
+              showToast(tmMsg);
+              setOutputOverlay(true, "⏱️", "会话空闲超时", tmMsg);
+              stopStreaming(true);
               return;
             }
             if (msg.type === "error") {
